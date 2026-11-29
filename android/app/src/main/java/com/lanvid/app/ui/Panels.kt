@@ -555,7 +555,13 @@ fun ToolPanel(
                         HorizontalDivider(color = Studio.border)
                         TextSetting("IP студії", ui.destIp) { onUpdate(ui.copy(destIp = it, destName = "")) }
                         TextSetting("UDP порт", ui.destPort.toString(), numeric = true) { v ->
-                            v.toIntOrNull()?.let { p -> onUpdate(ui.copy(destPort = p.coerceIn(1024, 65535))) }
+                            v.toIntOrNull()?.let { p ->
+                                val port = p.coerceIn(1024, 65535)
+                                // Keep the label in sync with the endpoint: reuse a discovered receiver's
+                                // name for this ip:port, otherwise drop the stale one.
+                                val name = videoPeers.firstOrNull { it.ip == ui.destIp && it.port == port }?.name ?: ""
+                                onUpdate(ui.copy(destPort = port, destName = if (port == ui.destPort) ui.destName else name))
+                            }
                         }
                         TextSetting(
                             "Дод. відео",

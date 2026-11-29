@@ -465,6 +465,7 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published var destIp: String {
         didSet {
             UserDefaults.standard.set(destIp, forKey: "cam_dest_ip")
+            if oldValue != destIp { destLastSeenAt = nil }
             if !isAutoUpdatingDestIp && oldValue != destIp {
                 userManuallyPickedIp = true
             }
@@ -775,7 +776,30 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published var colorProfile = "Rec.709"
     private var isApplyingRemoteSync = false
     private var isAutoUpdatingDestIp = false
-    private var userManuallyPickedIp = false
+    // Persisted: a studio the user picked survives relaunches and is never silently replaced.
+    private var userManuallyPickedIp = UserDefaults.standard.bool(forKey: "cam_dest_manual") {
+        didSet { UserDefaults.standard.set(userManuallyPickedIp, forKey: "cam_dest_manual") }
+    }
+    // Last time the current destination was seen in discovery. A receiver that restarts or misses a
+    // few mDNS/UDP announcements must not make the camera jump to another studio's OBS.
+    private var destLastSeenAt: Date?
+    private static let destSwitchGrace: TimeInterval = 8
+
+    private func currentDestinationIsOnline(_ studios: [DiscoveredStudio], cleanIp: String) -> Bool {
+        let online = studios.contains { $0.host == cleanIp && Int($0.videoPort) == videoPort }
+        if online { destLastSeenAt = Date() }
+        return online
+    }
+
+    /// True when the auto-selected destination has been absent long enough to pick another studio.
+    private func currentDestinationIsGone(_ studios: [DiscoveredStudio], cleanIp: String) -> Bool {
+        if currentDestinationIsOnline(studios, cleanIp: cleanIp) { return false }
+        guard let seen = destLastSeenAt else {
+            destLastSeenAt = Date()  // start the grace window from the first miss
+            return false
+        }
+        return Date().timeIntervalSince(seen) >= Self.destSwitchGrace
+    }
     private var localConfigSyncRev: UInt64 = 0
     private var lastRemoteConfigSyncRev: UInt64 = 0
     private var configSyncDebounceTask: Task<Void, Never>?
@@ -1090,8 +1114,8 @@ final class CameraEngine: NSObject, ObservableObject {
     private func autoSelectDiscoveredStudioIfNeeded(_ studios: [DiscoveredStudio]) {
         guard !isStreaming && !isIntercomActive && !isDemoMode, let preferred = studios.first else { return }
         let clean = destIp.trimmingCharacters(in: .whitespacesAndNewlines)
-        let currentStillOnline = studios.contains { $0.host == clean && Int($0.videoPort) == videoPort }
-        if clean.isEmpty || clean == "192.168.1.24" || (!userManuallyPickedIp && !currentStillOnline) {
+        let currentGone = currentDestinationIsGone(studios, cleanIp: clean)
+        if clean.isEmpty || clean == "192.168.1.24" || (!userManuallyPickedIp && currentGone) {
             isAutoUpdatingDestIp = true
             defer { isAutoUpdatingDestIp = false }
             destIp = preferred.host
@@ -2162,9 +2186,9 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private func resolveCleanStudioIp() -> String {
         var cleanIp = destIp.trimmingCharacters(in: .whitespacesAndNewlines)
-        let currentStillOnline = browser.studios.contains { $0.host == cleanIp && Int($0.videoPort) == videoPort }
+        let currentGone = currentDestinationIsGone(browser.studios, cleanIp: cleanIp)
         if let discovered = browser.studios.first,
-           (cleanIp.isEmpty || cleanIp == "192.168.1.24" || (!userManuallyPickedIp && !currentStillOnline)) {
+           (cleanIp.isEmpty || cleanIp == "192.168.1.24" || (!userManuallyPickedIp && currentGone)) {
             isAutoUpdatingDestIp = true
             defer { isAutoUpdatingDestIp = false }
             cleanIp = discovered.host

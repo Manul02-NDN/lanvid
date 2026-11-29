@@ -271,7 +271,10 @@ fun BroadcastScreen(
             )
         )
     }
-    var userManuallyPickedIp by remember { mutableStateOf(false) }
+    // Persisted: a target the user picked (QR, peer tap, manual IP/port) survives app restarts and is
+    // never silently replaced by whichever receiver happens to be discovered first.
+    var userManuallyPickedIp by remember { mutableStateOf(prefs.getBoolean("destManual", false)) }
+    LaunchedEffect(userManuallyPickedIp) { prefs.edit().putBoolean("destManual", userManuallyPickedIp).apply() }
     var selectedTool by remember { mutableStateOf<HudTool?>(null) }
     var showManualDeck by remember { mutableStateOf(false) }
     var showEncoderDrawer by remember { mutableStateOf(false) }
@@ -500,6 +503,13 @@ fun BroadcastScreen(
     // Auto-select ONLY from videoPeers (NEVER LanVid Intercom :5024 or audio receivers!)
     LaunchedEffect(videoPeers.size, ui.senderActive, proState.intercomActive) {
         if (ui.senderActive || proState.intercomActive || videoPeers.isEmpty()) return@LaunchedEffect
+        if (ui.destIp.isNotBlank() && videoPeers.none { it.ip == ui.destIp && it.port == ui.destPort }) {
+            // The current target must be absent for a while (app start, receiver restart, a few lost
+            // announcements) before another receiver may take over; otherwise the first one to answer
+            // (e.g. another PC's OBS) steals the camera. A peer-list change cancels and re-runs this.
+            delay(8000L)
+            if (ui.senderActive || proState.intercomActive) return@LaunchedEffect
+        }
         val preferred = videoPeers.firstOrNull { it.role.equals("video", ignoreCase = true) }
             ?: videoPeers.firstOrNull()
             ?: return@LaunchedEffect
@@ -1075,6 +1085,7 @@ fun BroadcastScreen(
     LaunchedEffect(Unit) {
         var liveStartMs = 0L
         var wasLive = false
+        var noFramesWarned = false
         while (true) {
             delay(500)
             val (txS, rxS) = withContext(Dispatchers.IO) {
@@ -1086,10 +1097,18 @@ fun BroadcastScreen(
             if (liveNow && !wasLive) {
                 liveStartMs = System.currentTimeMillis()
                 traffic = TrafficState(live = true)
+                noFramesWarned = false
             } else if (!liveNow && wasLive) {
                 traffic = traffic.copy(live = false, instantMbps = 0.0)
             }
             wasLive = liveNow
+            // Watchdog: "live" but the encoder has produced nothing for 4 s -> tell the operator
+            // instead of showing a green ON AIR badge while nothing leaves the phone.
+            if (liveNow && ui.mode == BroadcastMode.SENDER && ui.senderActive && !noFramesWarned &&
+                txS.running && txS.framesSent == 0L && System.currentTimeMillis() - liveStartMs > 4000L) {
+                noFramesWarned = true
+                ui = ui.copy(statusMessage = "Кадри не надсилаються: енкодер не видає відео. Спробуйте інший кодек або роздільність")
+            }
             if (liveNow) {
                 val instMbps = if (ui.mode == BroadcastMode.SENDER) txStats.mbps else rxStats.mbps
                 val hist = (traffic.historyMbps + instMbps.toFloat()).takeLast(30)
@@ -1268,7 +1287,7 @@ fun BroadcastScreen(
                             val lbl = if (targetName.isNotBlank()) "$targetName ($targetIp:$targetPort)$extraSuffix" else "$targetIp:$targetPort$extraSuffix"
                             ui = ui.copy(
                                 senderActive = true,
-                                statusMessage = "LIVE -> $lbl · ${encW}×${encH}"
+                                statusMessage = "В ЕФІРІ → $lbl · ${encW}×${encH}"
                             )
                         } else {
                             ui = ui.copy(statusMessage = "Не вдалося запустити передачу на $targetIp:$targetPort")
@@ -1278,7 +1297,7 @@ fun BroadcastScreen(
                 }
             } else {
                 stopVideoStream()
-                ui = ui.copy(statusMessage = if (proState.intercomActive) "Відео зупинено • Інтерком активний" else "Stream stopped")
+                ui = ui.copy(statusMessage = if (proState.intercomActive) "Відео зупинено • Інтерком активний" else "Ефір зупинено")
             }
         } else {
             if (!ui.receiverActive) {
