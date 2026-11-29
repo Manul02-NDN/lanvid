@@ -12,6 +12,8 @@
 #include "sources/file_source.hpp"
 #include "sources/test_pattern.hpp"
 #include "audio/stereo_audio_buffer.hpp"
+#include "audio/noise_suppressor.hpp"
+#include "audio/voice_dsp.hpp"
 #include "common/clock.hpp"
 #include "common/image.hpp"
 #include "net/packet.hpp"
@@ -229,4 +231,48 @@ TEST(udp_loopback_av_simultaneous) {
     CHECK(rx.seq_tracker().lost(0) == 0);
     CHECK(rx.audio_stats().packets_rx == 18);
     CHECK(rx.audio_stats().packets_lost == 0);
+}
+
+TEST(noise_suppressor_reenable_has_no_stale_audio) {
+    // Regression: after a bypass period the STFT overlap-add buffer used to replay up to one hop
+    // (5.3 ms) of audio from the previous active period when the suppressor was re-enabled.
+    lv::SpectralNoiseSuppressor ns;
+    ns.set_enabled(true);
+    ns.set_intensity(0.8f);
+    std::vector<float> buf(4800);
+    for (int blk = 0; blk < 20; ++blk) {
+        for (size_t i = 0; i < buf.size(); ++i) {
+            buf[i] = 0.5f * std::sin(6.2831853f * 440.0f * float(blk * 4800 + int(i)) / 48000.0f);
+        }
+        ns.process(buf.data(), int(buf.size()));
+    }
+    ns.set_enabled(false);
+    for (int blk = 0; blk < 4; ++blk) {  // fade the wet mix out completely -> full bypass
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        ns.process(buf.data(), int(buf.size()));
+    }
+    ns.set_enabled(true);
+    std::fill(buf.begin(), buf.end(), 0.0f);
+    ns.process(buf.data(), 1024);  // silent input after re-enable must stay silent
+    float peak = 0.0f;
+    for (int i = 0; i < 1024; ++i) peak = std::max(peak, std::fabs(buf[size_t(i)]));
+    CHECK(peak < 1e-4f);
+}
+
+TEST(voice_dsp_chime_retrigger_and_length) {
+    lv::VoiceDsp dsp;
+    std::vector<float> out(480);
+    dsp.trigger_chime();
+    CHECK(dsp.is_chime_active());
+    int blocks = 0;
+    float peak = 0.0f;
+    while (dsp.synthesize_chime_only(out.data(), int(out.size())) && blocks < 100) {
+        for (float v : out) peak = std::max(peak, std::fabs(v));
+        ++blocks;
+        if (blocks == 3) dsp.trigger_chime();  // re-arm mid-chime: must restart, not get lost
+    }
+    // 9360-sample chime = 19.5 blocks of 480; re-armed after 3 blocks -> 3 + 20 blocks.
+    CHECK(blocks == 23);
+    CHECK(peak > 0.2f && peak <= 0.3f);
+    CHECK(!dsp.is_chime_active());
 }

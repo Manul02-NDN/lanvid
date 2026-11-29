@@ -569,6 +569,49 @@ struct TallyIntercomEngine::Impl {
         }
         return n;
     }
+    // Jitter-buffered RX drain shared by pull_rx_pcm() (mixed) and pull_camera_rx_pcm() (per camera):
+    // 30-40 ms prebuffer, tail flush after 45 ms of silence, and up to 2 faded Opus PLC frames to bridge
+    // brief Wi-Fi gaps instead of hard zero dropouts. Requires `mu` held.
+    int drain_rx_fifo_locked(std::deque<float>& fifo, bool& prebuf, int& plc_budget, int frame_n_hint,
+                             uint64_t last_pkt_us, CamSlot* slot_ptr, float scale, float* dst, int frames,
+                             bool add_mode, uint64_t now, std::atomic<uint64_t>& plc_counter) {
+        const int fsz = std::clamp(frame_n_hint, 480, 960);
+        const int min_prebuf = std::max(1440, fsz * 2);  // 40 ms @ 20 ms frames, 30 ms @ 10 ms frames
+        if (prebuf) {
+            const bool tail_flush =
+                !fifo.empty() && last_pkt_us != 0 && now > last_pkt_us && (now - last_pkt_us) > 45'000ull;
+            if (int(fifo.size()) < min_prebuf && !tail_flush) return 0;
+            prebuf = false;
+            plc_budget = 2;
+        }
+        if (int(fifo.size()) < frames && plc_budget > 0) {
+            IntercomAudioHeader plc_ih{};
+            plc_ih.codec = 1;
+            plc_ih.num_samples = uint16_t(fsz);
+            plc_ih.sample_rate = 48000;
+            float plc_pcm[960];
+            const int pn = decode_voice_locked(plc_ih, nullptr, 0, plc_pcm, fsz, slot_ptr, false);
+            if (pn > 0) {
+                const float fade = (plc_budget == 1) ? 0.45f : 0.85f;
+                for (int i = 0; i < pn; ++i) fifo.push_back(plc_pcm[i] * fade);
+                plc_counter.fetch_add(1, std::memory_order_relaxed);
+            }
+            --plc_budget;
+        }
+        if (fifo.empty()) {
+            prebuf = true;
+            return 0;
+        }
+        const int take = std::min<int>(frames, int(fifo.size()));
+        for (int i = 0; i < take; ++i) {
+            const float v = fifo.front() * scale;
+            fifo.pop_front();
+            if (add_mode) dst[i] += v;
+            else dst[i] = v;
+        }
+        if (fifo.empty() && plc_budget == 0) prebuf = true;
+        return take;
+    }
 };
 
 TallyIntercomEngine::TallyIntercomEngine() : impl_(std::make_unique<Impl>()) {
@@ -1035,61 +1078,18 @@ int TallyIntercomEngine::pull_rx_pcm(float* out_samples, int frames) {
     std::fill(out_samples, out_samples + frames, 0.0f);
     int n = 0;
 
-    auto drain_fifo = [&](std::deque<float>& fifo, bool& prebuf, int& plc_budget,
-                          int frame_n_hint, uint64_t last_pkt_us, Impl::CamSlot* slot_ptr,
-                          float scale, float* dst, bool add_mode) -> int {
-        const int fsz = std::clamp(frame_n_hint, 480, 960);
-        const int min_prebuf = std::max(1440, fsz * 2);  // 40 ms @ 20ms frames, 30 ms @ 10ms frames
-        if (prebuf) {
-            const bool tail_flush =
-                !fifo.empty() && last_pkt_us != 0 && now > last_pkt_us && (now - last_pkt_us) > 45'000ull;
-            if (int(fifo.size()) < min_prebuf && !tail_flush) return 0;
-            prebuf = false;
-            plc_budget = 2;
-        }
-        // Smooth Opus PLC bridge during brief Wi-Fi jitter spikes (< 40 ms) instead of harsh zero gaps
-        if (int(fifo.size()) < frames && plc_budget > 0) {
-            IntercomAudioHeader plc_ih{};
-            plc_ih.codec = 1;
-            plc_ih.num_samples = uint16_t(fsz);
-            plc_ih.sample_rate = 48000;
-            float plc_pcm[960];
-            const int pn = impl_->decode_voice_locked(plc_ih, nullptr, 0, plc_pcm, fsz, slot_ptr, false);
-            if (pn > 0) {
-                const float fade = (plc_budget == 1) ? 0.45f : 0.85f;
-                for (int i = 0; i < pn; ++i) fifo.push_back(plc_pcm[i] * fade);
-                plc_concealed_.fetch_add(1, std::memory_order_relaxed);
-            }
-            --plc_budget;
-        }
-        if (fifo.empty()) {
-            prebuf = true;
-            return 0;
-        }
-        const int take = std::min<int>(frames, int(fifo.size()));
-        for (int i = 0; i < take; ++i) {
-            const float s = fifo.front() * scale;
-            fifo.pop_front();
-            if (add_mode) dst[i] += s;
-            else dst[i] = s;
-        }
-        if (fifo.empty() && plc_budget == 0) {
-            prebuf = true;
-        }
-        return take;
-    };
-
     if (is_studio) {
         for (auto& c : impl_->cams) {
             if (!c.used || !c.listen_from_cam) continue;
-            const int take = drain_fifo(c.rx_fifo, c.rx_prebuf, c.rx_plc_budget,
-                                        c.last_rx_frame_samples, c.last_voice_us, &c, g, out_samples, true);
+            const int take = impl_->drain_rx_fifo_locked(c.rx_fifo, c.rx_prebuf, c.rx_plc_budget,
+                                                         c.last_rx_frame_samples, c.last_voice_us, &c, g,
+                                                         out_samples, frames, true, now, plc_concealed_);
             if (take > n) n = take;
         }
     } else {
-        n = drain_fifo(impl_->rx_fifo, impl_->rx_prebuf, impl_->rx_plc_budget,
-                       impl_->cam_last_rx_frame_samples, impl_->last_director_voice_us, nullptr, g,
-                       out_samples, false);
+        n = impl_->drain_rx_fifo_locked(impl_->rx_fifo, impl_->rx_prebuf, impl_->rx_plc_budget,
+                                        impl_->cam_last_rx_frame_samples, impl_->last_director_voice_us,
+                                        nullptr, g, out_samples, frames, false, now, plc_concealed_);
     }
     if (!impl_->sidetone_fifo.empty()) {
         const int st_n = std::min<int>(frames, int(impl_->sidetone_fifo.size()));
@@ -1116,42 +1116,9 @@ int TallyIntercomEngine::pull_camera_rx_pcm(uint32_t camera_id, float* out_sampl
     const uint64_t now = now_us();
     for (auto& c : impl_->cams) {
         if (!c.used || c.camera_id != camera_id) continue;
-        const int fsz = std::clamp(c.last_rx_frame_samples, 480, 960);
-        const int min_prebuf = std::max(1440, fsz * 2);  // 40 ms jitter cushion per camera
-        if (c.rx_prebuf) {
-            const bool tail_flush = !c.rx_fifo.empty() && c.last_voice_us != 0 && now > c.last_voice_us &&
-                                    (now - c.last_voice_us) > 45'000ull;
-            if (int(c.rx_fifo.size()) < min_prebuf && !tail_flush) return 0;
-            c.rx_prebuf = false;
-            c.rx_plc_budget = 2;
-        }
-        if (int(c.rx_fifo.size()) < frames && c.rx_plc_budget > 0) {
-            IntercomAudioHeader plc_ih{};
-            plc_ih.codec = 1;
-            plc_ih.num_samples = uint16_t(fsz);
-            plc_ih.sample_rate = 48000;
-            float plc_pcm[960];
-            const int pn = impl_->decode_voice_locked(plc_ih, nullptr, 0, plc_pcm, fsz, &c, false);
-            if (pn > 0) {
-                const float fade = (c.rx_plc_budget == 1) ? 0.45f : 0.85f;
-                for (int i = 0; i < pn; ++i) c.rx_fifo.push_back(plc_pcm[i] * fade);
-                plc_concealed_.fetch_add(1, std::memory_order_relaxed);
-            }
-            --c.rx_plc_budget;
-        }
-        if (c.rx_fifo.empty()) {
-            c.rx_prebuf = true;
-            return 0;
-        }
-        const int take = std::min<int>(frames, int(c.rx_fifo.size()));
-        for (int i = 0; i < take; ++i) {
-            out_samples[i] = c.rx_fifo.front();
-            c.rx_fifo.pop_front();
-        }
-        if (c.rx_fifo.empty() && c.rx_plc_budget == 0) {
-            c.rx_prebuf = true;
-        }
-        return take;
+        return impl_->drain_rx_fifo_locked(c.rx_fifo, c.rx_prebuf, c.rx_plc_budget, c.last_rx_frame_samples,
+                                           c.last_voice_us, &c, 1.0f, out_samples, frames, false, now,
+                                           plc_concealed_);
     }
     return 0;
 }

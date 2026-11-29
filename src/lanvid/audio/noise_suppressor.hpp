@@ -56,6 +56,7 @@ private:
     std::array<float, kFftSize> ola_buf_{};
     std::array<float, kHopSize> out_ready_{};
     int hop_pos_ = 0;
+    bool bypassed_ = true;  // true while the processor is fully bypassed (dry pass-through)
 
     std::array<float, kFftSize> fft_re_{};
     std::array<float, kFftSize> fft_im_{};

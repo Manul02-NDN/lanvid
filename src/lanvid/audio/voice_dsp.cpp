@@ -94,6 +94,29 @@ bool VoiceDsp::is_chime_active() const noexcept {
     return chime_remaining_.load(std::memory_order_acquire) > 0;
 }
 
+float VoiceDsp::next_chime_sample() noexcept {
+    const bool first_tone = (chime_pos_ < kChimeTone1Samples);
+    const float freq = first_tone ? 880.0f : 1174.66f;
+    const int seg_pos = first_tone ? chime_pos_ : (chime_pos_ - kChimeTone1Samples);
+    const int seg_len = first_tone ? kChimeTone1Samples : kChimeTone2Samples;
+    constexpr int kRamp = 384;  // 8 ms click-free attack / release per tone
+    float env_c = 1.0f;
+    if (seg_pos < kRamp) env_c = float(seg_pos) / float(kRamp);
+    else if (seg_pos > seg_len - kRamp) env_c = float(seg_len - seg_pos) / float(kRamp);
+    const float tone = std::sin(chime_phase_) * 0.28f * std::clamp(env_c, 0.0f, 1.0f);
+    chime_phase_ += kTwoPi * freq / float(kSampleRate);
+    if (chime_phase_ >= kTwoPi) chime_phase_ -= kTwoPi;
+    ++chime_pos_;
+    return tone;
+}
+
+void VoiceDsp::commit_chime_remaining(int loaded, int remaining) noexcept {
+    // A trigger_chime() from the UI thread while this block was rendering re-arms the chime: keep it.
+    int expected = loaded;
+    chime_remaining_.compare_exchange_strong(expected, std::max(0, remaining), std::memory_order_acq_rel,
+                                             std::memory_order_acquire);
+}
+
 float VoiceDsp::process_mic(float* samples, int frames, bool mic_live,
                             bool& out_gate_open, bool& out_chime_active) noexcept {
     if (!samples || frames <= 0) {
@@ -112,7 +135,8 @@ float VoiceDsp::process_mic(float* samples, int frames, bool mic_live,
     constexpr float kGainAttack = 0.025f;
     constexpr float kGainRelease = 0.0012f;
 
-    int rem = chime_remaining_.load(std::memory_order_acquire);
+    const int rem_loaded = chime_remaining_.load(std::memory_order_acquire);
+    int rem = rem_loaded;
     if (rem == kChimeTotalSamples) {
         chime_pos_ = 0;
         chime_phase_ = 0.0f;
@@ -169,19 +193,7 @@ float VoiceDsp::process_mic(float* samples, int frames, bool mic_live,
         }
 
         if (rem > 0) {
-            const bool first_tone = (chime_pos_ < kChimeTone1Samples);
-            const float freq = first_tone ? 880.0f : 1174.66f;
-            const int seg_pos = first_tone ? chime_pos_ : (chime_pos_ - kChimeTone1Samples);
-            const int seg_len = first_tone ? kChimeTone1Samples : kChimeTone2Samples;
-            float env_c = 1.0f;
-            constexpr int kRamp = 384;
-            if (seg_pos < kRamp) env_c = float(seg_pos) / float(kRamp);
-            else if (seg_pos > seg_len - kRamp) env_c = float(seg_len - seg_pos) / float(kRamp);
-            const float tone = std::sin(chime_phase_) * 0.28f * std::clamp(env_c, 0.0f, 1.0f);
-            chime_phase_ += kTwoPi * freq / float(kSampleRate);
-            if (chime_phase_ >= kTwoPi) chime_phase_ -= kTwoPi;
-            x += tone;
-            ++chime_pos_;
+            x += next_chime_sample();
             --rem;
         }
 
@@ -194,9 +206,7 @@ float VoiceDsp::process_mic(float* samples, int frames, bool mic_live,
         }
     }
 
-    if (chime_now) {
-        chime_remaining_.store(std::max(0, rem), std::memory_order_release);
-    }
+    if (chime_now) commit_chime_remaining(rem_loaded, rem);
     gate_open_.store(open_state, std::memory_order_relaxed);
     out_gate_open = open_state;
     out_chime_active = chime_now;
@@ -205,33 +215,22 @@ float VoiceDsp::process_mic(float* samples, int frames, bool mic_live,
 
 bool VoiceDsp::synthesize_chime_only(float* out_samples, int frames) noexcept {
     if (!out_samples || frames <= 0) return false;
-    int rem = chime_remaining_.load(std::memory_order_acquire);
+    const int rem_loaded = chime_remaining_.load(std::memory_order_acquire);
+    int rem = rem_loaded;
     if (rem <= 0) return false;
     if (rem == kChimeTotalSamples) {
         chime_pos_ = 0;
         chime_phase_ = 0.0f;
     }
-
     for (int i = 0; i < frames; ++i) {
         if (rem > 0) {
-            const bool first_tone = (chime_pos_ < kChimeTone1Samples);
-            const float freq = first_tone ? 880.0f : 1174.66f;
-            const int seg_pos = first_tone ? chime_pos_ : (chime_pos_ - kChimeTone1Samples);
-            const int seg_len = first_tone ? kChimeTone1Samples : kChimeTone2Samples;
-            float env_c = 1.0f;
-            constexpr int kRamp = 384;
-            if (seg_pos < kRamp) env_c = float(seg_pos) / float(kRamp);
-            else if (seg_pos > seg_len - kRamp) env_c = float(seg_len - seg_pos) / float(kRamp);
-            out_samples[i] = std::sin(chime_phase_) * 0.28f * std::clamp(env_c, 0.0f, 1.0f);
-            chime_phase_ += kTwoPi * freq / float(kSampleRate);
-            if (chime_phase_ >= kTwoPi) chime_phase_ -= kTwoPi;
-            ++chime_pos_;
+            out_samples[i] = next_chime_sample();
             --rem;
         } else {
             out_samples[i] = 0.0f;
         }
     }
-    chime_remaining_.store(std::max(0, rem), std::memory_order_release);
+    commit_chime_remaining(rem_loaded, rem);
     return true;
 }
 

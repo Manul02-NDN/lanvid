@@ -321,7 +321,8 @@ LV_API void lv_intercom_set_group_sync_callback(LvTallyIntercomHandle* handle,
                                                 LV_IntercomGroupSyncCallback cb, void* user_data);
 LV_API int lv_intercom_get_voice_metrics(LvTallyIntercomHandle* handle, LV_IntercomVoiceMetrics* out);
 
-/* Built-in Real-Time Mic Voice DSP: STFT Spectral NR + Speech Clarity EQ + Call Chime (v3.1.1+). */
+/* Built-in Real-Time Mic Voice DSP: STFT Spectral NR + Speech Clarity EQ + Call Chime.
+   Bypassed until lv_intercom_set_voice_dsp() is first called. */
 #define LV_HAVE_INTERCOM_VOICE_DSP 1
 LV_API void lv_intercom_set_voice_dsp(LvTallyIntercomHandle* handle, float mic_gain,
                                       int nr_enabled, float nr_intensity, int speech_clarity,

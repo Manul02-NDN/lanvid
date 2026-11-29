@@ -48,6 +48,11 @@ public:
     bool synthesize_chime_only(float* out_samples, int frames) noexcept;
 
 private:
+    // Next sample of the 2-tone call chime (advances chime_pos_ / chime_phase_).
+    float next_chime_sample() noexcept;
+    // Publishes the remaining chime length unless trigger_chime() re-armed it meanwhile.
+    void commit_chime_remaining(int loaded, int remaining) noexcept;
+
     struct Biquad {
         float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
         float a1 = 0.0f, a2 = 0.0f;

@@ -344,7 +344,14 @@ void SpectralNoiseSuppressor::process(float* samples, int frames) noexcept {
     if (inten <= 0.002f && wet_mix_smooth_ <= 0.005f) {
         reduction_smooth_ = 0.0f;
         reduction_db_.store(0.0f, std::memory_order_relaxed);
+        bypassed_ = true;
         return;
+    }
+    if (bypassed_) {
+        // Leaving bypass: drop STFT/OLA/HPF state from the previous active period so the first hop
+        // never replays stale audio (up to 5.3 ms of old speech) or an outdated noise estimate.
+        reset();
+        bypassed_ = false;
     }
 
     const float hpf_mix = std::clamp(inten * 1.4f, 0.0f, 1.0f);
