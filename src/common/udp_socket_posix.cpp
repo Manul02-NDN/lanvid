@@ -191,6 +191,19 @@ void UdpSocket::set_buffer_sizes(int send_bytes, int recv_bytes) {
     if (!is_open()) return;
     set_sockbuf_best_effort(fd_, SO_SNDBUF, send_bytes);
     set_sockbuf_best_effort(fd_, SO_RCVBUF, recv_bytes);
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Linux accepts any SO_RCVBUF but silently caps it at net.core.rmem_max (often ~208 KB), which
+    // drops slices of every 4K / high-bitrate frame. Say so once instead of failing silently.
+    static std::atomic<bool> warned{false};
+    const int effective = recv_buffer_bytes() / 2;  // getsockopt reports the doubled kernel value
+    if (recv_bytes >= 1024 * 1024 && effective > 0 && effective < recv_bytes / 2 &&
+        !warned.exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr,
+                     "[udp] receive buffer capped at %d KB (requested %d KB) by net.core.rmem_max; "
+                     "for 4K / high-bitrate streams run: sudo sysctl -w net.core.rmem_max=16777216\n",
+                     effective / 1024, recv_bytes / 1024);
+    }
+#endif
 }
 
 bool UdpSocket::set_tos(int tos_value) const {
