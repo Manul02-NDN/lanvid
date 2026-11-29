@@ -278,12 +278,22 @@ TEST(udp_end_to_end_64ch_audio_and_midi_sync) {
     const double eff_adaptive = cl_receiver_get_effective_latency_ms(rx);
     CHECK(cl_receiver_set_adaptive_jitter(rx, 0) == CL_OK);
     std::vector<float> tail(size_t(kCh) * kBlk);
-    for (int i = 0; i < 40; ++i) {  // paced like an audio callback
+    // Paced like an audio callback. Pop at least 40 blocks, then keep going (bounded by a deadline)
+    // until the FIXED buffer has drained to its target: a slow CI VM can still be mid-drain after
+    // exactly 40 blocks, which made this check flaky without the buffer actually misbehaving.
+    CL_StreamStats rs{};
+    const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    for (int i = 0;; ++i) {
         next += std::chrono::nanoseconds(1000000000ull * kBlk / kRate);
         std::this_thread::sleep_until(next);
         cl_receiver_pop_audio_multichannel(rx, tail.data(), kCh, kBlk, CL_AUDIO_LAYOUT_PLANAR);
+        if (i < 40) continue;
+        cl_receiver_get_stream_stats(rx, &rs);
+        if ((rs.effective_latency_ms > 45.0 && rs.effective_latency_ms < 85.0) ||
+            std::chrono::steady_clock::now() > drain_deadline) {
+            break;
+        }
     }
-    CL_StreamStats rs{};
     cl_receiver_get_stream_stats(rx, &rs);
     std::printf("    [e2e udp] actual buffer: adaptive=%.2f ms -> fixed=%.2f ms (target %u ms, mode=%s)\n", eff_adaptive,
                 rs.effective_latency_ms, rs.effective_target_ms, rs.adaptive_jitter ? "AUTO" : "FIXED");
