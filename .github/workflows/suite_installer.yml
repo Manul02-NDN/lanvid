@@ -1,0 +1,298 @@
+name: Build & Release LanVid Suite Unified Installer
+
+# Builds the unified cross-platform LanVid Suite Installer (macOS .pkg/.dmg, Windows Setup .exe,
+# Linux self-extracting .run/.tar.gz + fresh Android Camera APK) combining:
+#   - LanVid Monitor (Manul02-NDN/LanVid-Monitor)
+#   - LanVid Intercom (Manul02-NDN/LanVid-Intercom)
+#   - obs-lanvid OBS Studio Plugin (Manul02-NDN/obs-lanvid)
+#   - LanVid Video SDK (Manul02-NDN/lanvid)
+#   - LanVid Camera Android APK (Manul02-NDN/lanvid)
+
+on:
+  push:
+    tags:
+      - 'suite-v*'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish/update GitHub Release with all cross-platform suite installers'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Release tag name (empty -> suite-v<CMakeVersion>)'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: suite-installer-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Resolve Suite Version
+    runs-on: ubuntu-24.04
+    outputs:
+      v: ${{ steps.ver.outputs.v }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        run: |
+          V="$(sed -n 's/^project(lanvid VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          [ -n "$V" ] || { echo "Cannot read version from CMakeLists.txt" >&2; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/suite-v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          elif [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="suite-v${V}"
+          fi
+          echo "v=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "LanVid Suite version: $V | release tag: $TAG"
+
+  build-android-apk:
+    name: Build Fresh LanVid Camera Android APK
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      V: ${{ needs.version.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android NDK & CMake
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;28.2.13676358" "cmake;3.31.6" "build-tools;35.0.1" "platforms;android-35"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.1'
+      - name: Configure Signing Keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > android/lanvid-release.jks
+          else
+            keytool -genkeypair -v \
+              -keystore android/lanvid-release.jks \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -alias lanvid -storepass lanvid2026 -keypass lanvid2026 \
+              -dname "CN=LanVid Camera, OU=Release, O=LanVid, L=Kyiv, C=UA"
+          fi
+      - name: Build Universal Android APK
+        env:
+          LANVID_KS_PASS: ${{ secrets.LANVID_KS_PASS }}
+          LANVID_KEY_ALIAS: ${{ secrets.LANVID_KEY_ALIAS }}
+          LANVID_KEY_PASS: ${{ secrets.LANVID_KEY_PASS }}
+        run: |
+          (cd android && gradle --no-daemon exportUniversalApk)
+          mkdir -p dist/suite
+          cp android/LanVid-Android-universal.apk "dist/suite/LanVid-Camera-v${V}-android.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suite-android-apk
+          path: dist/suite/LanVid-Camera-v${{ needs.version.outputs.v }}-android.apk
+          if-no-files-found: error
+
+  suite-macos:
+    name: Build macOS Unified Installer (.pkg + .dmg)
+    needs: [version, build-android-apk]
+    runs-on: macos-15
+    env:
+      V: ${{ needs.version.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Monitor
+          path: .suite-repos/LanVid-Monitor
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Intercom
+          path: .suite-repos/LanVid-Intercom
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/obs-lanvid
+          path: .suite-repos/obs-lanvid
+      - uses: actions/download-artifact@v4
+        with:
+          name: suite-android-apk
+          path: .suite-repos/apk
+      - name: Install build tools & OBS 31.1.1 + Qt6 deps
+        run: |
+          brew install cmake ninja sdl3
+          OBS_DIR="$PWD/.suite-repos/obs-lanvid"
+          mkdir -p "$OBS_DIR/.deps/qt6" "$OBS_DIR/.deps/obs-studio-src"
+          curl -fsSL https://github.com/obsproject/obs-deps/releases/download/2025-07-11/macos-deps-qt6-2025-07-11-universal.tar.xz | tar -xJ -C "$OBS_DIR/.deps/qt6"
+          curl -fsSL https://github.com/obsproject/obs-studio/archive/refs/tags/31.1.1.tar.gz | tar -xz --strip-components=1 -C "$OBS_DIR/.deps/obs-studio-src" obs-studio-31.1.1/libobs obs-studio-31.1.1/frontend/api
+          curl -fsSL https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-macOS-Apple.dmg -o /tmp/obs.dmg
+          hdiutil attach /tmp/obs.dmg -nobrowse -mountpoint /tmp/obs-mnt
+      - name: Build Unified macOS Suite Installer (.pkg + .dmg)
+        run: |
+          chmod +x installer/macos/build_macos_suite.sh sdk/apple/build_xcframework.sh
+          ./installer/macos/build_macos_suite.sh \
+            --monitor-dir "$PWD/.suite-repos/LanVid-Monitor" \
+            --intercom-dir "$PWD/.suite-repos/LanVid-Intercom" \
+            --obs-dir "$PWD/.suite-repos/obs-lanvid" \
+            --obs-app /tmp/obs-mnt/OBS.app \
+            --android-apk "$PWD/.suite-repos/apk/LanVid-Camera-v${V}-android.apk" \
+            --version "$V"
+          pkgutil --expand "dist/suite/LanVid-Suite-v${V}-macOS-arm64.pkg" /tmp/pkg-verify
+          ls -la /tmp/pkg-verify
+      - name: Detach OBS DMG
+        if: always()
+        run: hdiutil detach /tmp/obs-mnt -force || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suite-macos
+          path: |
+            dist/suite/LanVid-Suite-v${{ needs.version.outputs.v }}-macOS-arm64.pkg
+            dist/suite/LanVid-Suite-v${{ needs.version.outputs.v }}-macOS-arm64.dmg
+          if-no-files-found: error
+
+  suite-windows:
+    name: Build Windows Unified Installer (Setup.exe)
+    needs: [version, build-android-apk]
+    runs-on: windows-2022
+    env:
+      V: ${{ needs.version.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Monitor
+          path: .suite-repos/LanVid-Monitor
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Intercom
+          path: .suite-repos/LanVid-Intercom
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/obs-lanvid
+          path: .suite-repos/obs-lanvid
+      - uses: actions/download-artifact@v4
+        with:
+          name: suite-android-apk
+          path: .suite-repos/apk
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build Unified Windows Suite Installer (Inno Setup 6)
+        shell: pwsh
+        run: |
+          .\installer\windows\build_windows_suite.ps1 `
+            -MonitorDir "$PWD\.suite-repos\LanVid-Monitor" `
+            -IntercomDir "$PWD\.suite-repos\LanVid-Intercom" `
+            -ObsDir "$PWD\.suite-repos\obs-lanvid" `
+            -AndroidApk "$PWD\.suite-repos\apk\LanVid-Camera-v$env:V-android.apk" `
+            -Version "$env:V"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suite-windows
+          path: dist/suite/LanVid-Suite-v${{ needs.version.outputs.v }}-Windows-x64-Setup.exe
+          if-no-files-found: error
+
+  suite-linux:
+    name: Build Linux Unified Installer (.run + .tar.gz)
+    needs: [version, build-android-apk]
+    runs-on: ubuntu-24.04
+    env:
+      V: ${{ needs.version.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Monitor
+          path: .suite-repos/LanVid-Monitor
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Intercom
+          path: .suite-repos/LanVid-Intercom
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/obs-lanvid
+          path: .suite-repos/obs-lanvid
+      - uses: actions/download-artifact@v4
+        with:
+          name: suite-android-apk
+          path: .suite-repos/apk
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config \
+            qt6-base-dev libobs-dev libavcodec-dev libavutil-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev \
+            libgl1-mesa-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev \
+            libdbus-1-dev libudev-dev
+      - name: Build Unified Linux Suite Installer (.run + .tar.gz)
+        run: |
+          chmod +x installer/linux/build_linux_suite.sh installer/linux/payload_install.sh
+          ./installer/linux/build_linux_suite.sh \
+            --monitor-dir "$PWD/.suite-repos/LanVid-Monitor" \
+            --intercom-dir "$PWD/.suite-repos/LanVid-Intercom" \
+            --obs-dir "$PWD/.suite-repos/obs-lanvid" \
+            --android-apk "$PWD/.suite-repos/apk/LanVid-Camera-v${V}-android.apk" \
+            --version "$V"
+          # Smoke-test self-extracting .run payload
+          "dist/suite/LanVid-Suite-v${V}-Linux-x86_64.run" --help
+          "dist/suite/LanVid-Suite-v${V}-Linux-x86_64.run" --extract-only=/tmp/linux-suite-verify
+          ls -la /tmp/linux-suite-verify/*
+          bash -n /tmp/linux-suite-verify/*/install.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suite-linux
+          path: |
+            dist/suite/LanVid-Suite-v${{ needs.version.outputs.v }}-Linux-x86_64.run
+            dist/suite/LanVid-Suite-v${{ needs.version.outputs.v }}-Linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish-suite-release:
+    name: Publish Unified LanVid Suite GitHub Release
+    needs: [version, build-android-apk, suite-macos, suite-windows, suite-linux]
+    runs-on: ubuntu-24.04
+    env:
+      V: ${{ needs.version.outputs.v }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+      - name: Publish GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/suite-v') || inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: LanVid Suite v${{ needs.version.outputs.v }} — Unified Installer (macOS / Windows / Linux)
+          body: |
+            Єдиний кросплатформний інсталятор **LanVid Suite v${{ needs.version.outputs.v }}** із підтримкою **автоматичного** (усі компоненти одразу) та **ручного** (вибір окремих компонентів) встановлення.
+
+            ### Включені компоненти (обираються разом або окремо)
+            1. **LanVid Monitor** — нативний студійний відеомонітор + CLI
+            2. **LanVid Intercom** — повнодуплексний інтерком зі спектральним шумозаглушенням + CLI
+            3. **OBS Studio Plugin (`obs-lanvid`)** — Multi-Cam Source, Control Center, Live Dock, Tally/Intercom
+            4. **LanVid Video SDK v${{ needs.version.outputs.v }}** — C/C++20, CMake (`LanVidSDK`), pkg-config, Python `lanvid_sdk`, Apple XCFramework
+            5. **LanVid Camera (Mobile)** — `LanVid-Camera-v${{ needs.version.outputs.v }}-android.apk` (+ [iOS App Store](https://apps.apple.com/us/app/lanvid-camera/id6839672027))
+
+            ### Файли для завантаження
+            - **macOS (Apple Silicon):** `LanVid-Suite-v${{ needs.version.outputs.v }}-macOS-arm64.dmg` (містить `.pkg` + інтерактивний `Install_LanVid_Suite.command` + `Uninstall_LanVid_Suite.command`) та окремий `LanVid-Suite-v${{ needs.version.outputs.v }}-macOS-arm64.pkg`
+            - **Windows (x64):** `LanVid-Suite-v${{ needs.version.outputs.v }}-Windows-x64-Setup.exe` (Inno Setup 6: Automatic Full / Studio Desktop / Manual Selection + silent CLI)
+            - **Linux (x86_64):** `LanVid-Suite-v${{ needs.version.outputs.v }}-Linux-x86_64.run` (саморозпаковний інсталятор: інтерактивне меню, `--auto`, `--manual`, `--components=...`) та `LanVid-Suite-v${{ needs.version.outputs.v }}-Linux-x86_64.tar.gz`
+            - **Android:** `LanVid-Camera-v${{ needs.version.outputs.v }}-android.apk`
+          fail_on_unmatched_files: true
+          files: release-assets/*

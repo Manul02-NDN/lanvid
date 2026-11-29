@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>LanVid Suite v3.1.0</title>
+    <organization>com.lanvid</organization>
+    <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false" />
+    <!-- customize="allow": Standard Install = Automatic (all components in 1 click);
+         Customize button = Manual component selection (individual checkboxes). -->
+    <options customize="allow" require-scripts="true" rootVolumeOnly="true" hostArchitectures="arm64" />
+
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="12.0" />
+        </allowed-os-versions>
+    </volume-check>
+
+    <welcome file="welcome.html" mime-type="text/html" />
+    <conclusion file="conclusion.html" mime-type="text/html" />
+
+    <choices-outline>
+        <line choice="choice_monitor" />
+        <line choice="choice_intercom" />
+        <line choice="choice_obs" />
+        <line choice="choice_sdk" />
+        <line choice="choice_android_apk" />
+    </choices-outline>
+
+    <choice id="choice_monitor"
+            title="LanVid Monitor v3.1.0 (Відеомонітор + CLI)"
+            description="Нативний студійний відеомонітор (LanVid Monitor.app у /Applications) та консольна утиліта lanvid-monitor-cli для перегляду потоків LanVid із мінімальною затримкою."
+            start_selected="true"
+            enabled="true">
+        <pkg-ref id="com.lanvid.suite.monitor" />
+    </choice>
+
+    <choice id="choice_intercom"
+            title="LanVid Intercom v3.1.0 (Двосторонній інтерком + CLI)"
+            description="Повнодуплексний студійний інтерком (LanVid Intercom.app у /Applications) зі спектральним шумозаглушенням, Tally-маршрутизацією та утилітою lanvid-intercom-cli."
+            start_selected="true"
+            enabled="true">
+        <pkg-ref id="com.lanvid.suite.intercom" />
+    </choice>
+
+    <choice id="choice_obs"
+            title="OBS Studio Plugin — obs-lanvid v3.1.0"
+            description="Плагін obs-lanvid.plugin для OBS Studio (Multi-Cam Source, Control Center, Live Dock, Dedicated Output Filter та Tally/Intercom). Встановлюється у /Library/Application Support/obs-studio/plugins."
+            start_selected="true"
+            enabled="true">
+        <pkg-ref id="com.lanvid.suite.obs" />
+    </choice>
+
+    <choice id="choice_sdk"
+            title="LanVid Video SDK v3.1.0 (C/C++20, CMake, Python, XCFramework)"
+            description="Універсальний SDK протоколу LanVid (/usr/local/LanVidSDK): liblanvid_core (arm64+x86_64), CMake (LanVidSDK), pkg-config, Python lanvid_sdk, LanVidCore.xcframework, Swift LanVidKit та утиліта lanvid-sdk-info."
+            start_selected="true"
+            enabled="true">
+        <pkg-ref id="com.lanvid.suite.sdk" />
+    </choice>
+
+    <choice id="choice_android_apk"
+            title="LanVid Camera — Android APK v3.1.0 (опційно)"
+            description="Копіює підписаний LanVid-Camera-v3.1.0-android.apk у папку ~/Downloads/LanVid-Camera та /usr/local/share/lanvid для швидкого встановлення на Android-смартфон."
+            start_selected="true"
+            enabled="true">
+        <pkg-ref id="com.lanvid.suite.android-apk" />
+    </choice>
+
+    <pkg-ref id="com.lanvid.suite.monitor" version="3.1.0" onConclusion="none">lanvid-monitor.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.suite.intercom" version="3.1.0" onConclusion="none">lanvid-intercom.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.suite.obs" version="3.1.0" onConclusion="none">obs-lanvid.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.suite.sdk" version="3.1.0" onConclusion="none">lanvid-sdk.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.suite.android-apk" version="3.1.0" onConclusion="none">lanvid-android-apk.pkg</pkg-ref>
+</installer-gui-script>

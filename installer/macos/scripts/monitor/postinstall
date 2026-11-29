@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# LanVid Monitor v3.1.0 — macOS Suite component postinstall
+set -euo pipefail
+
+APP="/Applications/LanVid Monitor.app"
+mkdir -p /usr/local/bin
+
+if [ -x "$APP/Contents/MacOS/lanvid_monitor_cli" ]; then
+  ln -sfn "$APP/Contents/MacOS/lanvid_monitor_cli" /usr/local/bin/lanvid-monitor-cli
+fi
+
+# Allow through macOS Application Firewall if present
+FW="/usr/libexec/ApplicationFirewall/socketfilterfw"
+if [ -x "$FW" ] && [ -d "$APP" ]; then
+  "$FW" --add "$APP" >/dev/null 2>&1 || true
+  "$FW" --unblockapp "$APP" >/dev/null 2>&1 || true
+fi
+
+# Clear quarantine attribute so ad-hoc signed local/CI apps launch cleanly
+xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+exit 0

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# LanVid Camera Android APK v3.1.0 — macOS Suite component postinstall
+set -euo pipefail
+
+SRC_APK="/usr/local/share/lanvid/LanVid-Camera-v3.1.0-android.apk"
+CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || true)"
+
+if [ -f "$SRC_APK" ] && [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+  USER_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || echo "/Users/$CONSOLE_USER")"
+  DST_DIR="$USER_HOME/Downloads/LanVid-Camera"
+  mkdir -p "$DST_DIR" 2>/dev/null || true
+  cp -f "$SRC_APK" "$DST_DIR/LanVid-Camera-v3.1.0-android.apk" 2>/dev/null || true
+  chown -R "$CONSOLE_USER":staff "$DST_DIR" 2>/dev/null || true
+fi
+
+exit 0

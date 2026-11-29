@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# LanVid Intercom v3.1.0 — macOS Suite component postinstall
+set -euo pipefail
+
+APP="/Applications/LanVid Intercom.app"
+mkdir -p /usr/local/bin
+
+if [ -x "$APP/Contents/MacOS/lanvid_intercom_cli" ]; then
+  ln -sfn "$APP/Contents/MacOS/lanvid_intercom_cli" /usr/local/bin/lanvid-intercom-cli
+fi
+
+FW="/usr/libexec/ApplicationFirewall/socketfilterfw"
+if [ -x "$FW" ] && [ -d "$APP" ]; then
+  "$FW" --add "$APP" >/dev/null 2>&1 || true
+  "$FW" --unblockapp "$APP" >/dev/null 2>&1 || true
+fi
+
+xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+exit 0

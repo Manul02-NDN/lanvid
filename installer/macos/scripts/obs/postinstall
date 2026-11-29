@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# obs-lanvid v3.1.0 — macOS Suite component postinstall
+set -euo pipefail
+
+SYS_PLUGIN="/Library/Application Support/obs-studio/plugins/obs-lanvid.plugin"
+xattr -dr com.apple.quarantine "$SYS_PLUGIN" 2>/dev/null || true
+
+# Remove any stale per-user copy so OBS Studio doesn't load duplicate plugins
+CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || true)"
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+  USER_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || echo "/Users/$CONSOLE_USER")"
+  USER_PLUGIN="$USER_HOME/Library/Application Support/obs-studio/plugins/obs-lanvid.plugin"
+  if [ -e "$USER_PLUGIN" ] || [ -L "$USER_PLUGIN" ]; then
+    rm -rf "$USER_PLUGIN"
+  fi
+fi
+
+exit 0
