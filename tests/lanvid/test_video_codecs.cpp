@@ -383,8 +383,22 @@ TEST(udp_loopback_sdk_h264_autodetect) {
 
     lv::Image img;
     img.allocate(640, 360, lv::PixelOrder::kBGRA);
-    for (uint32_t f = 0; f < 10; ++f) {
-        lv::generate_test_frame(img, f);
+    uint32_t fidx = 0;
+    // Warm-up: a hardware decoder (e.g. Windows DXVA MFT) can take 100-300 ms to open its session.
+    // Frames queued behind it are intentionally dropped when the next IDR arrives ("jump to live"),
+    // so stream until the first frame is decoded before measuring mid-stream bitrate / IDR changes.
+    for (int i = 0; i < 150 && rx_h264_frames.load() == 0; ++i, ++fidx) {
+        lv::generate_test_frame(img, fidx);
+        REQUIRE(tx.push_frame(img.data.data(), 640, 360, int(img.stride), LV_PIXEL_FORMAT_BGRA8888)
+                    .is_ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+    REQUIRE(rx_h264_frames.load() > 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const int warm_frames = rx_h264_frames.load();
+
+    for (uint32_t f = 0; f < 10; ++f, ++fidx) {
+        lv::generate_test_frame(img, fidx);
         if (f == 4) CHECK(tx.set_bitrate_kbps(6000).is_ok());
         if (f == 6) CHECK(tx.force_keyframe().is_ok());
         REQUIRE(tx.push_frame(img.data.data(), 640, 360, int(img.stride), LV_PIXEL_FORMAT_BGRA8888)
@@ -392,12 +406,20 @@ TEST(udp_loopback_sdk_h264_autodetect) {
         std::this_thread::sleep_for(std::chrono::milliseconds(8));
     }
 
-    for (int i = 0; i < 80 && rx_h264_frames.load() < 6; ++i) {
+    for (int i = 0; i < 80 && rx_h264_frames.load() - warm_frames < 6; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
     const LV_StreamStats rst = rx.stats();
-    CHECK(rx_h264_frames.load() >= 6);
+    const LV_StreamStats tst = tx.stats();
+    std::printf("    [H.264 SDK] warmup=%d rx_frames=%d (%dx%d) rx_total=%llu concealed=%llu pkts=%llu late=%llu "
+                "fec=%llu | tx_frames=%llu pkts=%llu | rx_backend=%s tx_backend=%s\n",
+                warm_frames, rx_h264_frames.load(), rx_w.load(), rx_h.load(), (unsigned long long)rst.frames_total,
+                (unsigned long long)rst.frames_concealed, (unsigned long long)rst.packets_total,
+                (unsigned long long)rst.late_packets, (unsigned long long)rst.fec_recovered,
+                (unsigned long long)tst.frames_total, (unsigned long long)tst.packets_total,
+                rst.codec_backend, tst.codec_backend);
+    CHECK(rx_h264_frames.load() - warm_frames >= 6);
     CHECK(rx_w.load() == 640 && rx_h.load() == 360);
     CHECK(rst.active_codec == LV_CODEC_H264);
     CHECK(std::strlen(rst.codec_backend) > 0);
