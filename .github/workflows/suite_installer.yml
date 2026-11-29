@@ -236,6 +236,7 @@ jobs:
             libdbus-1-dev libudev-dev
       - name: Build Unified Linux Suite Installer (.run + .tar.gz)
         run: |
+          sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 || true
           chmod +x installer/linux/build_linux_suite.sh installer/linux/payload_install.sh
           ./installer/linux/build_linux_suite.sh \
             --monitor-dir "$PWD/.suite-repos/LanVid-Monitor" \

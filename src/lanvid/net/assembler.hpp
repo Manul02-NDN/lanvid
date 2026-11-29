@@ -2,6 +2,7 @@
 // Frame Assembly Buffer (4-slot ring) + wrap-aware packet-loss tracker + slice-level XOR FEC recovery
 // + slice concealment. Single-owner ingestion (recv thread) with optional async ThreadPool decode.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
