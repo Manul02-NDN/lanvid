@@ -61,6 +61,7 @@ public:
     void step_once();
     void run(std::atomic<bool>& stop_flag);
     void flush();
+    void stop_decoder_worker() { assembler_.stop_decoder_worker(); }
 
     double estimate_latency_ms(uint64_t recv_complete_us, uint32_t sender_ts_us) const;
 
@@ -91,6 +92,8 @@ public:
     const UdpSocket& socket() const { return sock_; }
     void set_conceal_mode(ConcealMode m) { assembler_.set_conceal_mode(m); }
     ConcealMode conceal_mode() const { return assembler_.conceal_mode(); }
+    void set_frame_timeout_us(uint64_t timeout_us) { assembler_.set_frame_timeout_us(timeout_us); }
+    uint64_t frame_timeout_us() const { return assembler_.frame_timeout_us(); }
 
 private:
     static constexpr int kRecvBatchSize = 16;

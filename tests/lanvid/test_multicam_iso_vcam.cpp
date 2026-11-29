@@ -18,6 +18,7 @@
 #include "common/image.hpp"
 #include "lanvid.hpp"
 #include "net/packet.hpp"
+#include "net/video_sender.hpp"
 #include "video/iso_recorder.hpp"
 #include "video/multicam_manager.hpp"
 #include "video/video_bus.hpp"
@@ -587,4 +588,96 @@ TEST(video_config_sync_bidirectional_and_camera_badge_roundtrip) {
 
     phone.stop();
     studio.stop();
+}
+
+TEST(video_playout_buffer_pooled_copy_and_multicam_direct_bgra) {
+    // 1. Verify push_frame_copy() recycles pooled buffers cleanly across 90 frames @ 60 fps
+    //    with 100 ms fixed delay and +/-15 ms Wi-Fi arrival jitter (zero drops, smooth output).
+    lv::VideoPlayoutConfig cfg{};
+    cfg.fixed_delay_mode = true;
+    cfg.target_delay_ms = 100;
+    lv::VideoPlayoutBuffer buf(cfg);
+
+    lv::Image src;
+    src.allocate(64, 36, lv::PixelOrder::kBGRA);
+
+    const uint64_t base_us = 5'000'000ull;
+    const uint32_t jitter_ms[] = {0, 14, 3, 15, 7, 1, 12, 5, 11, 2};
+    uint32_t next_push = 0;
+    uint64_t out_seq = 0;
+    std::shared_ptr<const lv::Image> held;
+    int released = 0;
+    for (uint64_t step_ms = 0; step_ms <= 1700; step_ms += 4) {
+        const uint64_t sim_us = base_us + step_ms * 1000ull;
+        while (next_push < 90) {
+            const uint32_t media_ts = 2'000'000u + next_push * 16667u;
+            const uint64_t arrival_us =
+                base_us + uint64_t(next_push) * 16667ull + uint64_t(jitter_ms[next_push % 10]) * 1000ull;
+            if (arrival_us > sim_us) break;
+            std::memset(src.data.data(), int(20 + (next_push & 0x7F)), src.data.size());
+            buf.push_frame_copy(src, next_push + 1, media_ts, arrival_us, (next_push % 30 == 0), false);
+            ++next_push;
+        }
+        if (buf.poll_frame_shared(sim_us, held, out_seq) && held && held->width == 64) {
+            ++released;
+        }
+    }
+    const auto st = buf.stats();
+    CHECK(released >= 88);
+    CHECK(st.frames_dropped_late == 0);
+    CHECK(st.frames_dropped_corrupt == 0);
+
+    // 2. Verify MultiCamManager::copy_latest_frame_bgra() zero-alloc direct copy API
+    lv::MultiCamManager mgr;
+    lv::MultiCamConfig mcfg;
+    mcfg.bind_ip = "127.0.0.1";
+    mcfg.base_port = 0;
+    mcfg.max_slots = 2;
+    mcfg.publish_video_bus = false;
+    mcfg.video_delay_ms = 10;
+    mcfg.video_fixed_delay = true;
+    REQUIRE(mgr.start(mcfg));
+
+    lv::SenderConfig sc;
+    sc.dest_ip = "127.0.0.1";
+    sc.dest_port = mgr.base_port();
+    sc.codec = lv::VideoCodecId::kLanVidDct;
+    sc.fec_group_size = 0;
+    sc.threads = 1;
+    lv::UdpSender tx(sc);
+    REQUIRE(tx.init());
+
+    lv::Image frame;
+    frame.allocate(64, 48, lv::PixelOrder::kBGRA);
+    std::memset(frame.data.data(), 0x5A, frame.data.size());
+    lv::CodecParams cp;
+    cp.width = 64;
+    cp.height = 48;
+    cp.quality = 85;
+    cp.slice_height = 16;
+
+    for (uint32_t f = 1; f <= 5; ++f) {
+        tx.send_frame(frame, cp, f, f * 16667u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+
+    uint64_t seq = 0;
+    int w = 0, h = 0;
+    // Buffer too small -> returns -1 and populates w/h without advancing seq
+    uint8_t tiny[16]{};
+    int rc = 0;
+    for (int tries = 0; tries < 40 && rc == 0; ++tries) {
+        rc = mgr.copy_latest_frame_bgra(0, tiny, sizeof(tiny), w, h, seq);
+        if (rc == 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(rc == -1);
+    CHECK(w == 64 && h == 48);
+    CHECK(seq == 0);
+
+    // Adequately sized buffer -> returns 1 and advances seq; immediate re-call returns 0
+    std::vector<uint8_t> dst(size_t(w) * size_t(h) * 4u);
+    CHECK(mgr.copy_latest_frame_bgra(0, dst.data(), dst.size(), w, h, seq) == 1);
+    CHECK(seq > 0);
+    CHECK(mgr.copy_latest_frame_bgra(0, dst.data(), dst.size(), w, h, seq) == 0);
+    mgr.stop();
 }

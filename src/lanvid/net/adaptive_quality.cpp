@@ -27,7 +27,9 @@ void AdaptiveQualityController::reset(const AdaptiveQualityConfig& cfg) {
 }
 
 void AdaptiveQualityController::set_target_bitrate_kbps(uint32_t kbps) {
-    bitrate_kbps_ = std::clamp<uint32_t>(kbps, cfg_.bitrate_min_kbps, cfg_.bitrate_max_kbps);
+    const uint32_t clamped = std::clamp<uint32_t>(kbps, cfg_.bitrate_min_kbps, 200000u);
+    cfg_.bitrate_max_kbps = clamped;
+    bitrate_kbps_ = clamped;
 }
 
 bool AdaptiveQualityController::on_feedback(const FeedbackPayload& fb, uint64_t now_us) {

@@ -129,6 +129,12 @@ public:
     // Latest decoded frame of a slot as BGRA. Returns false if there is no new frame since `seq`.
     bool latest_frame(uint32_t slot, Image& out, uint64_t& seq) const;
 
+    // Zero-allocation direct copy of the latest decoded BGRA frame into caller buffer `dst`.
+    // Returns 1 if a new frame was copied (`seq`, `out_w`, `out_h` updated), 0 if no new frame,
+    // or -1 if `cap` is too small (`out_w`, `out_h` populated so caller can grow `dst`).
+    int copy_latest_frame_bgra(uint32_t slot, uint8_t* dst, size_t cap, int& out_w, int& out_h,
+                               uint64_t& inout_seq) const;
+
     // Merges Tally / battery / temperature / label from the Tally & Intercom server (matched by IP).
     void update_camera_telemetry(const std::vector<StudioCameraInfo>& cams);
 
@@ -195,6 +201,7 @@ public:
 
 private:
     Slot* slot_ptr(uint32_t i) const;
+    std::shared_ptr<UdpReceiver> slot_rx_snapshot(const Slot* s) const;
     int slot_for_sender(uint32_t ip_be, uint16_t port, bool allow_assign);
     bool ensure_receiver(uint32_t i);
     void demux_loop();

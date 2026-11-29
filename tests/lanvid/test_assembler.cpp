@@ -253,3 +253,60 @@ TEST(udp_loopback_sender_receiver_end_to_end) {
     CHECK(rx.assembler_stats().crc_errors == 0);
     CHECK(lv::psnr_luma(src, last_img) >= 38.0);
 }
+
+TEST(assembler_early_speculative_pli_on_inter_frame_head_of_line_stall) {
+    // At 100 ms playout delay (80 ms assembly timeout), if an H.265 inter-frame misses a packet
+    // while newer frames (gap >= 2) are already arriving, FrameAssembler must issue an early
+    // speculative PLI around ~28-35 ms (instead of stalling the full 80 ms before requesting IDR),
+    // WITHOUT prematurely aborting the frame so late/reordered packets can still complete it.
+    lv::AssemblerConfig acfg;
+    acfg.frame_timeout_us = 80000;
+    acfg.async_inter_decode = false;
+    lv::FrameAssembler asm_(acfg, [](const lv::CompletedFrame&) {});
+
+    std::atomic<int> pli_count{0};
+    asm_.set_pli_callback([&](uint32_t) { pli_count.fetch_add(1, std::memory_order_relaxed); });
+
+    lv::PacketizerConfig pcfg;
+    pcfg.mtu = 400;
+    pcfg.enable_crc = true;
+    pcfg.fec_group_size = 0;
+    pcfg.extra_flags = lv::encode_codec_flags(lv::VideoCodecId::kH265);
+    std::atomic<uint16_t> seq{1};
+
+    std::vector<uint8_t> dummy_au(1200, 0x2A);
+    auto make_inter_pkts = [&](uint32_t fid, uint32_t ts) {
+        std::vector<std::vector<uint8_t>> pkts;
+        lv::packetize_slice(fid, ts, 0, 1, dummy_au.data(), dummy_au.size(), pcfg, seq,
+                            [&](const uint8_t* d, size_t n) { pkts.emplace_back(d, d + n); });
+        return pkts;
+    };
+
+    auto f1 = make_inter_pkts(1, 0);
+    auto f2 = make_inter_pkts(2, 16667);
+    auto f3 = make_inter_pkts(3, 33334);
+    REQUIRE(f1.size() >= 3);
+
+    const uint64_t t0 = 1'000'000ull;
+    // Deliver frame 1 missing fragment #1 (simulating Wi-Fi drop/delay)
+    for (size_t i = 0; i < f1.size(); ++i) {
+        if (i == 1) continue;
+        REQUIRE(asm_.ingest_datagram(f1[i].data(), f1[i].size(), t0) == lv::PacketParseStatus::kOk);
+    }
+    asm_.poll(t0 + 16000);
+    CHECK(pli_count.load() == 0);  // too early & no gap>=2 yet
+
+    // Deliver complete frames 2 and 3 at +16 ms and +32 ms
+    for (const auto& p : f2) REQUIRE(asm_.ingest_datagram(p.data(), p.size(), t0 + 16000) == lv::PacketParseStatus::kOk);
+    for (const auto& p : f3) REQUIRE(asm_.ingest_datagram(p.data(), p.size(), t0 + 32000) == lv::PacketParseStatus::kOk);
+    asm_.poll(t0 + 32000);
+
+    // Early speculative PLI MUST have fired at +32 ms (long before 80 ms timeout!),
+    // and frame 1 MUST NOT have been prematurely aborted/concealed yet.
+    CHECK(pli_count.load() == 1);
+    CHECK(asm_.stats().frames_concealed == 0);
+
+    // Polling again at +40 ms must NOT spam another early PLI for the same stalled frame.
+    asm_.poll(t0 + 40000);
+    CHECK(pli_count.load() == 1);
+}

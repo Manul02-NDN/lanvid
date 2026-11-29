@@ -28,9 +28,17 @@ namespace {
 
 void set_sockbuf_best_effort(int fd, int opt, int requested) {
     if (requested <= 0) return;
-    // On macOS / restricted Linux sysctl, requesting 16 MB can fail; step down gracefully so we still
-    // get the largest buffer allowed (e.g. 8 MB -> 4 MB -> 2 MB -> 1 MB) instead of default 256 KB.
-    for (int sz = requested; sz >= 262144; sz /= 2) {
+    // On macOS / restricted Linux sysctl, requesting 16–32 MB can fail (macOS kern.ipc.maxsockbuf=8MB
+    // typically allows ~7 MB after mbuf overhead). Step gently through MB increments before halving
+    // so we secure ~7 MB instead of falling straight from 8 MB to 4 MB.
+    static constexpr int kSteps[] = {
+        32 * 1024 * 1024, 16 * 1024 * 1024, 12 * 1024 * 1024, 8 * 1024 * 1024,
+        7 * 1024 * 1024,  6 * 1024 * 1024,  5 * 1024 * 1024,  4 * 1024 * 1024,
+        2 * 1024 * 1024,  1 * 1024 * 1024,  512 * 1024,       256 * 1024,
+    };
+    if (::setsockopt(fd, SOL_SOCKET, opt, &requested, sizeof(requested)) == 0) return;
+    for (int sz : kSteps) {
+        if (sz >= requested) continue;
         if (::setsockopt(fd, SOL_SOCKET, opt, &sz, sizeof(sz)) == 0) return;
     }
 }
@@ -279,7 +287,17 @@ int UdpSocket::send_to(const uint8_t* data, size_t len, const Endpoint& dst) con
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = dst.ipv4_be;
     sa.sin_port = htons(dst.port);
-    return int(::sendto(fd_, data, len, 0, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)));
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        const ssize_t n = ::sendto(fd_, data, len, 0, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
+        if (n >= 0) return int(n);
+        if (errno == EINTR) continue;
+        if ((errno == ENOBUFS || errno == EAGAIN || errno == EWOULDBLOCK) && attempt < 4) {
+            ::usleep(useconds_t(120 * (attempt + 1)));
+            continue;
+        }
+        return -1;
+    }
+    return -1;
 }
 
 int UdpSocket::send_to_qos(const uint8_t* data, size_t len, const Endpoint& dst, QosTrafficClass cls) const {
@@ -338,9 +356,20 @@ int UdpSocket::send_batch(const DatagramView* msgs, int count, const Endpoint& d
 #else
     int sent = 0;
     for (int i = 0; i < count; ++i) {
-        const ssize_t n = ::sendto(fd_, msgs[i].data, msgs[i].len, 0,
-                                   reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
-        if (n == ssize_t(msgs[i].len)) ++sent;
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            const ssize_t n = ::sendto(fd_, msgs[i].data, msgs[i].len, 0,
+                                       reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
+            if (n == ssize_t(msgs[i].len)) {
+                ++sent;
+                break;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == ENOBUFS || errno == EAGAIN || errno == EWOULDBLOCK) && attempt < 4) {
+                ::usleep(useconds_t(120 * (attempt + 1)));
+                continue;
+            }
+            break;
+        }
     }
     return sent;
 #endif

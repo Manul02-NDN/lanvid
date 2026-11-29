@@ -21,6 +21,7 @@ final class DuoSyncBrowser: ObservableObject {
     @Published private(set) var status = ""
 
     var onRemoteDuoCommand: ((_ tally: ProTallyState?, _ focus: Float?, _ iso: Float?, _ shutter: Int?, _ wb: Float?, _ timecode: String?) -> Void)?
+    var onStudiosUpdated: (([DiscoveredStudio]) -> Void)?
 
     private var browser: NWBrowser?
     private var resolving: [String: NWConnection] = [:]
@@ -92,6 +93,37 @@ final class DuoSyncBrowser: ObservableObject {
     func pauseActiveSweep() {
         sweepTask?.cancel()
         sweepTask = nil
+    }
+
+    /// Fully suspends active Wi-Fi discovery (UDP sweep + Bonjour mDNS browsing, and Duo listener when not in Duo mode)
+    /// during live video streaming to eliminate iOS mDNS/AWDL off-channel Wi-Fi latency spikes.
+    /// Keeps already-discovered `studios` / `intercomDesks` lists intact for UI display.
+    func pauseForStreaming(keepDuoListener: Bool) {
+        sweepTask?.cancel()
+        sweepTask = nil
+        browser?.cancel()
+        browser = nil
+        for c in resolving.values { c.cancel() }
+        resolving.removeAll()
+        searching = false
+        if !keepDuoListener {
+            listener?.cancel()
+            listener = nil
+        }
+    }
+
+    /// Resumes passive Bonjour discovery + Duo listener after live video streaming stops.
+    func resumeAfterStreaming(localRole: DuoRole, localLabel: String, demoMode: Bool) {
+        guard !demoMode else { return }
+        self.localRole = localRole
+        self.localLabel = localLabel
+        self.localServiceName = "\(localLabel) (\(UIDevice.current.name))"
+        if browser == nil {
+            startBonjourBrowser()
+        }
+        if listener == nil {
+            startDuoListener()
+        }
     }
 
     /// Sends a lightweight Duo Sync state or Director Companion control packet to a paired iPhone over unicast UDP.
@@ -413,6 +445,7 @@ final class DuoSyncBrowser: ObservableObject {
         } else {
             studios.append(ep)
         }
+        onStudiosUpdated?(studios)
     }
 
     private func upsertIntercomDesk(_ desk: DiscoveredIntercomDesk) {

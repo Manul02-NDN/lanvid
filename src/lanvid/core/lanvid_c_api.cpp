@@ -438,6 +438,7 @@ struct LvTallyIntercomHandle {
 
 struct LvMultiCamHandle {
     lv::MultiCamManager mgr;
+    std::atomic<void*> bound_tally_eng{nullptr};
 };
 
 namespace {
@@ -624,6 +625,9 @@ int lv_sdk_sender_start(LvSenderHandle* handle, const LV_SenderConfig* cfg) {
     scfg.adaptive.q_max = std::clamp(cfg->q_max > 0 ? cfg->q_max : 85, scfg.adaptive.q_min, 100);
     scfg.adaptive.initial_q = std::clamp(cfg->quality > 0 ? cfg->quality : 80, 1, 100);
     scfg.adaptive.initial_bitrate_kbps = scfg.bitrate_kbps;
+    // Cap AIMD recovery to the user's configured bitrate ceiling so Wi-Fi cameras never overshoot
+    // e.g. 20 Mbps -> 50 Mbps and induce router bufferbloat / latency spikes!
+    scfg.adaptive.bitrate_max_kbps = std::max<uint32_t>(scfg.bitrate_kbps, scfg.adaptive.bitrate_min_kbps);
 
     handle->codec_params = {};
     handle->codec_params.width = cfg->width;
@@ -695,12 +699,13 @@ int lv_sender_push_packed_frame(LvSenderHandle* handle, const uint8_t* data, int
     cp.height = height;
     cp.quality = handle->resolve_quality();
 
-    const uint32_t fid = handle->ext_frame_id.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t fid = handle->ext_frame_id.load(std::memory_order_relaxed);
     const uint32_t ts = timestamp_us ? timestamp_us : lv::now_us32();
     const uint64_t t0 = lv::now_us();
     const bool ok = handle->sender->send_frame(handle->ext_img, cp, fid, ts);
     const uint64_t t1 = lv::now_us();
     if (!ok) return LV_ERR_CODEC;
+    handle->ext_frame_id.store(fid + 1, std::memory_order_relaxed);
     handle->state.store(LV_STATE_CONNECTED, std::memory_order_relaxed);
     handle->record_encode_sample(double(t1 - t0) / 1000.0, width, height);
     return LV_OK;
@@ -762,12 +767,13 @@ int lv_sender_push_yuv_planes_ex(LvSenderHandle* handle, const LV_YuvPlanes* pla
     cp.chroma = lv::ChromaFormat::k420;
     cp.quality = handle->resolve_quality();
 
-    const uint32_t fid = handle->ext_frame_id.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t fid = handle->ext_frame_id.load(std::memory_order_relaxed);
     const uint32_t ts = timestamp_us ? timestamp_us : lv::now_us32();
     const uint64_t t0 = lv::now_us();
     const bool ok = handle->sender->send_frame_yuv420(send_yuv, cp, fid, ts);
     const uint64_t t1 = lv::now_us();
     if (!ok) return LV_ERR_CODEC;
+    handle->ext_frame_id.store(fid + 1, std::memory_order_relaxed);
     handle->state.store(LV_STATE_CONNECTED, std::memory_order_relaxed);
     handle->record_encode_sample(double(t1 - t0) / 1000.0, out_w, out_h);
     return LV_OK;
@@ -812,12 +818,13 @@ int lv_sender_push_cvpixelbuffer(LvSenderHandle* handle, const void* cv_pixel_bu
 
     const int even_w = width & ~1;
     const int even_h = height & ~1;
-    const uint32_t fid = handle->ext_frame_id.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t fid = handle->ext_frame_id.load(std::memory_order_relaxed);
     const uint32_t ts = timestamp_us ? timestamp_us : lv::now_us32();
     const uint64_t t0 = lv::now_us();
     const bool ok = handle->sender->send_frame_native(cv_pixel_buffer_ref, even_w, even_h, fid, ts);
     const uint64_t t1 = lv::now_us();
     if (!ok) return LV_ERR_CODEC;
+    handle->ext_frame_id.store(fid + 1, std::memory_order_relaxed);
     handle->state.store(LV_STATE_CONNECTED, std::memory_order_relaxed);
     handle->record_encode_sample(double(t1 - t0) / 1000.0, even_w, even_h);
     return LV_OK;
@@ -1618,16 +1625,13 @@ void lv_multicam_release_slot(LvMultiCamHandle* mc, uint32_t slot) {
 int lv_multicam_get_latest_frame_bgra(LvMultiCamHandle* mc, uint32_t slot, uint8_t* buf, size_t cap, int* width,
                                       int* height, uint64_t* seq) {
     if (!mc || !seq) return LV_ERR_INVALID_ARG;
-    lv::Image img;
+    int w = 0, h = 0;
     uint64_t s = *seq;
-    if (!mc->mgr.latest_frame(slot, img, s)) return 0;
-    if (width) *width = img.width;
-    if (height) *height = img.height;
-    const size_t need = size_t(img.width) * size_t(img.height) * 4;
-    if (!buf || cap < need) return LV_ERR_BUFFER_TOO_SMALL;
-    for (int y = 0; y < img.height; ++y)
-        std::memcpy(buf + size_t(y) * size_t(img.width) * 4, img.data.data() + size_t(y) * img.stride,
-                    size_t(img.width) * 4);
+    const int rc = mc->mgr.copy_latest_frame_bgra(slot, buf, cap, w, h, s);
+    if (rc == 0) return 0;
+    if (width) *width = w;
+    if (height) *height = h;
+    if (rc < 0) return LV_ERR_BUFFER_TOO_SMALL;
     *seq = s;
     return 1;
 }
@@ -1701,9 +1705,12 @@ int lv_multicam_sync_tally_telemetry(LvMultiCamHandle* mc, LvTallyIntercomHandle
     if (!mc || !studio || !studio->eng) return LV_ERR_INVALID_ARG;
     mc->mgr.update_camera_telemetry(studio->eng->studio_cameras());
     lv::TallyIntercomEngine* eng = studio->eng.get();
-    mc->mgr.set_idr_callback([eng](uint32_t /*slot*/, uint32_t camera_id) {
-        if (eng && camera_id != 0) eng->studio_request_keyframe(camera_id);
-    });
+    if (mc->bound_tally_eng.load(std::memory_order_acquire) != eng) {
+        mc->mgr.set_idr_callback([eng](uint32_t /*slot*/, uint32_t camera_id) {
+            if (eng && camera_id != 0) eng->studio_request_keyframe(camera_id);
+        });
+        mc->bound_tally_eng.store(eng, std::memory_order_release);
+    }
     return LV_OK;
 }
 

@@ -117,6 +117,7 @@ double SeqLossTracker::loss_percent(int reorder_margin) const {
 FrameAssembler::FrameAssembler(const AssemblerConfig& cfg, FrameCallback on_frame,
                                ThreadPool* decode_pool)
     : cfg_(cfg),
+      frame_timeout_us_(cfg.frame_timeout_us > 0 ? cfg.frame_timeout_us : 25000ull),
       conceal_mode_(uint8_t(cfg.conceal)),
       on_frame_(std::move(on_frame)),
       pool_(decode_pool),
@@ -879,18 +880,58 @@ void FrameAssembler::try_fec_recover(FrameSlot& slot, SliceSlot& ss, uint16_t sl
 }
 
 void FrameAssembler::try_finalize_ready(uint64_t now_us) {
-    for (size_t idx : active_slots_sorted()) {
-        FrameSlot& s = slots_[idx];
+    const uint64_t tmo_us = frame_timeout_us_.load(std::memory_order_relaxed);
+    const auto ordered = active_slots_sorted();
+
+    // If a newer slot already contains a 100% complete IDR keyframe while an older inter-frame slot
+    // has stalled incomplete for >= 16 ms, fast-forward past the dead P-frame straight to the clean IDR!
+    size_t ready_idr_pos = ordered.size();
+    for (size_t pos = 0; pos < ordered.size(); ++pos) {
+        const FrameSlot& cand = slots_[ordered[pos]];
+        if (cand.active && cand.codec != VideoCodecId::kLanVidDct && cand.is_keyframe &&
+            cand.slices_dispatched >= cand.total_slices) {
+            ready_idr_pos = pos;
+        }
+    }
+
+    for (size_t pos = 0; pos < ordered.size(); ++pos) {
+        FrameSlot& s = slots_[ordered[pos]];
         if (!s.active) continue;
         const bool all_dispatched = s.slices_dispatched >= s.total_slices;
         const bool all_done = s.slices_done.load(std::memory_order_acquire) >= s.total_slices &&
                               s.in_flight.load(std::memory_order_acquire) == 0;
         const bool timed_out =
-            cfg_.frame_timeout_us > 0 && now_us >= s.first_arrival_us &&
-            (now_us - s.first_arrival_us) >= cfg_.frame_timeout_us;
-        if (all_dispatched || all_done || timed_out) {
+            tmo_us > 0 && now_us >= s.first_arrival_us &&
+            (now_us - s.first_arrival_us) >= tmo_us;
+        const bool superseded_by_ready_idr =
+            ready_idr_pos < ordered.size() && pos < ready_idr_pos &&
+            now_us >= s.first_arrival_us && (now_us - s.first_arrival_us) >= 16000ull;
+        if (all_dispatched || all_done || timed_out || superseded_by_ready_idr) {
             finalize_slot(s, now_us);
         } else {
+            // Early speculative PLI for H.264/H.265 head-of-line stalls:
+            // When `pos == 0` is incomplete while newer frames (gap >= 2) are ALREADY arriving and
+            // >= 28 ms have elapsed, Wi-Fi is actively delivering later frames rather than paused in
+            // an A-MPDU burst — meaning packets of `s` were genuinely dropped. Request a rate-limited
+            // IDR early WITHOUT aborting `s`: if delayed packets do arrive before `tmo_us`, `s` still
+            // completes cleanly; if lost, the fresh IDR arrives ~50 ms sooner (inside the 100 ms
+            // playout buffer!) so `superseded_by_ready_idr` switches smoothly with zero freeze.
+            if (pos == 0 && s.codec != VideoCodecId::kLanVidDct && ordered.size() >= 2 &&
+                !awaiting_idr() && now_us >= s.first_arrival_us &&
+                (now_us - s.first_arrival_us) >= 28000ull) {
+                const FrameSlot& newest = slots_[ordered.back()];
+                const int32_t newer_gap = frame_diff(newest.frame_id, s.frame_id);
+                constexpr uint64_t kEarlyPliCooldownUs = 150000ull;
+                const bool fresh_fid = !has_early_pli_fid_ || last_early_pli_fid_ != s.frame_id;
+                const bool cooled = (last_early_pli_us_ == 0 || now_us < last_early_pli_us_ ||
+                                     (now_us - last_early_pli_us_) >= kEarlyPliCooldownUs);
+                if (newer_gap >= 2 && fresh_fid && cooled) {
+                    has_early_pli_fid_ = true;
+                    last_early_pli_fid_ = s.frame_id;
+                    last_early_pli_us_ = now_us;
+                    trigger_pli(s.frame_id, now_us, false);
+                }
+            }
             break;
         }
     }
@@ -953,10 +994,14 @@ void FrameAssembler::ingest_video_packet(const PacketHeader& h, const uint8_t* p
     }
 
     const size_t target_idx = size_t(h.frame_id & (kNumSlots - 1));
+    const uint64_t tmo_us = frame_timeout_us_.load(std::memory_order_relaxed);
+    // Scale allowed in-flight frame span with the assembly timeout (e.g. 25 ms -> 2 frames, 80 ms -> 6 frames,
+    // 160 ms -> 11 frames) so Wi-Fi A-MPDU burst jitter never prematurely aborts frames inside a 100+ ms buffer!
+    const int32_t max_gap = std::clamp<int32_t>(int32_t(tmo_us / 16000ull) + 1, 2, int32_t(kNumSlots) - 1);
     for (size_t idx : active_slots_sorted()) {
         FrameSlot& s = slots_[idx];
         const int32_t gap = frame_diff(h.frame_id, s.frame_id);
-        if (gap >= 2 || (idx == target_idx && gap > 0)) {
+        if (gap >= max_gap || (idx == target_idx && gap > 0)) {
             finalize_slot(s, now_us);
         }
     }

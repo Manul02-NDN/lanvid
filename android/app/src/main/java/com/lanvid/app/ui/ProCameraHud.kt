@@ -386,6 +386,38 @@ fun ProEncoderDrawer(
                 StudioPill("Майстер 80M", state.bitrateMbps.toInt() == 80) { onStateChange(state.copy(bitrateMbps = 80f)) }
             }
             HorizontalDivider(color = Studio.border)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Затримка буфера (Playout)", color = Studio.text2, fontSize = 12.sp)
+                Text("${state.syncedDelayMs} мс", style = Bm.mono(12.sp), color = Studio.accent)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                StudioPill("Статична", state.syncedFixedDelay) {
+                    onStateChange(state.copy(syncedFixedDelay = true))
+                }
+                StudioPill("Авто Wi-Fi", !state.syncedFixedDelay) {
+                    onStateChange(state.copy(syncedFixedDelay = false))
+                }
+            }
+            Slider(
+                value = state.syncedDelayMs.toFloat().coerceIn(10f, 500f),
+                onValueChange = { raw ->
+                    val snapped = ((raw / 5f).toInt() * 5).coerceIn(5, 500)
+                    onStateChange(state.copy(syncedDelayMs = snapped))
+                },
+                valueRange = 10f..500f,
+                colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Studio.accent, inactiveTrackColor = Studio.surface3),
+            )
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(16, 33, 50, 100, 150, 250).forEach { ms ->
+                    StudioPill("${ms} мс", state.syncedDelayMs == ms && state.syncedFixedDelay) {
+                        onStateChange(state.copy(syncedDelayMs = ms, syncedFixedDelay = true))
+                    }
+                }
+            }
+            HorizontalDivider(color = Studio.border)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf("Rec.709", "Flat", "Log").forEach { p ->
                     StudioPill(p, state.colorProfile == p) { onStateChange(state.copy(colorProfile = p)) }

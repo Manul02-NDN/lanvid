@@ -6,6 +6,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
+
 #include "codec/dct.hpp"
 #include "common/clock.hpp"
 #include "common/network_interfaces.hpp"
@@ -189,8 +193,24 @@ void UdpSender::send_encoded_slice(uint32_t frame_id, uint32_t capture_ts_us, in
     PacketizerConfig pcfg;
     pcfg.mtu = cfg_.mtu;
     pcfg.enable_crc = cfg_.enable_crc;
-    pcfg.fec_group_size = fec_group_size_.load(std::memory_order_relaxed);
+    uint16_t fec_g = fec_group_size_.load(std::memory_order_relaxed);
+    // Tighten XOR FEC on keyframes (1 parity per <=4 data packets) so IDR frames survive Wi-Fi loss cleanly.
+    if ((extra_flags & kFlagKeyFrame) != 0 && fec_g > 4) {
+        fec_g = 4;
+    }
+    pcfg.fec_group_size = fec_g;
     pcfg.extra_flags = extra_flags;
+
+    const bool is_loopback = (reinterpret_cast<const uint8_t*>(&dst_.ipv4_be)[0] == 127u);
+    const size_t est_frags = (size + 1300) / 1300;
+    // Auto micro-pacing ONLY for genuinely large bursts (e.g. IDR keyframes / scene cuts >= 48 frags / ~62 KB)
+    // on real LAN/Wi-Fi links — normal P-frames send immediately at zero added latency!
+    // Uses Mach absolute deadlines on Apple so XNU timer coalescing never stalls AVFoundation's capture queue.
+    const bool auto_micro_pace = (cfg_.pace_mbps <= 0.0) && !is_loopback && (est_frags >= 48);
+    const int batch_limit = auto_micro_pace ? 10 : 32;
+    const uint64_t pace_gap_us = auto_micro_pace
+                                     ? std::clamp<uint64_t>(2400ull / std::max<size_t>(1, est_frags / 10), 50ull, 180ull)
+                                     : 0ull;
 
     std::unique_lock<std::mutex> send_lk(pace_mu_);
     if (cfg_.pace_mbps <= 0.0 && cfg_.mtu <= 1500) {
@@ -198,9 +218,24 @@ void UdpSender::send_encoded_slice(uint32_t frame_id, uint32_t capture_ts_us, in
         uint8_t batch_storage[kMaxBatch][1500];
         DatagramView views[kMaxBatch];
         int count = 0;
+        int batches_flushed = 0;
 
         auto flush_batch = [&]() {
             if (count == 0) return;
+            if (auto_micro_pace && batches_flushed > 0 && pace_gap_us > 0) {
+                send_lk.unlock();
+#if defined(__APPLE__)
+                static const mach_timebase_info_data_t tb = [] {
+                    mach_timebase_info_data_t t{};
+                    mach_timebase_info(&t);
+                    return t;
+                }();
+                mach_wait_until(mach_absolute_time() + pace_gap_us * 1000ull * tb.denom / tb.numer);
+#else
+                std::this_thread::sleep_for(std::chrono::microseconds(pace_gap_us));
+#endif
+                send_lk.lock();
+            }
             int sent = primary_link_down_.load(std::memory_order_acquire)
                            ? 0
                            : sock_.send_batch_qos(views, count, dst_, QosTrafficClass::kVideo);
@@ -241,6 +276,7 @@ void UdpSender::send_encoded_slice(uint32_t frame_id, uint32_t capture_ts_us, in
                 send_errors_.fetch_add(uint64_t(count - std::max(0, sent)), std::memory_order_relaxed);
             }
             count = 0;
+            ++batches_flushed;
         };
 
         packetize_slice(frame_id, capture_ts_us, uint16_t(slice_id), uint16_t(total_slices), data,
@@ -249,7 +285,7 @@ void UdpSender::send_encoded_slice(uint32_t frame_id, uint32_t capture_ts_us, in
                                 packets_dropped_sim_.fetch_add(1, std::memory_order_relaxed);
                                 return;
                             }
-                            if (count == kMaxBatch) flush_batch();
+                            if (count >= batch_limit) flush_batch();
                             std::memcpy(batch_storage[count], dgram, len);
                             views[count] = {batch_storage[count], len};
                             ++count;
@@ -463,6 +499,7 @@ void UdpSender::set_adaptive_quality(bool enabled, int q_min, int q_max, int cur
     c.q_max = std::clamp(q_max, c.q_min, 100);
     c.initial_q = std::clamp(current_q, c.q_min, c.q_max);
     c.initial_bitrate_kbps = target_bitrate_kbps_.load(std::memory_order_relaxed);
+    c.bitrate_max_kbps = std::max<uint32_t>(c.initial_bitrate_kbps, c.bitrate_min_kbps);
     cfg_.adaptive = c;
     aq_.reset(c);
 }
@@ -567,7 +604,9 @@ void UdpSender::service_control_locked() {
             rh.timestamp_us = pp.t3_server_send_us;
             uint8_t out[64];
             const size_t out_n = write_packet(out, sizeof(out), rh, pp_bytes, sizeof(pp_bytes));
-            if (out_n && sock_.send_to_qos(out, out_n, peer, QosTrafficClass::kSyncControl) == int(out_n)) {
+            // Keep the active video UDP socket pinned to a single stable traffic class (avoid flipping
+            // Darwin SO_NET_SERVICE_TYPE VI <-> VO on every Ping/Pong, which resets XNU flow queues!).
+            if (out_n && sock_.send_to(out, out_n, peer) == int(out_n)) {
                 pongs_sent_.fetch_add(1, std::memory_order_relaxed);
             }
         } else if (h.type == PacketType::kFeedback) {

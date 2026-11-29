@@ -160,9 +160,26 @@ struct TallyIntercomEngine::Impl {
     ~Impl() { destroy_codec(); }
 
     int find_or_alloc_cam_locked(uint32_t cid, const Endpoint& ep, uint64_t now = 0) {
-        for (int i = 0; i < kMaxStudioCameras; ++i) {
-            if (cams[i].used && ((cid != 0 && cams[i].camera_id == cid) || (ep.valid() && cams[i].ep == ep))) {
-                return i;
+        // 1. Exact live UDP endpoint match first (prevents two different devices colliding)
+        if (ep.valid()) {
+            for (int i = 0; i < kMaxStudioCameras; ++i) {
+                if (cams[i].used && cams[i].ep == ep) {
+                    if (cid != 0) cams[i].camera_id = cid;
+                    return i;
+                }
+            }
+        }
+        // 2. Match by camera_id if no remote endpoint was given (studio-side API) OR same IP / stale slot
+        if (cid != 0) {
+            for (int i = 0; i < kMaxStudioCameras; ++i) {
+                if (!cams[i].used || cams[i].camera_id != cid) continue;
+                const bool same_host =
+                    (!ep.valid() || !cams[i].ep.valid() || cams[i].ep.ipv4_be == ep.ipv4_be);
+                const bool stale = (now > 0 && cams[i].last_seen_us != 0 && now > cams[i].last_seen_us &&
+                                    (now - cams[i].last_seen_us) > 5'000'000ull);
+                if (same_host || stale) {
+                    return i;
+                }
             }
         }
         for (int i = 0; i < kMaxStudioCameras; ++i) {

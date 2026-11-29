@@ -238,7 +238,14 @@ fun BroadcastScreen(
     var traffic by remember { mutableStateOf(TrafficState()) }
     var battery by remember { mutableIntStateOf(-1) }
     var batteryTempC by remember { mutableIntStateOf(34) }
-    var proState by remember { mutableStateOf(ProCameraState()) }
+    var proState by remember {
+        mutableStateOf(
+            ProCameraState(
+                syncedDelayMs = prefs.getInt("playoutDelayMs", 33).coerceIn(5, 500),
+                syncedFixedDelay = prefs.getBoolean("playoutFixedDelay", true)
+            )
+        )
+    }
     var tallyControlConnected by remember { mutableStateOf(false) }
     var dedicatedIntercomConnected by remember { mutableStateOf(false) }
 
@@ -407,6 +414,12 @@ fun BroadcastScreen(
             }
             tallyControlConnected = connected
             if (!connected) return@LaunchedEffect
+            // Push camera's persisted static delay & video profile to Studio/OBS immediately on connect
+            pushLocalConfigSync(ui, proState)
+            launch {
+                delay(450L)
+                pushLocalConfigSync(ui, proState)
+            }
             try {
                 while (true) delay(1000L)
             } finally {
@@ -480,12 +493,27 @@ fun BroadcastScreen(
                     val newTag = obj.optString("assignedCamTag", proState.assignedCamTag)
                     val syncRev = obj.optLong("syncRev", 0L)
                     val synced = obj.optBoolean("configSynced", false)
-                    val delayMs = obj.optInt("syncDelayMs", proState.syncedDelayMs).coerceIn(5, 250)
-                    val fixedDelay = obj.optBoolean("syncFixedDelay", proState.syncedFixedDelay)
+                    val prevSyncRev = proState.lastSyncRev
+                    val remoteSyncArrived = synced && syncRev > prevSyncRev
+                    val delayMs = if (remoteSyncArrived) {
+                        obj.optInt("syncDelayMs", proState.syncedDelayMs).coerceIn(5, 500)
+                    } else {
+                        proState.syncedDelayMs
+                    }
+                    val fixedDelay = if (remoteSyncArrived) {
+                        obj.optBoolean("syncFixedDelay", proState.syncedFixedDelay)
+                    } else {
+                        proState.syncedFixedDelay
+                    }
+                    if (remoteSyncArrived) {
+                        prefs.edit()
+                            .putInt("playoutDelayMs", delayMs)
+                            .putBoolean("playoutFixedDelay", fixedDelay)
+                            .apply()
+                    }
                     val nextLabel = newTag.ifBlank { obj.optString("label", proState.cameraLabel) }
                         .ifBlank { proState.cameraLabel }
 
-                    val prevSyncRev = proState.lastSyncRev
                     proState = proState.copy(
                         tally = tState,
                         remoteRec = obj.optBoolean("remoteRec", obj.optInt("rec", 0) != 0),
@@ -500,7 +528,7 @@ fun BroadcastScreen(
                         lastSyncRev = maxOf(prevSyncRev, syncRev)
                     )
 
-                    if (synced && syncRev > prevSyncRev) {
+                    if (remoteSyncArrived) {
                         val syncRes = obj.optInt("syncRes", -1)
                         val syncCodec = obj.optInt("syncCodec", -1)
                         val syncBitrateKbps = obj.optInt("syncBitrateKbps", 0)
@@ -1503,9 +1531,16 @@ fun BroadcastScreen(
                         ProEncoderDrawer(
                             state = proState,
                             onStateChange = { next ->
+                                val prevPro = proState
                                 val prevUi = ui
                                 val prevFps = proState.fps
                                 proState = next
+                                if (next.syncedDelayMs != prevPro.syncedDelayMs || next.syncedFixedDelay != prevPro.syncedFixedDelay) {
+                                    prefs.edit()
+                                        .putInt("playoutDelayMs", next.syncedDelayMs)
+                                        .putBoolean("playoutFixedDelay", next.syncedFixedDelay)
+                                        .apply()
+                                }
                                 val nextRes = when (next.resolution) {
                                     "4K UHD" -> ResolutionPreset.UHD_4K
                                     "1080p" -> ResolutionPreset.FHD_1080

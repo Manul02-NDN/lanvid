@@ -156,9 +156,13 @@ public:
 
     void set_conceal_mode(ConcealMode m) { conceal_mode_.store(uint8_t(m), std::memory_order_relaxed); }
     ConcealMode conceal_mode() const { return ConcealMode(conceal_mode_.load(std::memory_order_relaxed)); }
+    void set_frame_timeout_us(uint64_t timeout_us) {
+        frame_timeout_us_.store(std::clamp<uint64_t>(timeout_us, 5000ull, 400000ull), std::memory_order_relaxed);
+    }
+    uint64_t frame_timeout_us() const { return frame_timeout_us_.load(std::memory_order_relaxed); }
 
 private:
-    static constexpr size_t kNumSlots = 4;
+    static constexpr size_t kNumSlots = 16;
 
     enum class SliceState : uint8_t {
         kEmpty = 0,
@@ -256,6 +260,7 @@ private:
     std::vector<size_t> active_slots_sorted() const;
 
     AssemblerConfig cfg_;
+    std::atomic<uint64_t> frame_timeout_us_{25000};
     std::atomic<uint8_t> conceal_mode_{0};
     FrameCallback on_frame_;
     PliCallback on_pli_;
@@ -285,7 +290,7 @@ private:
     std::atomic<bool> decoder_is_hw_{false};
 
     // Async inter-frame decode worker (AssemblerConfig::async_inter_decode).
-    static constexpr size_t kMaxInterQueue = 16;  // ~270 ms @ 60 fps: covers a decoder session start-up
+    static constexpr size_t kMaxInterQueue = 24;  // ~400 ms @ 60 fps: absorbs burst catch-up & decoder startup
     std::thread vdec_thread_;
     std::mutex vdec_mu_;
     std::condition_variable vdec_cv_;
@@ -306,6 +311,9 @@ private:
     bool has_decoded_inter_frame_ = false;
     uint32_t last_decoded_inter_fid_ = 0;
     uint64_t last_pli_us_ = 0;
+    uint64_t last_early_pli_us_ = 0;
+    uint32_t last_early_pli_fid_ = 0;
+    bool has_early_pli_fid_ = false;
 
     SeqLossTracker seq_;
     mutable std::mutex stats_mu_;

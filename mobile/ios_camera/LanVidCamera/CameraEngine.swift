@@ -387,7 +387,12 @@ final class CameraEngine: NSObject, ObservableObject {
 
     // MARK: - Connection & Lifecycle
     @Published var destIp: String {
-        didSet { UserDefaults.standard.set(destIp, forKey: "cam_dest_ip") }
+        didSet {
+            UserDefaults.standard.set(destIp, forKey: "cam_dest_ip")
+            if !isAutoUpdatingDestIp && oldValue != destIp {
+                userManuallyPickedIp = true
+            }
+        }
     }
     @Published var videoPort: Int {
         didSet { UserDefaults.standard.set(videoPort, forKey: "cam_video_port") }
@@ -451,8 +456,29 @@ final class CameraEngine: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(assignedCamTag, forKey: "cam_assigned_tag") }
     }
     @Published var configSynced = false
-    @Published var syncedDelayMs: Int = 33
-    @Published var syncedFixedDelay = true
+    @Published var syncedDelayMs: Int {
+        didSet {
+            let clamped = max(5, min(500, syncedDelayMs))
+            if syncedDelayMs != clamped {
+                syncedDelayMs = clamped
+                return
+            }
+            guard oldValue != syncedDelayMs else { return }
+            UserDefaults.standard.set(syncedDelayMs, forKey: "cam_playout_delay_ms")
+            if !isApplyingRemoteSync {
+                scheduleDebouncedConfigSync()
+            }
+        }
+    }
+    @Published var syncedFixedDelay: Bool {
+        didSet {
+            guard oldValue != syncedFixedDelay else { return }
+            UserDefaults.standard.set(syncedFixedDelay, forKey: "cam_playout_fixed")
+            if !isApplyingRemoteSync {
+                sendLocalConfigSyncToStudio()
+            }
+        }
+    }
     @Published var isStreaming = false
     @Published var isPreviewActive = false
     @Published var isDemoMode = false
@@ -600,6 +626,8 @@ final class CameraEngine: NSObject, ObservableObject {
     }
     @Published var colorProfile = "Rec.709"
     private var isApplyingRemoteSync = false
+    private var isAutoUpdatingDestIp = false
+    private var userManuallyPickedIp = false
     private var localConfigSyncRev: UInt64 = 0
     private var lastRemoteConfigSyncRev: UInt64 = 0
     private var configSyncDebounceTask: Task<Void, Never>?
@@ -634,9 +662,8 @@ final class CameraEngine: NSObject, ObservableObject {
     // Device state owned on sessionQueue (never lockForConfiguration on Main Thread!)
     private nonisolated(unsafe) var primaryDevice: AVCaptureDevice?
     private nonisolated(unsafe) var secondaryDevice: AVCaptureDevice?
-    private nonisolated(unsafe) var isUsingVirtualRearDevice = false
-    private nonisolated(unsafe) var wideBaseZoomFactor: CGFloat = 1.0
-    private nonisolated(unsafe) var configuredIsFront = false
+    private nonisolated(unsafe) var activePhysicalBaseZoom: CGFloat = 1.0
+    private nonisolated(unsafe) var configuredLensKey: String = ""
     private nonisolated(unsafe) var configuredResolution: CineResolution?
     private nonisolated(unsafe) var configuredFps: Int = 0
     private nonisolated(unsafe) var configuredMultiCam = false
@@ -696,6 +723,9 @@ final class CameraEngine: NSObject, ObservableObject {
         self.cameraLabel = ud.string(forKey: "cam_label") ?? "CAM A"
         self.assignedCamNumber = ud.integer(forKey: "cam_assigned_number")
         self.assignedCamTag = ud.string(forKey: "cam_assigned_tag") ?? ""
+        let savedDelay = ud.integer(forKey: "cam_playout_delay_ms")
+        self.syncedDelayMs = (savedDelay >= 5 && savedDelay <= 500) ? savedDelay : 33
+        self.syncedFixedDelay = ud.object(forKey: "cam_playout_fixed") != nil ? ud.bool(forKey: "cam_playout_fixed") : true
         // Default to hardware OIS only (.off = 0 ms lookahead) using fresh v3 key so stale "ultra" (~2 s EIS) resets cleanly!
         let savedStab = StabilizationLevel(rawValue: ud.string(forKey: "cam_stabilization_level_v3") ?? "") ?? .off
         self.stabilizationLevel = savedStab
@@ -711,9 +741,12 @@ final class CameraEngine: NSObject, ObservableObject {
         }
         super.init()
 
-        // Critical: prevent AVCaptureSession from hijacking AVAudioSession behind IntercomAudioController!
+        // Critical: prevent AVCaptureSession from hijacking AVAudioSession behind IntercomAudioController
+        // AND disable automatic Wide Color / P3 reconfiguration so SDR sRGB/Rec.709 capture stays zero-lag!
         singleSession.automaticallyConfiguresApplicationAudioSession = false
+        singleSession.automaticallyConfiguresCaptureDeviceForWideColor = false
         multiCamSession?.automaticallyConfiguresApplicationAudioSession = false
+        multiCamSession?.automaticallyConfiguresCaptureDeviceForWideColor = false
 
         lv_init()
         UIDevice.current.isBatteryMonitoringEnabled = true
@@ -761,6 +794,9 @@ final class CameraEngine: NSObject, ObservableObject {
             }
         })
 
+        browser.onStudiosUpdated = { [weak self] studios in
+            self?.autoSelectDiscoveredStudioIfNeeded(studios)
+        }
         browser.onRemoteDuoCommand = { [weak self] tally, focus, iso, shutter, wb, tc in
             guard let self else { return }
             if let t = tally { self.tallyState = t }
@@ -873,11 +909,26 @@ final class CameraEngine: NSObject, ObservableObject {
         browser.start(localRole: duoRole, localLabel: cameraLabel, demoMode: isDemoMode)
     }
 
+    private func autoSelectDiscoveredStudioIfNeeded(_ studios: [DiscoveredStudio]) {
+        guard !isStreaming && !isIntercomActive && !isDemoMode, let preferred = studios.first else { return }
+        let clean = destIp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentStillOnline = studios.contains { $0.host == clean && Int($0.videoPort) == videoPort }
+        if clean.isEmpty || clean == "192.168.1.24" || (!userManuallyPickedIp && !currentStillOnline) {
+            isAutoUpdatingDestIp = true
+            defer { isAutoUpdatingDestIp = false }
+            destIp = preferred.host
+            videoPort = Int(preferred.videoPort)
+            tallyPort = Int(preferred.tallyPort)
+            extraVideoDestinations.removeAll { $0.host == preferred.host && $0.port == preferred.videoPort }
+        }
+    }
+
     func selectStudio(_ studio: DiscoveredStudio) {
         let wasStreaming = isStreaming && !isDemoMode
         let wasIntercom = isIntercomActive && !isDemoMode
         let videoChanged = (destIp != studio.host || videoPort != Int(studio.videoPort))
         let tallyChanged = (destIp != studio.host || tallyPort != Int(studio.tallyPort))
+        userManuallyPickedIp = true
         destIp = studio.host
         videoPort = Int(studio.videoPort)
         tallyPort = Int(studio.tallyPort)
@@ -1538,7 +1589,9 @@ final class CameraEngine: NSObject, ObservableObject {
             else if clampedDisplay < 1.75 { nextLens = .wide }
             else if clampedDisplay < 2.65 { nextLens = .tele }
             else { nextLens = .tele3x }
-            if lens != nextLens { lens = nextLens }
+            if lens != nextLens && Self.selectPhysicalDevice(for: nextLens).lensKey == configuredLensKey {
+                lens = nextLens
+            }
         }
 
         if showOverlay {
@@ -1548,16 +1601,11 @@ final class CameraEngine: NSObject, ObservableObject {
         if isDemoMode { return }
 
         let maxDisp = maxDisplayZoom
-        let activeLensTarget = lens.targetDisplayZoom
         sessionQueue.async { [weak self] in
             guard let self, let dev = self.primaryDevice else { return }
-            let hwTarget: CGFloat
-            if self.isUsingVirtualRearDevice {
-                hwTarget = clampedDisplay * self.wideBaseZoomFactor
-            } else {
-                hwTarget = max(1.0, clampedDisplay / max(0.5, activeLensTarget))
-            }
-            let maxHw = min(dev.activeFormat.videoMaxZoomFactor, maxDisp * self.wideBaseZoomFactor)
+            let base = max(0.5, self.activePhysicalBaseZoom)
+            let hwTarget = max(1.0, clampedDisplay / base)
+            let maxHw = min(dev.activeFormat.videoMaxZoomFactor, maxDisp / base)
             let finalHw = max(dev.minAvailableVideoZoomFactor, min(maxHw, hwTarget))
             do {
                 try dev.lockForConfiguration()
@@ -1814,13 +1862,20 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private func resolveCleanStudioIp() -> String {
         var cleanIp = destIp.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleanIp.isEmpty, let discovered = browser.studios.first {
+        let currentStillOnline = browser.studios.contains { $0.host == cleanIp && Int($0.videoPort) == videoPort }
+        if let discovered = browser.studios.first,
+           (cleanIp.isEmpty || cleanIp == "192.168.1.24" || (!userManuallyPickedIp && !currentStillOnline)) {
+            isAutoUpdatingDestIp = true
+            defer { isAutoUpdatingDestIp = false }
             cleanIp = discovered.host
             destIp = discovered.host
             videoPort = Int(discovered.videoPort)
             tallyPort = Int(discovered.tallyPort)
+            extraVideoDestinations.removeAll { $0.host == discovered.host && $0.port == discovered.videoPort }
         } else if cleanIp != destIp {
+            isAutoUpdatingDestIp = true
             destIp = cleanIp
+            isAutoUpdatingDestIp = false
         }
         return cleanIp
     }
@@ -2027,7 +2082,9 @@ final class CameraEngine: NSObject, ObservableObject {
         stopVideoSenderOnly()
         isDemoMode = false
         lastRemoteConfigSyncRev = 0
-        browser.pauseActiveSweep()
+        // Pause active Wi-Fi discovery (UDP sweep + Bonjour mDNS browsing) while streaming live video
+        // to eliminate iOS mDNS/AWDL off-channel radio jitter spikes!
+        browser.pauseForStreaming(keepDuoListener: duoMode != .singleHUD)
 
         let cleanIp = resolveCleanStudioIp()
         guard !cleanIp.isEmpty else {
@@ -2121,6 +2178,7 @@ final class CameraEngine: NSObject, ObservableObject {
         isStreaming = false
         teardownStudioControlLinkIfUnused()
         updateIdleTimerAndTelemetry()
+        browser.resumeAfterStreaming(localRole: duoRole, localLabel: cameraLabel, demoMode: isDemoMode)
 
         if !isDemoMode {
             if isIntercomActive {
@@ -2239,8 +2297,6 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     func selectLens(_ newLens: CineLens) {
-        let wasFront = (lens == .front)
-        let wantsFront = (newLens == .front)
         lens = newLens
         selectionFeedback.selectionChanged()
 
@@ -2250,13 +2306,16 @@ final class CameraEngine: NSObject, ObservableObject {
             return
         }
 
-        if !wantsFront && !wasFront && isUsingVirtualRearDevice && !duoMode.isMultiCam && (isStreaming || isPreviewActive) {
+        let targetPick = Self.selectPhysicalDevice(for: newLens)
+        if !duoMode.isMultiCam && (isStreaming || isPreviewActive) &&
+            targetPick.lensKey == configuredLensKey && primaryDevice != nil {
             setDisplayZoom(newLens.targetDisplayZoom, animated: true, showOverlay: true)
             if !isApplyingRemoteSync { sendLocalConfigSyncToStudio() }
             return
         }
 
         zoomFactor = newLens.targetDisplayZoom
+        showTouchToast(tr("Об'єктив: ", "Lens: ") + newLens.displayLabel, icon: "camera.aperture")
         if (isStreaming || isPreviewActive) && !duoMode.isMultiCam {
             configureAndStartCapture()
         }
@@ -2444,8 +2503,10 @@ final class CameraEngine: NSObject, ObservableObject {
             cameraLabel = assignedCamTag
         }
 
-        if cfg.video_delay_ms >= 5 { syncedDelayMs = Int(cfg.video_delay_ms) }
+        if cfg.video_delay_ms >= 5 { syncedDelayMs = min(500, Int(cfg.video_delay_ms)) }
         syncedFixedDelay = (cfg.fixed_delay_mode != 0)
+        UserDefaults.standard.set(syncedDelayMs, forKey: "cam_playout_delay_ms")
+        UserDefaults.standard.set(syncedFixedDelay, forKey: "cam_playout_fixed")
         configSynced = true
 
         // Only apply video encoder/lens fields when Studio sent a full config (target_fps >= 15 && bitrate_kbps >= 1000)
@@ -2536,6 +2597,21 @@ final class CameraEngine: NSObject, ObservableObject {
         statusText = "\(resolution.rawValue) \(fps)p \(codec.shortName) → \(destIp):\(videoPort)"
     }
 
+    func setStaticPlayoutDelay(ms: Int, fixed: Bool? = nil) {
+        let clamped = max(5, min(500, ms))
+        if let fixed { syncedFixedDelay = fixed }
+        syncedDelayMs = clamped
+        configSyncDebounceTask?.cancel()
+        sendLocalConfigSyncToStudio()
+        selectionFeedback.selectionChanged()
+        showTouchToast(
+            syncedFixedDelay
+                ? "\(tr("Статична затримка", "Fixed Delay")): \(clamped) \(tr("мс", "ms"))"
+                : "\(tr("Авто буфер", "Auto Buffer")): \(clamped) \(tr("мс", "ms"))",
+            icon: "clock"
+        )
+    }
+
     func sendLocalConfigSyncToStudio() {
         localConfigSyncRev &+= 1
         var cfg = LV_VideoConfigSync()
@@ -2552,7 +2628,7 @@ final class CameraEngine: NSObject, ObservableObject {
         cfg.target_fps = UInt8(clamping: fps)
         cfg.codec = UInt8(clamping: codec.lvCodecValue)
         cfg.bitrate_kbps = UInt32(max(2000, Int(bitrateMbps * 1000.0)))
-        cfg.video_delay_ms = UInt16(clamping: max(5, min(250, syncedDelayMs)))
+        cfg.video_delay_ms = UInt16(clamping: max(5, min(500, syncedDelayMs)))
         cfg.fixed_delay_mode = syncedFixedDelay ? 1 : 0
         cfg.camera_lens = {
             switch lens {
@@ -2720,13 +2796,34 @@ final class CameraEngine: NSObject, ObservableObject {
             if let fmt = format, dev.activeFormat != fmt {
                 dev.activeFormat = fmt
             }
-            // Disable multi-frame Video HDR & Low-Light FPS drop to keep capture latency minimal and deterministic
+            // Disable iOS 18+ auto-variable frame rate BEFORE setting min/max frame duration
+            // (Apple throws NSInvalidArgumentException if autoVideoFrameRateEnabled is true!).
+            if #available(iOS 18.0, *) {
+                if dev.activeFormat.isAutoVideoFrameRateSupported && dev.isAutoVideoFrameRateEnabled {
+                    dev.isAutoVideoFrameRateEnabled = false
+                }
+            }
+            // Force SDR sRGB/Rec.709 color space so HLG BT2020 never keeps multi-frame HDR active behind our back.
+            if dev.activeFormat.supportedColorSpaces.contains(.sRGB) && dev.activeColorSpace != .sRGB {
+                dev.activeColorSpace = .sRGB
+            }
+            // Disable multi-frame Video HDR, Low-Light FPS drop, Geometric Distortion Correction warp,
+            // Global Tone Mapping, and Smooth AF to match single-sensor ultra-low-latency capture!
             dev.automaticallyAdjustsVideoHDREnabled = false
             if dev.activeFormat.isVideoHDRSupported && dev.isVideoHDREnabled {
                 dev.isVideoHDREnabled = false
             }
             if dev.isLowLightBoostSupported {
                 dev.automaticallyEnablesLowLightBoostWhenAvailable = false
+            }
+            if dev.isGeometricDistortionCorrectionSupported && dev.isGeometricDistortionCorrectionEnabled {
+                dev.isGeometricDistortionCorrectionEnabled = false
+            }
+            if dev.activeFormat.isGlobalToneMappingSupported && dev.isGlobalToneMappingEnabled {
+                dev.isGlobalToneMappingEnabled = false
+            }
+            if dev.isSmoothAutoFocusSupported && dev.isSmoothAutoFocusEnabled {
+                dev.isSmoothAutoFocusEnabled = false
             }
 
             let desired = Double(max(15, targetFps))
@@ -2749,27 +2846,50 @@ final class CameraEngine: NSObject, ObservableObject {
         applyFormatAndFrameRate(to: dev, format: nil, targetFps: targetFps)
     }
 
-    private nonisolated static func selectBestRearDevice() -> (device: AVCaptureDevice?, isVirtual: Bool, wideBase: CGFloat, minDisp: CGFloat) {
-        if let triple = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back) {
-            let sw = CGFloat(triple.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue ?? 2.0)
-            return (triple, true, max(1.0, sw), 1.0 / max(1.0, sw))
+    /// Selects a DIRECT SINGLE PHYSICAL camera sensor for ultra-low-latency capture!
+    /// Deliberately avoids virtual multi-camera fusion devices (.builtInTripleCamera / .builtInDualWideCamera)
+    /// which keep 2–3 physical sensors synchronized in hardware, add 30–100+ ms of multi-cam ISP lookahead/warp
+    /// latency, increase thermal throttling 2–3x, and disable custom manual focus lensPosition.
+    private nonisolated static func selectPhysicalDevice(
+        for targetLens: CineLens
+    ) -> (device: AVCaptureDevice?, lensKey: String, baseZoom: CGFloat) {
+        switch targetLens {
+        case .front:
+            let front = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+            return (front, "front", 1.0)
+        case .ultraWide:
+            if let uw = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) {
+                return (uw, "uw", 0.5)
+            }
+            return (AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back), "wide", 1.0)
+        case .tele, .tele3x:
+            if let tele = AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back) {
+                // Determine native optical magnification of the physical telephoto sensor (2x on 11/12 Pro, 3x on 13/14 Pro)
+                let teleOptical: CGFloat = {
+                    if let triple = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back),
+                       triple.virtualDeviceSwitchOverVideoZoomFactors.count >= 2 {
+                        let sw0 = CGFloat(triple.virtualDeviceSwitchOverVideoZoomFactors[0].doubleValue)
+                        let sw1 = CGFloat(triple.virtualDeviceSwitchOverVideoZoomFactors[1].doubleValue)
+                        if sw0 > 0.1 { return max(2.0, round(sw1 / sw0)) }
+                    }
+                    return 2.0
+                }()
+                if targetLens == .tele && teleOptical >= 2.8 {
+                    // On 3x/5x telephoto iPhones, 2x is cleaner on the primary Wide sensor (no digital zoom-out impossible)
+                    return (AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back), "wide", 1.0)
+                }
+                return (tele, "tele", teleOptical)
+            }
+            return (AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back), "wide", 1.0)
+        case .wide:
+            return (AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back), "wide", 1.0)
         }
-        if let dualWide = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) {
-            let sw = CGFloat(dualWide.virtualDeviceSwitchOverVideoZoomFactors.first?.doubleValue ?? 2.0)
-            return (dualWide, true, max(1.0, sw), 1.0 / max(1.0, sw))
-        }
-        if let dual = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back) {
-            return (dual, true, 1.0, 1.0)
-        }
-        let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-        return (wide, false, 1.0, 1.0)
     }
 
     private func configureAndStartCapture(reuseIfMatching: Bool = false) {
         let wantMultiCam = duoMode.isMultiCam && multiCamSession != nil
         let targetRes = resolution
         let targetLens = lens
-        let wantFront = (targetLens == .front)
         let targetFps = fps
         let targetZoom = zoomFactor
         let targetStab = stabilizationLevel
@@ -2777,11 +2897,13 @@ final class CameraEngine: NSObject, ObservableObject {
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            let physicalPick = Self.selectPhysicalDevice(for: targetLens)
+            let wantLensKey = physicalPick.lensKey
 
             // Avoid tearing down & flashing a running capture session if configuration already matches!
             if reuseIfMatching &&
                 wantMultiCam == self.configuredMultiCam &&
-                wantFront == self.configuredIsFront &&
+                wantLensKey == self.configuredLensKey &&
                 targetRes == self.configuredResolution &&
                 targetFps == self.configuredFps {
                 if wantMultiCam, let mc = self.multiCamSession, mc.isRunning {
@@ -2839,10 +2961,9 @@ final class CameraEngine: NSObject, ObservableObject {
 
                 self.primaryDevice = backCam
                 self.secondaryDevice = frontCam
-                self.isUsingVirtualRearDevice = false
-                self.wideBaseZoomFactor = 1.0
+                self.activePhysicalBaseZoom = 1.0
                 self.configuredMultiCam = true
-                self.configuredIsFront = false
+                self.configuredLensKey = "wide"
                 self.configuredResolution = targetRes
                 self.configuredFps = targetFps
 
@@ -2859,15 +2980,16 @@ final class CameraEngine: NSObject, ObservableObject {
             } else {
                 if let mc = self.multiCamSession, mc.isRunning { mc.stopRunning() }
 
-                // Fast atomic in-place format/FPS switch when the exact same camera device is already running
+                // Fast atomic in-place format/FPS switch when the exact same physical sensor is already running
                 // (wrapped in beginConfiguration/commitConfiguration so AVFoundation flushes cleanly with 0 lag!)
                 if !self.configuredMultiCam &&
-                    self.configuredIsFront == wantFront &&
+                    self.configuredLensKey == wantLensKey &&
                     self.singleSession.isRunning,
                    let cam = self.primaryDevice,
                    let picked = Self.selectOptimalFormat(for: cam, targetRes: targetRes, targetFps: targetFps, targetStab: targetStab) {
-                    let desiredHwZoom = self.isUsingVirtualRearDevice ? (max(0.5, targetZoom) * self.wideBaseZoomFactor) : max(1.0, targetZoom)
-                    let clampedHwZoom = max(cam.minAvailableVideoZoomFactor, min(min(picked.format.videoMaxZoomFactor, self.wideBaseZoomFactor * 10.0), desiredHwZoom))
+                    let base = max(0.5, self.activePhysicalBaseZoom)
+                    let desiredHwZoom = max(1.0, targetZoom / base)
+                    let clampedHwZoom = max(cam.minAvailableVideoZoomFactor, min(min(picked.format.videoMaxZoomFactor, 10.0 / base), desiredHwZoom))
                     let resolvedStab = Self.resolveAVStabilizationMode(for: targetStab, format: picked.format)
 
                     self.singleSession.beginConfiguration()
@@ -2896,10 +3018,11 @@ final class CameraEngine: NSObject, ObservableObject {
                     self.configuredResolution = targetRes
                     self.configuredFps = targetFps
                     let supportedStab = Self.querySupportedStabilizationLevels(format: cam.activeFormat)
-                    let maxDisp = min(10.0, max(2.0, cam.activeFormat.videoMaxZoomFactor / self.wideBaseZoomFactor))
+                    let maxDisp = min(10.0, max(base * 2.0, cam.activeFormat.videoMaxZoomFactor * base))
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.isPreviewActive = true
+                        self.minDisplayZoom = base
                         self.maxDisplayZoom = maxDisp
                         self.activeHardwareStabilization = appliedStab
                         self.supportedStabilizationLevels = supportedStab
@@ -2908,32 +3031,14 @@ final class CameraEngine: NSObject, ObservableObject {
                     return
                 }
 
+                let cam = physicalPick.device
+                let baseZoom = physicalPick.baseZoom
+
                 self.singleSession.beginConfiguration()
                 for i in self.singleSession.inputs { self.singleSession.removeInput(i) }
 
-                let cam: AVCaptureDevice?
-                let isVirtual: Bool
-                let wideBase: CGFloat
-                let minDisp: CGFloat
-
-                if wantFront {
-                    cam = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
-                    isVirtual = false
-                    wideBase = 1.0
-                    minDisp = 1.0
-                } else {
-                    let pick = Self.selectBestRearDevice()
-                    cam = pick.device
-                    isVirtual = pick.isVirtual
-                    wideBase = pick.wideBase
-                    minDisp = pick.minDisp
-                }
-
-                if let cam, let input = try? AVCaptureDeviceInput(device: cam), self.singleSession.canAddInput(input) {
-                    self.singleSession.addInput(input)
-                }
-
                 let pickedFmt = cam.flatMap { Self.selectOptimalFormat(for: $0, targetRes: targetRes, targetFps: targetFps, targetStab: targetStab) }
+                // Set .inputPriority BEFORE adding input & locking activeFormat so Apple never resets frame duration!
                 if pickedFmt != nil {
                     self.singleSession.sessionPreset = .inputPriority
                 } else {
@@ -2953,6 +3058,10 @@ final class CameraEngine: NSObject, ObservableObject {
                     }
                 }
 
+                if let cam, let input = try? AVCaptureDeviceInput(device: cam), self.singleSession.canAddInput(input) {
+                    self.singleSession.addInput(input)
+                }
+
                 if self.singleSession.outputs.isEmpty {
                     let out = AVCaptureVideoDataOutput()
                     // Native 420v matches VtVideoEncoder's VideoToolbox IOSurface format directly (zero-copy!)
@@ -2967,14 +3076,16 @@ final class CameraEngine: NSObject, ObservableObject {
                     }
                 }
                 var appliedStab: StabilizationLevel = .off
+                let effFps = pickedFmt?.effectiveFps ?? targetFps
+                var clampedHwZoom: CGFloat = 1.0
                 if let cam {
                     let maxFmtZoom = pickedFmt?.format.videoMaxZoomFactor ?? cam.activeFormat.videoMaxZoomFactor
-                    let desiredHwZoom = isVirtual ? (max(minDisp, targetZoom) * wideBase) : max(1.0, targetZoom)
-                    let clampedHwZoom = max(cam.minAvailableVideoZoomFactor, min(min(maxFmtZoom, wideBase * 10.0), desiredHwZoom))
+                    let desiredHwZoom = max(1.0, targetZoom / max(0.5, baseZoom))
+                    clampedHwZoom = max(cam.minAvailableVideoZoomFactor, min(min(maxFmtZoom, 10.0 / max(0.5, baseZoom)), desiredHwZoom))
                     Self.applyFormatAndFrameRate(
                         to: cam,
                         format: pickedFmt?.format,
-                        targetFps: pickedFmt?.effectiveFps ?? targetFps,
+                        targetFps: effFps,
                         hwZoom: clampedHwZoom
                     )
 
@@ -2988,34 +3099,41 @@ final class CameraEngine: NSObject, ObservableObject {
                 }
                 self.singleSession.commitConfiguration()
 
+                if !self.singleSession.isRunning {
+                    self.singleSession.startRunning()
+                }
+                // Re-assert exact frame duration + zero-latency ISP flags AFTER startRunning() because iOS
+                // can reset activeVideoMinFrameDuration when an input is newly attached to a starting session.
                 if let cam {
+                    Self.applyFormatAndFrameRate(to: cam, format: nil, targetFps: effFps, hwZoom: clampedHwZoom)
                     let resolvedStab = Self.resolveAVStabilizationMode(for: targetStab, format: cam.activeFormat)
                     for out in self.singleSession.outputs {
                         if let conn = out.connection(with: .video), conn.isVideoStabilizationSupported {
+                            if conn.preferredVideoStabilizationMode != resolvedStab.mode {
+                                conn.preferredVideoStabilizationMode = resolvedStab.mode
+                            }
                             appliedStab = Self.level(from: conn.activeVideoStabilizationMode, fallback: resolvedStab.resolvedLevel)
                         }
                     }
                 }
 
-                if !self.singleSession.isRunning {
-                    self.singleSession.startRunning()
-                }
-
                 self.primaryDevice = cam
                 self.secondaryDevice = nil
-                self.isUsingVirtualRearDevice = isVirtual
-                self.wideBaseZoomFactor = wideBase
+                self.activePhysicalBaseZoom = baseZoom
                 self.configuredMultiCam = false
-                self.configuredIsFront = wantFront
+                self.configuredLensKey = wantLensKey
                 self.configuredResolution = targetRes
                 self.configuredFps = targetFps
+                self.captureLagLock.lock()
+                self._smoothedCaptureLagMs = 0.0
+                self.captureLagLock.unlock()
 
                 let supportedStab = cam.map { Self.querySupportedStabilizationLevels(format: $0.activeFormat) } ?? StabilizationLevel.allCases
-                let maxDisp = cam.map { min(10.0, max(2.0, $0.activeFormat.videoMaxZoomFactor / wideBase)) } ?? 10.0
+                let maxDisp = cam.map { min(10.0, max(baseZoom * 2.0, $0.activeFormat.videoMaxZoomFactor * baseZoom)) } ?? 10.0
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isPreviewActive = true
-                    self.minDisplayZoom = minDisp
+                    self.minDisplayZoom = baseZoom
                     self.maxDisplayZoom = maxDisp
                     self.activeHardwareStabilization = appliedStab
                     self.supportedStabilizationLevels = supportedStab

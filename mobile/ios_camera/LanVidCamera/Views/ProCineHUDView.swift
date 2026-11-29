@@ -442,11 +442,16 @@ struct ProCineHUDView: View {
                 HStack(spacing: 8) {
                     Circle().fill(engine.browser.studios.isEmpty ? s.amber : s.green)
                         .frame(width: 7, height: 7)
-                    if let first = engine.browser.studios.first {
-                        Text("\(first.name) · \(first.host)")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(s.text)
-                            .lineLimit(1)
+                    if let matched = engine.browser.studios.first(where: { $0.host == engine.destIp && Int($0.videoPort) == engine.videoPort }) ?? engine.browser.studios.first {
+                        Button {
+                            engine.selectStudio(matched)
+                        } label: {
+                            Text("\(matched.name) · \(matched.host)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(s.text)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
                     } else {
                         Text("\(tr("Студія", "Studio")): \(engine.destIp):\(engine.videoPort)")
                             .font(.system(size: 11.5, weight: .medium, design: .monospaced))
@@ -971,6 +976,85 @@ struct ProCineHUDView: View {
                         StudioPresetChip(title: "Wi-Fi", subtitle: "15M", active: Int(engine.bitrateMbps) == 15) { engine.bitrateMbps = 15 }
                         StudioPresetChip(title: tr("Студія (LAN)", "Studio (LAN)"), subtitle: "35M", active: Int(engine.bitrateMbps) == 35) { engine.bitrateMbps = 35 }
                         StudioPresetChip(title: tr("Майстер", "Master"), subtitle: "80M", active: Int(engine.bitrateMbps) == 80) { engine.bitrateMbps = 80 }
+                    }
+                }
+            }
+
+            Divider().overlay(s.border)
+
+            // Static / Adaptive Playout Delay control (synced live to OBS / LanVid Studio!)
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(tr("Затримка буфера (Playout)", "Buffer Delay (Playout)"))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(s.text)
+                        Text(engine.syncedFixedDelay
+                             ? tr("Статична затримка на приймачі (синхронізується з OBS)", "Static receiver delay (synced with OBS)")
+                             : tr("Адаптивний Wi-Fi буфер (автопідлаштування джиттера)", "Adaptive Wi-Fi jitter buffer"))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(s.text3)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    // Numeric stepper box
+                    HStack(spacing: 6) {
+                        Text("\(engine.syncedDelayMs) \(tr("мс", "ms"))")
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundColor(s.text)
+                        VStack(spacing: 2) {
+                            Button { engine.setStaticPlayoutDelay(ms: min(500, engine.syncedDelayMs + 5)) } label: {
+                                Image(systemName: "chevron.up").font(.system(size: 8, weight: .bold))
+                                    .foregroundColor(s.text2)
+                                    .frame(width: 18, height: 11)
+                                    .background(RoundedRectangle(cornerRadius: 3).fill(s.surface))
+                            }.buttonStyle(.plain)
+                            Button { engine.setStaticPlayoutDelay(ms: max(5, engine.syncedDelayMs - 5)) } label: {
+                                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+                                    .foregroundColor(s.text2)
+                                    .frame(width: 18, height: 11)
+                                    .background(RoundedRectangle(cornerRadius: 3).fill(s.surface))
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.leading, 9)
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).fill(s.surface2))
+                    .overlay(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).stroke(s.borderStrong, lineWidth: 0.75))
+                }
+
+                StudioSegmentedControl(
+                    items: DelayModeOption.allCases,
+                    selection: Binding(
+                        get: { engine.syncedFixedDelay ? .fixed : .adaptive },
+                        set: { engine.syncedFixedDelay = ($0 == .fixed) }
+                    ),
+                    title: { $0 == .fixed ? tr("Статична (Фікс.)", "Static (Fixed)") : tr("Авто (Wi-Fi)", "Auto (Wi-Fi)") },
+                    compact: true
+                )
+
+                Slider(
+                    value: Binding(
+                        get: { Double(engine.syncedDelayMs) },
+                        set: { engine.syncedDelayMs = Int($0.rounded()) }
+                    ),
+                    in: 10...500,
+                    step: 5
+                )
+                .tint(s.accent)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach([16, 33, 50, 100, 150, 250], id: \.self) { ms in
+                            StudioPresetChip(
+                                title: "\(ms) \(tr("мс", "ms"))",
+                                subtitle: ms <= 33 ? "LAN" : (ms <= 100 ? "Wi-Fi" : "Safe"),
+                                active: engine.syncedDelayMs == ms && engine.syncedFixedDelay
+                            ) {
+                                engine.setStaticPlayoutDelay(ms: ms, fixed: true)
+                            }
+                        }
                     }
                 }
             }
@@ -1874,4 +1958,10 @@ private struct FpsOption: Identifiable, Hashable {
     let value: Int
     var id: Int { value }
     init(_ value: Int) { self.value = value }
+}
+
+private enum DelayModeOption: String, CaseIterable, Identifiable, Hashable {
+    case fixed
+    case adaptive
+    var id: String { rawValue }
 }

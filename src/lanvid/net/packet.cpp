@@ -266,7 +266,7 @@ bool parse_video_config_sync(const uint8_t* in, size_t len, VideoConfigSyncPaylo
     p.bitrate_kbps = load_le32(in + 20);
     p.video_delay_ms = load_le16(in + 24);
     if (p.video_delay_ms < 5) p.video_delay_ms = 5;
-    if (p.video_delay_ms > 250) p.video_delay_ms = 250;
+    if (p.video_delay_ms > 500) p.video_delay_ms = 500;
     p.fixed_delay_mode = in[26] ? 1 : 0;
     p.camera_lens = in[27] <= kLensFront ? in[27] : uint8_t(kLensWide);
     p.flags = in[28];

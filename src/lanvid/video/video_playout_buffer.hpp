@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 
 #include "common/image.hpp"
@@ -22,9 +23,9 @@ namespace lv {
 struct VideoPlayoutConfig {
     bool fixed_delay_mode = true;
     uint32_t target_delay_ms = 33;
-    uint32_t adaptive_max_ms = 200;
+    uint32_t adaptive_max_ms = 250;
     uint32_t idr_rate_limit_ms = 500;
-    size_t max_queue_frames = 16;
+    size_t max_queue_frames = 32;
 };
 
 struct VideoPlayoutStats {
@@ -43,7 +44,7 @@ struct VideoPlayoutStats {
 
 class VideoPlayoutBuffer {
 public:
-    VideoPlayoutBuffer() = default;
+    VideoPlayoutBuffer();
     explicit VideoPlayoutBuffer(const VideoPlayoutConfig& cfg);
 
     void set_config(const VideoPlayoutConfig& cfg);
@@ -56,6 +57,11 @@ public:
     void push_frame(Image img, uint32_t frame_id, uint32_t media_ts_us32, uint64_t arrival_us,
                     bool is_keyframe, bool corrupt_or_incomplete = false);
 
+    // Zero-allocation pooled copy variant: copies `src` into a recycled frame buffer from an
+    // internal free-list (avoiding 8+ MB mmap/munmap page-fault churn on every 1080p60/4K60 frame).
+    void push_frame_copy(const Image& src, uint32_t frame_id, uint32_t media_ts_us32, uint64_t arrival_us,
+                         bool is_keyframe, bool corrupt_or_incomplete = false);
+
     // Advances the playout clock to `now_us`. Returns true if a new frame became current.
     bool advance(uint64_t now_us);
 
@@ -65,35 +71,51 @@ public:
     // Convenience: advance(now_us) + copy_held_frame(out, inout_seq). Never blocks.
     bool poll_frame(uint64_t now_us, Image& out, uint64_t& inout_seq);
 
+    // Zero-copy variant returning an immutable shared_ptr to the currently held frame.
+    bool poll_frame_shared(uint64_t now_us, std::shared_ptr<const Image>& out, uint64_t& inout_seq);
+
     VideoPlayoutStats stats() const;
 
 private:
     struct QueuedFrame {
-        Image image;
+        std::shared_ptr<const Image> image;
         uint32_t frame_id = 0;
         uint64_t media_ts_us = 0;
         uint64_t due_us = 0;
         bool is_keyframe = false;
     };
 
+    struct FramePool;
+
+    void push_frame_shared(std::shared_ptr<const Image> img_ptr, uint32_t frame_id, uint32_t media_ts_us32,
+                           uint64_t arrival_us, bool is_keyframe, bool corrupt_or_incomplete);
     uint64_t unwrap_media_ts_locked(uint32_t raw_ts_us32, uint64_t arrival_us, bool& reanchored);
     void request_idr_if_due_locked(uint64_t now_us, std::function<void()>& out_cb);
+    size_t effective_max_queue_locked() const;
+    bool advance_locked(uint64_t now_us);
 
     mutable std::mutex mu_;
+    std::shared_ptr<FramePool> pool_;
     VideoPlayoutConfig cfg_{};
     std::function<void()> on_idr_req_;
 
     std::deque<QueuedFrame> queue_;
-    Image held_frame_;
+    std::shared_ptr<const Image> held_frame_;
     uint64_t held_seq_ = 0;
     bool has_held_ = false;
 
-    // Playout clock state
+    // Playout clock state (two-bucket 4 s rolling minimum baseline + sustained-lateness recovery)
     bool clock_init_ = false;
     bool has_media_ts_ = false;
     uint32_t last_raw_ts32_ = 0;
     uint64_t unwrapped_media_us_ = 0;
     int64_t clock_offset_us_ = 0;
+    uint64_t offset_win_start_us_ = 0;
+    int64_t cur_win_min_offset_us_ = 0;
+    int64_t prev_win_min_offset_us_ = 0;
+    bool has_cur_win_min_ = false;
+    bool has_prev_win_min_ = false;
+    uint32_t consecutive_late_ = 0;
     uint64_t last_arrival_us_ = 0;
     double jitter_us_ = 0.0;
     double effective_delay_ms_ = 33.0;

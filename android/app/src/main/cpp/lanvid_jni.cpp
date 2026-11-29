@@ -574,7 +574,7 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeSendVideoConfi
     cfg.target_fps = uint8_t(std::clamp(int(fps), 15, 120));
     cfg.codec = uint8_t(std::clamp(int(codec), 0, 2));
     cfg.bitrate_kbps = uint32_t(std::clamp(int(bitrate_kbps), 250, 150000));
-    cfg.video_delay_ms = uint16_t(std::clamp(int(delay_ms), 5, 250));
+    cfg.video_delay_ms = uint16_t(std::clamp(int(delay_ms), 5, 500));
     cfg.fixed_delay_mode = fixed_delay ? 1 : 0;
     cfg.camera_lens = uint8_t(std::clamp(int(lens), 0, 3));
     cfg.flags = 0x02u;  // kVideoConfigFlagFromCamera

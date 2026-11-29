@@ -11,6 +11,7 @@
 
 #include "codec/video_encoder.hpp"
 #include "common/clock.hpp"
+#include "common/rt_thread.hpp"
 #include "net/assembler.hpp"
 #include "net/packet.hpp"
 #include "net/video_receiver.hpp"
@@ -22,14 +23,15 @@ namespace fs = std::filesystem;
 
 struct MultiCamManager::Slot {
     uint32_t index = 0;
-    std::unique_ptr<UdpReceiver> rx;
-    // Raw pointer for the frame callback: the receiver joins its decode worker in its destructor, so a
-    // callback in flight always sees a live object (unique_ptr::reset nulls `rx` before deleting).
+    mutable std::mutex rx_mu;
+    std::shared_ptr<UdpReceiver> rx;
+    // Raw pointer for the frame callback: stop_decoder_worker() joins the decode worker before
+    // dropping `rx`, so a callback in flight always sees a live object.
     std::atomic<UdpReceiver*> rx_raw{nullptr};
     std::thread th;                      // sequential-port mode receive loop
     std::atomic<bool> th_stop{false};
 
-    // binding (slots_mu_)
+    // binding (slots_mu_ for writes; lock-free atomics for high-frequency readers)
     bool bound = false;
     uint32_t ip_be = 0;
     uint16_t port = 0;
@@ -37,11 +39,16 @@ struct MultiCamManager::Slot {
     std::string pinned_ip;
     uint16_t listen_port = 0;
     std::vector<Endpoint> relay_dsts;  // raw UDP fan-out targets (zero-transcode mirror to other apps)
+    std::atomic<bool> bound_atomic{false};
+    std::atomic<uint32_t> ip_be_atomic{0};
+    std::atomic<uint64_t> rx_bytes_atomic{0};
+    std::atomic<bool> has_audio_atomic{false};
 
     // identity / telemetry (info_mu)
     mutable std::mutex info_mu;
     std::string label;
     std::string source_name;
+    std::string pinned_ip_info;
     uint32_t camera_id = 0;
     int battery = -1;
     int temp = -100;
@@ -56,8 +63,10 @@ struct MultiCamManager::Slot {
     mutable VideoPlayoutBuffer playout;
     mutable uint64_t playout_pub_seq = 0;
     mutable std::mutex frame_mu;
-    Image frame;
+    std::shared_ptr<const Image> frame;
     uint64_t frame_seq = 0;
+    std::atomic<int> decoded_w{0};
+    std::atomic<int> decoded_h{0};
     std::atomic<uint64_t> last_frame_us{0};
     std::atomic<int> codec{-1};
     std::atomic<uint64_t> frames{0};
@@ -120,6 +129,12 @@ float peak_dbfs_pcm16(const int16_t* p, size_t n) {
     for (size_t i = 0; i < n; ++i) m = std::max(m, std::abs(int(p[i])));
     return m > 0 ? 20.0f * std::log10(float(m) / 32768.0f) : -120.0f;
 }
+uint64_t playout_to_assembler_timeout_us(uint32_t delay_ms, bool fixed_mode) {
+    // Allow FrameAssembler to wait up to ~80% of the playout budget for late Wi-Fi packets / FEC recovery
+    // instead of prematurely aborting frames at 25 ms and triggering awaiting_idr freezes!
+    const uint64_t base_ms = fixed_mode ? uint64_t(delay_ms) : std::max<uint64_t>(delay_ms, 80ull);
+    return std::clamp<uint64_t>(base_ms * 800ull, 25000ull, 240000ull);
+}
 }  // namespace
 
 MultiCamManager::MultiCamManager() = default;
@@ -127,6 +142,12 @@ MultiCamManager::~MultiCamManager() { stop(); }
 
 MultiCamManager::Slot* MultiCamManager::slot_ptr(uint32_t i) const {
     return i < slots_.size() ? slots_[i].get() : nullptr;
+}
+
+std::shared_ptr<UdpReceiver> MultiCamManager::slot_rx_snapshot(const Slot* s) const {
+    if (!s) return nullptr;
+    std::lock_guard<std::mutex> lk(s->rx_mu);
+    return s->rx;
 }
 
 bool MultiCamManager::start(const MultiCamConfig& cfg) {
@@ -144,7 +165,7 @@ bool MultiCamManager::start(const MultiCamConfig& cfg) {
                                                                                : cfg_.base_port;
         VideoPlayoutConfig pc;
         pc.fixed_delay_mode = cfg_.video_fixed_delay;
-        pc.target_delay_ms = std::clamp<uint32_t>(cfg_.video_delay_ms, 5, 250);
+        pc.target_delay_ms = std::clamp<uint32_t>(cfg_.video_delay_ms, 5, 500);
         s->playout.set_config(pc);
         s->playout.set_idr_request_callback([this, i]() { request_idr(i); });
         slots_.push_back(std::move(s));
@@ -193,16 +214,26 @@ void MultiCamManager::stop() {
         s->th_stop.store(true);
         if (s->th.joinable()) s->th.join();
     }
-    // Move receivers out under slots_mu_ and destroy them outside the lock (avoids AB-BA deadlock with vdec_thread -> request_idr).
-    std::vector<std::unique_ptr<UdpReceiver>> rx_to_destroy;
+    // Move receivers out under slots_mu_ + rx_mu and stop/destroy them outside all locks
+    // (avoids AB-BA deadlock with vdec_thread -> request_idr and guarantees no callback runs after stop()).
+    std::vector<std::shared_ptr<UdpReceiver>> rx_to_destroy;
     {
         std::lock_guard<std::mutex> lk(slots_mu_);
         for (auto& s : slots_) {
-            if (s && s->rx) {
+            if (!s) continue;
+            s->bound = false;
+            s->bound_atomic.store(false, std::memory_order_release);
+            s->ip_be_atomic.store(0, std::memory_order_release);
+            s->has_audio_atomic.store(false, std::memory_order_release);
+            std::lock_guard<std::mutex> rlk(s->rx_mu);
+            if (s->rx) {
                 s->rx_raw.store(nullptr, std::memory_order_release);
                 rx_to_destroy.push_back(std::move(s->rx));
             }
         }
+    }
+    for (auto& dead : rx_to_destroy) {
+        if (dead) dead->stop_decoder_worker();
     }
     rx_to_destroy.clear();
     {
@@ -230,22 +261,30 @@ bool MultiCamManager::ensure_receiver(uint32_t i) {
     rc.bind_ip = cfg_.bind_ip;
     rc.bind_port = s->listen_port;
     rc.assembler.output_order = PixelOrder::kBGRA;
+    const auto pstats = s->playout.stats();
+    rc.assembler.frame_timeout_us = playout_to_assembler_timeout_us(pstats.target_delay_ms, pstats.fixed_mode);
     rc.audio_target_ms = double(cfg_.audio_latency_ms);
     rc.decode_threads = 2;
-    auto rx = std::make_unique<UdpReceiver>(rc, [this, i](const CompletedFrame& cf) { on_frame(i, cf); });
+    auto rx = std::make_shared<UdpReceiver>(rc, [this, i](const CompletedFrame& cf) { on_frame(i, cf); });
     rx->set_video_bitstream_callback([this, i](VideoCodecId c, const uint8_t* d, size_t n, bool key, uint32_t,
                                                uint64_t arrival_us) { on_bitstream(i, int(c), d, n, key, arrival_us); });
     rx->set_audio_callback([this, i](uint32_t, uint32_t, const AudioHeader& h, const uint8_t* pcm) { on_audio(i, h, pcm); });
     if (cfg_.port_mode == MultiCamPortMode::kSingleDemux) {
         if (!rx->init_external(demux_sock_.get())) return false;
-        s->rx = std::move(rx);
-        s->rx_raw.store(s->rx.get(), std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> rlk(s->rx_mu);
+            s->rx = std::move(rx);
+            s->rx_raw.store(s->rx.get(), std::memory_order_release);
+        }
     } else {
         if (!rx->init()) return false;
-        s->rx = std::move(rx);
-        s->rx_raw.store(s->rx.get(), std::memory_order_release);
+        UdpReceiver* r = rx.get();
+        {
+            std::lock_guard<std::mutex> rlk(s->rx_mu);
+            s->rx = std::move(rx);
+            s->rx_raw.store(s->rx.get(), std::memory_order_release);
+        }
         s->th_stop.store(false);
-        UdpReceiver* r = s->rx.get();
         s->th = std::thread([this, s, r] {
             while (!s->th_stop.load(std::memory_order_relaxed)) {
                 r->step_once();
@@ -256,6 +295,8 @@ bool MultiCamManager::ensure_receiver(uint32_t i) {
                         s->ip_be = ep.ipv4_be;
                         s->port = ep.port;
                         s->bound = true;
+                        s->ip_be_atomic.store(ep.ipv4_be, std::memory_order_release);
+                        s->bound_atomic.store(true, std::memory_order_release);
                     }
                 }
             }
@@ -279,6 +320,8 @@ int MultiCamManager::slot_for_sender(uint32_t ip_be, uint16_t port, bool allow_a
             s->ip_be = ip_be;
             s->port = port;
             s->last_pkt_us = now;
+            s->ip_be_atomic.store(ip_be, std::memory_order_release);
+            s->bound_atomic.store(true, std::memory_order_release);
             return int(s->index);
         }
     }
@@ -288,6 +331,8 @@ int MultiCamManager::slot_for_sender(uint32_t ip_be, uint16_t port, bool allow_a
             s->bound = true;
             s->ip_be = ip_be;
             s->port = port;
+            s->ip_be_atomic.store(ip_be, std::memory_order_release);
+            s->bound_atomic.store(true, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lk(s->info_mu);
                 if (s->source_name.empty()) s->source_name = ip;
@@ -307,40 +352,57 @@ void MultiCamManager::inject_datagram(const uint8_t* data, size_t len, uint32_t 
     ep.ipv4_be = src_ip_be;
     ep.port = src_port;
     slots_[si]->last_pkt_us = now_us();
+    slots_[si]->rx_bytes_atomic.fetch_add(uint64_t(len), std::memory_order_relaxed);
     slots_[si]->rx->ingest_datagram(data, len, ep, now_us());
 }
 
 void MultiCamManager::demux_loop() {
-    constexpr int kBatch = 64;
+    RealtimeThreadScope rt(2000, 400, 1500);
+    constexpr int kBatch = 128;
     std::vector<uint8_t> storage(size_t(kBatch) * 2048);
     RecvDatagram batch[kBatch];
     uint64_t next_house = 0;
     while (!stop_.load(std::memory_order_acquire)) {
         uint64_t now = 0;
         if (demux_sock_) {
-            for (int k = 0; k < kBatch; ++k) batch[k] = {storage.data() + size_t(k) * 2048, 2048, 0, {}};
-            const int got = demux_sock_->recv_batch(batch, kBatch);
-            now = now_us();
-            std::lock_guard<std::mutex> lk(slots_mu_);
-            for (int k = 0; k < got; ++k) {
-                if (!batch[k].len) continue;
-                const int si = slot_for_sender(batch[k].src.ipv4_be, batch[k].src.port, true);
-                if (si < 0 || !ensure_receiver(uint32_t(si))) continue;
-                slots_[si]->last_pkt_us = now;
-                if (!slots_[si]->relay_dsts.empty()) {
-                    for (const auto& rdst : slots_[si]->relay_dsts) {
-                        (void)demux_sock_->send_to(batch[k].data, batch[k].len, rdst);
+            // Drain up to 4 full batches (512 datagrams) back-to-back during multi-cam IDR bursts
+            // so macOS/Windows UDP recv buffers never overflow while publishing playout frames.
+            for (int burst = 0; burst < 4; ++burst) {
+                for (int k = 0; k < kBatch; ++k) batch[k] = {storage.data() + size_t(k) * 2048, 2048, 0, {}};
+                const int got = demux_sock_->recv_batch(batch, kBatch);
+                now = now_us();
+                if (got > 0) {
+                    std::lock_guard<std::mutex> lk(slots_mu_);
+                    for (int k = 0; k < got; ++k) {
+                        if (!batch[k].len) continue;
+                        const int si = slot_for_sender(batch[k].src.ipv4_be, batch[k].src.port, true);
+                        if (si < 0 || !ensure_receiver(uint32_t(si))) continue;
+                        slots_[si]->last_pkt_us = now;
+                        slots_[si]->rx_bytes_atomic.fetch_add(uint64_t(batch[k].len), std::memory_order_relaxed);
+                        if (!slots_[si]->relay_dsts.empty()) {
+                            for (const auto& rdst : slots_[si]->relay_dsts) {
+                                (void)demux_sock_->send_to(batch[k].data, batch[k].len, rdst);
+                            }
+                        }
+                        slots_[si]->rx->ingest_datagram(batch[k].data, batch[k].len, batch[k].src, now);
                     }
                 }
-                slots_[si]->rx->ingest_datagram(batch[k].data, batch[k].len, batch[k].src, now);
+                if (got < kBatch) break;
             }
-            for (auto& s : slots_)
-                if (s->rx) s->rx->service(now);
+            {
+                std::lock_guard<std::mutex> lk(slots_mu_);
+                for (auto& s : slots_)
+                    if (s->rx) s->rx->service(now);
+            }
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
             now = now_us();
         }
-        for (uint32_t i = 0; i < slots_.size(); ++i) publish_slot_playout(i, now);
+        // Only advance OS virtual-camera VideoBus publishing on the realtime UDP receive thread when
+        // VideoBus is actually open; OBS / UI callers advance playout directly on their own threads!
+        if (bus_.is_open()) {
+            for (uint32_t i = 0; i < slots_.size(); ++i) publish_slot_playout(i, now);
+        }
         if (now >= next_house) {  // 5 Hz: virtual-camera slot state + bus heartbeat
             next_house = now + 200000;
             std::lock_guard<std::mutex> blk(bus_mu_);
@@ -375,16 +437,14 @@ void MultiCamManager::demux_loop() {
 void MultiCamManager::publish_slot_playout(uint32_t i, uint64_t now) const {
     Slot* s = slot_ptr(i);
     if (!s) return;
-    Image out;
-    bool got = false;
+    std::shared_ptr<const Image> out;
     {
         std::lock_guard<std::mutex> plk(s->pub_mu);
         uint64_t seq = s->playout_pub_seq;
-        if (!s->playout.poll_frame(now, out, seq)) return;
+        if (!s->playout.poll_frame_shared(now, out, seq)) return;
         s->playout_pub_seq = seq;
-        got = true;
     }
-    if (!got || out.width <= 0) return;
+    if (!out || out->width <= 0) return;
 
     double cur_fps = 0.0;
     {
@@ -399,17 +459,17 @@ void MultiCamManager::publish_slot_playout(uint32_t i, uint64_t now) const {
     const bool to_pgm = bus_.is_open() && int(i) == program_slot();
     if (to_vcam || to_pgm) {
         std::lock_guard<std::mutex> lk(bus_mu_);
-        const uint32_t w = uint32_t(out.width), h = uint32_t(out.height);
+        const uint32_t w = uint32_t(out->width), h = uint32_t(out->height);
         const uint32_t fps100 = uint32_t(cur_fps * 100.0);
         if (w * h <= 1920u * 1080u) {
-            if (to_vcam) bus_.publish(i, VideoBusFormat::kBGRA, w, h, out.data.data(), uint32_t(out.stride), now, fps100);
+            if (to_vcam) bus_.publish(i, VideoBusFormat::kBGRA, w, h, out->data.data(), uint32_t(out->stride), now, fps100);
             if (to_pgm)
-                bus_.publish(kVideoBusProgramSlot, VideoBusFormat::kBGRA, w, h, out.data.data(), uint32_t(out.stride), now,
+                bus_.publish(kVideoBusProgramSlot, VideoBusFormat::kBGRA, w, h, out->data.data(), uint32_t(out->stride), now,
                              fps100);
         } else {
             const uint32_t ew = w & ~1u, eh = h & ~1u;
             nv12_scratch_.resize(size_t(ew) * eh * 3 / 2);
-            video_bus_bgra_to_nv12(out.data.data(), ew, eh, uint32_t(out.stride), nv12_scratch_.data(), ew);
+            video_bus_bgra_to_nv12(out->data.data(), ew, eh, uint32_t(out->stride), nv12_scratch_.data(), ew);
             if (to_vcam) bus_.publish(i, VideoBusFormat::kNV12, ew, eh, nv12_scratch_.data(), ew, now, fps100);
             if (to_pgm)
                 bus_.publish(kVideoBusProgramSlot, VideoBusFormat::kNV12, ew, eh, nv12_scratch_.data(), ew, now, fps100);
@@ -536,13 +596,15 @@ void MultiCamManager::on_frame(uint32_t i, const CompletedFrame& cf) {
         if (UdpReceiver* r = s->rx_raw.load(std::memory_order_acquire))
             s->latency_ms = std::max(0.0, r->estimate_latency_ms(cf.complete_time_us, cf.sender_timestamp_us));
     }
+    s->decoded_w.store(img.width, std::memory_order_relaxed);
+    s->decoded_h.store(img.height, std::memory_order_relaxed);
     s->codec.store(int(cf.codec));
     s->frames.fetch_add(1);
     s->last_frame_us.store(now);
 
-    // 1. Enqueue into per-slot VideoPlayoutBuffer (non-blocking, absorbs Wi-Fi jitter)
+    // 1. Enqueue into per-slot VideoPlayoutBuffer using recycled pooled frame buffer (zero mmap churn!)
     const bool corrupt = (cf.slices_corrupt > 0 || cf.slices_lost > 0) && cf.codec != VideoCodecId::kLanVidDct;
-    s->playout.push_frame(img, cf.frame_id, cf.sender_timestamp_us, now, cf.is_keyframe, corrupt);
+    s->playout.push_frame_copy(img, cf.frame_id, cf.sender_timestamp_us, now, cf.is_keyframe, corrupt);
     publish_slot_playout(i, now);
 
     // 2. Non-blocking dispatch to background ISO encoder/writer (never stalls preview or vCam!)
@@ -582,9 +644,9 @@ void MultiCamManager::on_bitstream(uint32_t i, int codec, const uint8_t* data, s
         int w = 1920, h = 1080;
         {
             std::lock_guard<std::mutex> fl(s->frame_mu);
-            if (s->frame.width > 0) {
-                w = s->frame.width;
-                h = s->frame.height;
+            if (s->frame && s->frame->width > 0) {
+                w = s->frame->width;
+                h = s->frame->height;
             }
         }
         if (!open_slot_recorder(i, codec == int(VideoCodecId::kH265) ? IsoVideoCodec::kH265 : IsoVideoCodec::kH264, w, h))
@@ -597,6 +659,7 @@ void MultiCamManager::on_bitstream(uint32_t i, int codec, const uint8_t* data, s
 void MultiCamManager::on_audio(uint32_t i, const AudioHeader& hdr, const uint8_t* pcm) {
     Slot* s = slot_ptr(i);
     if (!s || !pcm || hdr.num_frames == 0 || hdr.sample_format != AudioSampleFormat::kPcm16) return;
+    s->has_audio_atomic.store(true, std::memory_order_release);
     const auto* in = reinterpret_cast<const int16_t*>(pcm);
     const size_t n = size_t(hdr.num_frames) * hdr.channels;
     const float pk = peak_dbfs_pcm16(in, n);
@@ -727,9 +790,8 @@ void MultiCamManager::request_idr(uint32_t i) {
     Slot* s = slot_ptr(i);
     if (!s) return;
     uint32_t cam_id = 0;
-    {
-        std::lock_guard<std::mutex> lk(slots_mu_);
-        if (s->bound && s->rx) s->rx->request_keyframe();  // start the file now, not at the next GOP
+    if (s->bound_atomic.load(std::memory_order_acquire)) {
+        if (auto rx = slot_rx_snapshot(s)) rx->request_keyframe();  // start the file now, not at the next GOP
     }
     {
         std::lock_guard<std::mutex> ilk(s->info_mu);
@@ -872,16 +934,15 @@ MultiCamSlotInfo MultiCamManager::slot_info(uint32_t i) const {
     const uint64_t now = now_us();
     info.index = int(i);
     info.listen_port = s->listen_port;
-    {
-        std::lock_guard<std::mutex> lk(slots_mu_);
-        info.bound = s->bound;
-        info.sender_ip = s->bound ? ip_string(s->ip_be) : "";
-        info.pinned_ip = s->pinned_ip;
-    }
+    const bool is_bound = s->bound_atomic.load(std::memory_order_acquire);
+    const uint32_t ip_be = s->ip_be_atomic.load(std::memory_order_relaxed);
+    info.bound = is_bound;
+    info.sender_ip = is_bound ? ip_string(ip_be) : "";
     {
         std::lock_guard<std::mutex> lk(s->info_mu);
         info.label = s->label;
         info.source_name = s->source_name;
+        info.pinned_ip = s->pinned_ip_info;
         info.camera_id = s->camera_id;
         info.battery_pct = s->battery;
         info.temp_c = s->temp;
@@ -899,8 +960,8 @@ MultiCamSlotInfo MultiCamManager::slot_info(uint32_t i) const {
     info.playout_holds = ps.frames_held;
     {
         std::lock_guard<std::mutex> lk(s->frame_mu);
-        info.width = s->frame.width;
-        info.height = s->frame.height;
+        info.width = s->frame ? s->frame->width : s->decoded_w.load(std::memory_order_relaxed);
+        info.height = s->frame ? s->frame->height : s->decoded_h.load(std::memory_order_relaxed);
         info.fps = s->fps;
         info.latency_ms = s->latency_ms;
     }
@@ -909,12 +970,11 @@ MultiCamSlotInfo MultiCamManager::slot_info(uint32_t i) const {
     info.codec = codec_name(s->codec.load());
     info.frames = s->frames.load();
     info.audio_peak_dbfs = s->audio_peak.load();
-    uint64_t rx_bytes = 0;
-    bool has_rx = false;
-    {
-        std::lock_guard<std::mutex> lk(slots_mu_);
-        if (s->rx) {
-            rx_bytes = s->rx->assembler_stats().bytes_total;
+    uint64_t rx_bytes = s->rx_bytes_atomic.load(std::memory_order_relaxed);
+    bool has_rx = (rx_bytes > 0);
+    if (!has_rx && cfg_.port_mode == MultiCamPortMode::kSequentialPorts) {
+        if (auto rx = slot_rx_snapshot(s)) {
+            rx_bytes = rx->assembler_stats().bytes_total;
             has_rx = true;
         }
     }
@@ -954,9 +1014,18 @@ bool MultiCamManager::pin_slot(uint32_t i, const std::string& ip) {
     if (!s) return false;
     Endpoint ep;
     if (!ip.empty() && !Endpoint::parse(ip, 1, ep)) return false;
-    std::lock_guard<std::mutex> lk(slots_mu_);
-    s->pinned_ip = ip;
-    if (s->bound && !ip.empty() && ip_string(s->ip_be) != ip) s->bound = false;  // free it for the pinned phone
+    {
+        std::lock_guard<std::mutex> lk(slots_mu_);
+        s->pinned_ip = ip;
+        if (s->bound && !ip.empty() && ip_string(s->ip_be) != ip) {
+            s->bound = false;
+            s->bound_atomic.store(false, std::memory_order_release);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> ilk(s->info_mu);
+        s->pinned_ip_info = ip;
+    }
     return true;
 }
 
@@ -964,18 +1033,24 @@ void MultiCamManager::release_slot(uint32_t i) {
     Slot* s = slot_ptr(i);
     if (!s) return;
     rec_slot(i, false);
-    std::unique_ptr<UdpReceiver> rx_to_destroy;
+    std::shared_ptr<UdpReceiver> rx_to_destroy;
     {
         std::lock_guard<std::mutex> lk(slots_mu_);
         s->bound = false;
         s->ip_be = 0;
         s->port = 0;
+        s->bound_atomic.store(false, std::memory_order_release);
+        s->ip_be_atomic.store(0, std::memory_order_release);
+        s->rx_bytes_atomic.store(0, std::memory_order_release);
+        s->has_audio_atomic.store(false, std::memory_order_release);
         if (cfg_.port_mode == MultiCamPortMode::kSingleDemux) {  // fresh receiver for the next phone
+            std::lock_guard<std::mutex> rlk(s->rx_mu);
             s->rx_raw.store(nullptr, std::memory_order_release);
             rx_to_destroy = std::move(s->rx);
         }
     }
-    // Destroy UdpReceiver outside slots_mu_ to prevent AB-BA deadlock with vdec_thread -> request_idr.
+    // Stop & destroy UdpReceiver outside all locks to prevent AB-BA deadlock with vdec_thread -> request_idr.
+    if (rx_to_destroy) rx_to_destroy->stop_decoder_worker();
     rx_to_destroy.reset();
     {
         std::lock_guard<std::mutex> plk(s->pub_mu);
@@ -984,7 +1059,9 @@ void MultiCamManager::release_slot(uint32_t i) {
     }
     {
         std::lock_guard<std::mutex> fl(s->frame_mu);
-        s->frame = Image{};
+        s->frame.reset();
+        s->decoded_w.store(0, std::memory_order_relaxed);
+        s->decoded_h.store(0, std::memory_order_relaxed);
         s->last_frame_us.store(0);
     }
 }
@@ -993,23 +1070,60 @@ bool MultiCamManager::latest_frame(uint32_t i, Image& out, uint64_t& seq) const 
     const Slot* s = slot_ptr(i);
     if (!s) return false;
     publish_slot_playout(i, now_us());
-    std::lock_guard<std::mutex> lk(s->frame_mu);
-    if (s->frame_seq == seq || s->frame.width <= 0) return false;
-    out = s->frame;
-    seq = s->frame_seq;
+    std::shared_ptr<const Image> snap;
+    {
+        std::lock_guard<std::mutex> lk(s->frame_mu);
+        if (s->frame_seq == seq || !s->frame || s->frame->width <= 0) return false;
+        snap = s->frame;
+        seq = s->frame_seq;
+    }
+    out = *snap;
     return true;
+}
+
+int MultiCamManager::copy_latest_frame_bgra(uint32_t i, uint8_t* dst, size_t cap, int& out_w, int& out_h,
+                                            uint64_t& inout_seq) const {
+    const Slot* s = slot_ptr(i);
+    if (!s) return 0;
+    publish_slot_playout(i, now_us());
+    std::shared_ptr<const Image> snap;
+    uint64_t next_seq = inout_seq;
+    {
+        std::lock_guard<std::mutex> lk(s->frame_mu);
+        if (s->frame_seq == inout_seq || !s->frame || s->frame->width <= 0 || s->frame->height <= 0) return 0;
+        snap = s->frame;
+        next_seq = s->frame_seq;
+    }
+    const int w = snap->width;
+    const int h = snap->height;
+    out_w = w;
+    out_h = h;
+    const size_t row_bytes = size_t(w) * 4u;
+    const size_t need = row_bytes * size_t(h);
+    if (!dst || cap < need) return -1;
+    if (snap->stride == row_bytes && snap->data.size() >= need) {
+        std::memcpy(dst, snap->data.data(), need);
+    } else {
+        for (int y = 0; y < h; ++y) {
+            std::memcpy(dst + size_t(y) * row_bytes, snap->data.data() + size_t(y) * snap->stride, row_bytes);
+        }
+    }
+    inout_seq = next_seq;
+    return 1;
 }
 
 void MultiCamManager::update_camera_telemetry(const std::vector<StudioCameraInfo>& cams) {
     for (const auto& c : cams) {
-        const std::string ip = c.address.substr(0, c.address.rfind(':'));
+        const auto colon = c.address.rfind(':');
+        const std::string ip = (colon == std::string::npos) ? c.address : c.address.substr(0, colon);
+        Endpoint ep{};
+        if (!Endpoint::parse(ip, 1, ep)) continue;
+        const uint32_t cam_ip_be = ep.ipv4_be;
         for (auto& s : slots_) {
-            bool match;
-            {
-                std::lock_guard<std::mutex> lk(slots_mu_);
-                match = s->bound && ip_string(s->ip_be) == ip;
+            if (!s->bound_atomic.load(std::memory_order_acquire) ||
+                s->ip_be_atomic.load(std::memory_order_relaxed) != cam_ip_be) {
+                continue;
             }
-            if (!match) continue;
             std::lock_guard<std::mutex> lk(s->info_mu);
             s->camera_id = c.camera_id;
             if (!c.label.empty()) s->source_name = c.label;
@@ -1036,7 +1150,10 @@ bool MultiCamManager::video_bus_open() const { return bus_.is_open(); }
 void MultiCamManager::set_slot_playout_config(uint32_t slot, uint32_t delay_ms, bool fixed_mode) {
     Slot* s = slot_ptr(slot);
     if (!s) return;
-    s->playout.set_delay(delay_ms, fixed_mode);
+    const uint32_t clamped_ms = std::clamp<uint32_t>(delay_ms, 5, 500);
+    s->playout.set_delay(clamped_ms, fixed_mode);
+    const uint64_t tmo_us = playout_to_assembler_timeout_us(clamped_ms, fixed_mode);
+    if (auto rx = slot_rx_snapshot(s)) rx->set_frame_timeout_us(tmo_us);
 }
 
 VideoPlayoutStats MultiCamManager::slot_playout_stats(uint32_t slot) const {
@@ -1075,9 +1192,11 @@ void MultiCamManager::set_slot_config_synced(uint32_t slot, bool synced) {
 int MultiCamManager::pop_slot_audio_pcm16(uint32_t slot, int16_t* out_stereo, int num_frames) {
     Slot* s = slot_ptr(slot);
     if (!s || !out_stereo || num_frames <= 0) return 0;
-    std::lock_guard<std::mutex> lk(slots_mu_);
-    if (!s->rx) return 0;
-    auto& ab = s->rx->audio_buffer();
+    // Fast lock-free exit when no video-embedded audio packets have arrived on this slot.
+    if (!s->has_audio_atomic.load(std::memory_order_acquire)) return 0;
+    auto rx = slot_rx_snapshot(s);
+    if (!rx) return 0;
+    auto& ab = rx->audio_buffer();
     if (ab.available_frames() == 0) return 0;
     ab.pop_pcm16(out_stereo, size_t(num_frames));
     return num_frames;
@@ -1086,28 +1205,28 @@ int MultiCamManager::pop_slot_audio_pcm16(uint32_t slot, int16_t* out_stereo, in
 void MultiCamManager::set_slot_audio_config(uint32_t slot, double target_ms, float volume) {
     Slot* s = slot_ptr(slot);
     if (!s) return;
-    std::lock_guard<std::mutex> lk(slots_mu_);
-    if (!s->rx) return;
-    s->rx->set_audio_target_ms(std::clamp(target_ms, 5.0, 60.0));
-    s->rx->audio_buffer().set_volume(std::clamp(volume, 0.0f, 2.0f));
+    auto rx = slot_rx_snapshot(s);
+    if (!rx) return;
+    rx->set_audio_target_ms(std::clamp(target_ms, 5.0, 60.0));
+    rx->audio_buffer().set_volume(std::clamp(volume, 0.0f, 2.0f));
 }
 
 void MultiCamManager::set_slot_concealment(uint32_t slot, int conceal_mode) {
     Slot* s = slot_ptr(slot);
     if (!s) return;
-    std::lock_guard<std::mutex> lk(slots_mu_);
-    if (!s->rx) return;
-    s->rx->set_conceal_mode(conceal_mode == 0 ? ConcealMode::kGray : ConcealMode::kPrev);
+    auto rx = slot_rx_snapshot(s);
+    if (!rx) return;
+    rx->set_conceal_mode(conceal_mode == 0 ? ConcealMode::kGray : ConcealMode::kPrev);
 }
 
 MultiCamManager::SlotRxTelemetry MultiCamManager::slot_rx_telemetry(uint32_t slot) const {
     SlotRxTelemetry out{};
     const Slot* s = slot_ptr(slot);
     if (!s) return out;
-    std::lock_guard<std::mutex> lk(slots_mu_);
-    if (!s->rx) return out;
-    const auto as = s->rx->assembler_stats();
-    const auto aus = s->rx->audio_stats();
+    auto rx = slot_rx_snapshot(s);
+    if (!rx) return out;
+    const auto as = rx->assembler_stats();
+    const auto aus = rx->audio_stats();
     out.packets_total = as.datagrams_total;
     out.fec_recovered = as.fec_recovered_packets;
     out.crc_errors = as.crc_errors;
@@ -1115,11 +1234,11 @@ MultiCamManager::SlotRxTelemetry MultiCamManager::slot_rx_telemetry(uint32_t slo
     out.frames_concealed = as.frames_concealed;
     out.audio_packets = aus.packets_rx;
     out.audio_buffer_ms = aus.buffered_ms;
-    const auto& tr = s->rx->seq_tracker();
+    const auto& tr = rx->seq_tracker();
     const uint64_t rx_tot = tr.received() + tr.lost();
     out.packet_loss_pct = rx_tot > 0 ? (100.0 * double(tr.lost()) / double(rx_tot)) : 0.0;
-    out.decoder_is_hw = s->rx->decoder_is_hardware();
-    out.decoder_backend = s->rx->decoder_backend_name();
+    out.decoder_is_hw = rx->decoder_is_hardware();
+    out.decoder_backend = rx->decoder_backend_name();
     return out;
 }
 
