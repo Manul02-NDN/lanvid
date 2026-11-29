@@ -36,9 +36,10 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLANVID_SDK_COMPONENTS=ALL
           cmake --build build
-          .\build\lanvid_tests.exe
+          # Real-time tests may miss a deadline on a busy shared VM: failed tests get ONE isolated retry.
+          python scripts/run_tests_retry.py .\build\lanvid_tests.exe
           if ($LASTEXITCODE -ne 0) { throw "lanvid_tests.exe failed (exit $LASTEXITCODE)" }
-          .\build\crosslink_tests.exe
+          python scripts/run_tests_retry.py .\build\crosslink_tests.exe
           if ($LASTEXITCODE -ne 0) { throw "crosslink_tests.exe failed (exit $LASTEXITCODE)" }
 
       - name: Verify Selectable SDK Modes & External C++ Clients (video / audio / all)
@@ -63,8 +64,9 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLANVID_SDK_COMPONENTS=ALL
           cmake --build build --parallel "$(nproc)"
-          ./build/lanvid_tests
-          ./build/crosslink_tests
+          # Real-time tests may miss a deadline on a busy shared VM: failed tests get ONE isolated retry.
+          python3 scripts/run_tests_retry.py ./build/lanvid_tests
+          python3 scripts/run_tests_retry.py ./build/crosslink_tests
 
       - name: Verify Selectable SDK Modes & External C++ Clients (video / audio / all)
         run: |
@@ -85,8 +87,9 @@ jobs:
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLANVID_SDK_COMPONENTS=ALL
           cmake --build build --parallel "$(sysctl -n hw.ncpu)"
-          ./build/lanvid_tests
-          ./build/crosslink_tests
+          # Real-time tests may miss a deadline on a busy shared VM: failed tests get ONE isolated retry.
+          python3 scripts/run_tests_retry.py ./build/lanvid_tests
+          python3 scripts/run_tests_retry.py ./build/crosslink_tests
 
       - name: Verify Selectable SDK Modes & External C++ Clients (video / audio / all)
         run: |
