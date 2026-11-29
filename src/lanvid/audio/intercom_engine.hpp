@@ -114,10 +114,19 @@ public:
 
     // ---- Low-Bandwidth High-Intelligibility Speech Profile ----
     // Configures Opus VOIP bitrate (8000..64000 bps, default 16000), frame duration (10 or 20 ms,
-    // default 20 ms), In-Band FEC (default true), and DTX silence suppression (default true).
+    // default 20 ms), In-Band FEC (default true), and DTX silence suppression (default false).
     void set_voice_profile(int bitrate_bps, int frame_ms, bool inband_fec, bool dtx);
     int voice_bitrate_bps() const { return voice_bitrate_bps_.load(std::memory_order_relaxed); }
     int voice_frame_ms() const { return voice_frame_ms_.load(std::memory_order_relaxed); }
+
+    // ---- Built-in Real-Time Mic Voice DSP (STFT Spectral NR + Speech Clarity + Call Chime) ----
+    // Transparent bypass until configured via set_voice_dsp() so desktop clients with external DSP
+    // are never double-processed.
+    void set_voice_dsp(float mic_gain, bool nr_enabled, float nr_intensity,
+                       bool speech_clarity, bool noise_gate_enabled, float noise_gate_db);
+    void trigger_call_chime();
+    bool is_chime_active() const;
+    float nr_reduction_db() const;
 
     // ---- Duplex Intercom Voice API ----
     // Pushes 48 kHz mono float32 mic samples (Director mic in Studio, Operator mic in Camera).
@@ -192,6 +201,7 @@ private:
     std::atomic<uint64_t> plc_concealed_{0};
     std::atomic<int> voice_bitrate_bps_{16000};
     std::atomic<int> voice_frame_ms_{20};
+    std::atomic<bool> voice_dsp_enabled_{false};
     std::atomic<bool> wifi_redundancy_{false};
     std::atomic<uint32_t> dup_stagger_us_{1500};
     uint32_t origin_id_ = 1;

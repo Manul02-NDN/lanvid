@@ -181,7 +181,26 @@ struct ProCineHUDView: View {
                 if engine.remoteRec {
                     StudioBadge(text: "● REC", tone: .red)
                 }
-                if engine.isIntercomActive && !engine.directorSpeaking && (isLandscape || !isCompact) {
+                if engine.isIntercomActive, let activeGrp = engine.activeIntercomGroup {
+                    Button {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                            activeDrawer = .monitor
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle().fill(activeGrp.accentColor).frame(width: 6, height: 6)
+                            Text(activeGrp.name)
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(activeGrp.accentColor)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 7)
+                        .frame(height: 22)
+                        .background(Capsule().fill(activeGrp.accentColor.opacity(0.16)))
+                        .overlay(Capsule().stroke(activeGrp.accentColor.opacity(0.55), lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                } else if engine.isIntercomActive && !engine.directorSpeaking && (isLandscape || !isCompact) {
                     StudioBadge(text: "IFB", tone: .green)
                 }
                 if engine.directorSpeaking && isLandscape {
@@ -1174,54 +1193,201 @@ struct ProCineHUDView: View {
             .background(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).fill(s.surface))
             .overlay(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).stroke(s.border, lineWidth: 0.75))
 
-            // Independent Intercom Master Control Card (works WITH or WITHOUT live video!)
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(engine.isIntercomActive ? s.green : s.text3)
-                    .frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(tr("Інтерком (незалежно від відео)", "Intercom (Independent)"))
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(s.text)
+            // Independent Intercom V2 Master Control Card (Isolated Groups + Spectral NR + Call Chime)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(engine.isIntercomActive ? (engine.intercomDeskConfirmed ? s.green : s.amber) : s.text3)
+                        .frame(width: 8, height: 8)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(tr("Інтерком V2", "Intercom V2"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(s.text)
+                                .lineLimit(1)
+                            if engine.isIntercomSplitFromTally {
+                                StudioBadge(text: tr("Окремо", "Split"), tone: .green)
+                            }
+                            if engine.directorSpeaking {
+                                StudioBadge(text: tr("IFB", "IFB"), tone: .accent)
+                            }
+                        }
+                        Text(engine.isIntercomActive
+                             ? "\(engine.effectiveIntercomIp):\(engine.effectiveIntercomPort) · \(engine.intercomBitrateKbps)k \(engine.intercomFrameMs)ms\(engine.intercomInbandFec ? " FEC" : "")"
+                             : "\(engine.effectiveIntercomIp):\(engine.effectiveIntercomPort) · \(tr("вимкнено", "off"))")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(s.text3)
                             .lineLimit(1)
-                        if engine.isIntercomSplitFromTally {
-                            StudioBadge(text: tr("Окремо", "Split"), tone: .green)
-                        }
-                        if engine.directorSpeaking {
-                            StudioBadge(text: tr("Режисер", "Director"), tone: .accent)
-                        }
                     }
-                    Text(engine.isIntercomActive
-                         ? "\(engine.effectiveIntercomIp):\(engine.effectiveIntercomPort) · \(engine.isStreaming ? tr("з відеопотоком", "with video") : tr("лише інтерком", "intercom only"))"
-                         : "\(engine.effectiveIntercomIp):\(engine.effectiveIntercomPort) · \(tr("вимкнено", "off"))")
-                        .font(.system(size: 10.5, design: engine.isIntercomActive ? .monospaced : .default))
-                        .foregroundColor(s.text3)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                Button {
-                    engine.toggleIntercom()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: engine.isIntercomActive ? "headphones" : "power")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(engine.isIntercomActive ? tr("Вимк", "Off") : tr("Увімк", "On"))
+                    Spacer(minLength: 4)
+
+                    // Call Alert Chime button (2-tone 880->1175 Hz)
+                    Button {
+                        engine.triggerCallChime()
+                    } label: {
+                        Image(systemName: "bell.fill")
                             .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(engine.chimeActive ? .white : s.amber)
+                            .frame(width: 30, height: 30)
+                            .background(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous)
+                                .fill(engine.chimeActive ? s.amber : s.surface2))
+                            .overlay(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous)
+                                .stroke(s.amber.opacity(0.45), lineWidth: 0.75))
                     }
-                    .foregroundColor(engine.isIntercomActive ? s.green : s.primaryFg)
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                    .background(
-                        RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous)
-                            .fill(engine.isIntercomActive ? s.greenSoft : s.primaryBg)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous)
-                            .stroke(engine.isIntercomActive ? s.green.opacity(0.55) : Color.clear, lineWidth: 0.75)
-                    )
+                    .buttonStyle(.plain)
+
+                    // Loudspeaker / Earpiece output toggle
+                    Button {
+                        engine.toggleIntercomSpeaker()
+                    } label: {
+                        Image(systemName: engine.intercomSpeakerOut ? "speaker.wave.2.fill" : "ear.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(engine.intercomSpeakerOut ? s.accent : s.text2)
+                            .frame(width: 30, height: 30)
+                            .background(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous)
+                                .fill(engine.intercomSpeakerOut ? s.accentSoft : s.surface2))
+                            .overlay(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous)
+                                .stroke(s.borderStrong, lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+
+                    // Power ON/OFF toggle
+                    Button {
+                        engine.toggleIntercom()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: engine.isIntercomActive ? "headphones" : "power")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(engine.isIntercomActive ? tr("Вимк", "Off") : tr("Увімк", "On"))
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundColor(engine.isIntercomActive ? s.green : s.primaryFg)
+                        .padding(.horizontal, 9)
+                        .frame(height: 30)
+                        .background(
+                            RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous)
+                                .fill(engine.isIntercomActive ? s.greenSoft : s.primaryBg)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous)
+                                .stroke(engine.isIntercomActive ? s.green.opacity(0.55) : Color.clear, lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+
+                // Isolated Intercom Groups Strip (Mix-Minus Partyline synced from Director Desk)
+                if engine.isIntercomActive {
+                    Divider().overlay(s.border)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(tr("ІЗОЛЬОВАНА ГРУПА", "ISOLATED GROUP"))
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(s.text3)
+                            Spacer()
+                            if let grp = engine.activeIntercomGroup {
+                                Text(engine.groupPartylineEnabled
+                                     ? tr("Ізоляція · Mix-Minus", "Isolated · Mix-Minus")
+                                     : tr("Лише Режисер", "Director Only"))
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(grp.accentColor)
+                            } else {
+                                Text(tr("Лише Режисер", "Director Only"))
+                                    .font(.system(size: 10))
+                                    .foregroundColor(s.text3)
+                            }
+                        }
+
+                        if engine.intercomGroups.isEmpty {
+                            Text(tr("Очікування груп від пульта режисера…", "Syncing groups from Director Desk…"))
+                                .font(.system(size: 10.5))
+                                .foregroundColor(s.text3)
+                        } else {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    intercomGroupChip(
+                                        id: 0,
+                                        title: tr("Без групи", "No Group"),
+                                        color: s.text2,
+                                        selected: engine.assignedGroupId == 0,
+                                        speaking: false
+                                    )
+                                    ForEach(engine.intercomGroups) { grp in
+                                        intercomGroupChip(
+                                            id: grp.id,
+                                            title: "\(grp.name) (\(grp.memberCount))",
+                                            color: grp.accentColor,
+                                            selected: engine.assignedGroupId == grp.id,
+                                            speaking: grp.speakingCount > 0
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Divider().overlay(s.border)
+
+                    // Real-Time STFT Spectral Noise Suppressor + Speech Clarity + Live Voice Telemetry
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Button {
+                                engine.intercomNrEnabled.toggle()
+                            } label: {
+                                Text(engine.intercomNrEnabled
+                                     ? "NR \(Int((engine.intercomNrIntensity * 100).rounded()))%"
+                                     : "NR OFF")
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(engine.intercomNrEnabled ? s.violet : s.text3)
+                                    .padding(.horizontal, 7)
+                                    .frame(height: 24)
+                                    .background(RoundedRectangle(cornerRadius: 6)
+                                        .fill(engine.intercomNrEnabled ? s.violet.opacity(0.16) : s.surface2))
+                                    .overlay(RoundedRectangle(cornerRadius: 6)
+                                        .stroke(engine.intercomNrEnabled ? s.violet.opacity(0.55) : s.border, lineWidth: 0.75))
+                            }
+                            .buttonStyle(.plain)
+
+                            Slider(value: $engine.intercomNrIntensity, in: 0...1)
+                                .onChange(of: engine.intercomNrIntensity) { val in
+                                    let want = val > 0.01
+                                    if engine.intercomNrEnabled != want {
+                                        engine.intercomNrEnabled = want
+                                    }
+                                }
+                                .tint(s.violet)
+
+                            if engine.intercomNrEnabled && engine.intercomStats.nrReductionDb > 0.2 {
+                                Text(String(format: "-%.1f dB", engine.intercomStats.nrReductionDb))
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(s.violet)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            StudioPresetChip(
+                                title: tr("Чіткість", "Clarity"),
+                                active: engine.intercomSpeechClarity
+                            ) { engine.intercomSpeechClarity.toggle() }
+
+                            StudioPresetChip(
+                                title: "Wi-Fi 1+1",
+                                active: engine.intercomWifiRedundancy
+                            ) { engine.intercomWifiRedundancy.toggle() }
+
+                            Spacer(minLength: 2)
+
+                            Text(String(format: "↑%.0f ↓%.0f kbps · FEC %llu",
+                                        engine.intercomStats.txKbps,
+                                        engine.intercomStats.rxKbps,
+                                        engine.intercomStats.fecRecovered))
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundColor(s.text3)
+                                .lineLimit(1)
+                        }
+                    }
+                }
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
@@ -1285,6 +1451,29 @@ struct ProCineHUDView: View {
             }
             .frame(height: 146)
         }
+    }
+
+    private func intercomGroupChip(id: UInt8, title: String, color: Color, selected: Bool, speaking: Bool) -> some View {
+        Button {
+            engine.joinIntercomGroup(id)
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(selected ? Color.white : (speaking ? s.amber : color))
+                    .frame(width: 6, height: 6)
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(selected ? .white : color)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(selected ? color : color.opacity(0.14)))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(color.opacity(selected ? 1.0 : 0.48), lineWidth: 0.8))
+        }
+        .buttonStyle(.plain)
     }
 
     private var liveTelemetryGraph: some View {

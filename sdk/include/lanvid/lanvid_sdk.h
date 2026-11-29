@@ -321,6 +321,15 @@ LV_API void lv_intercom_set_group_sync_callback(LvTallyIntercomHandle* handle,
                                                 LV_IntercomGroupSyncCallback cb, void* user_data);
 LV_API int lv_intercom_get_voice_metrics(LvTallyIntercomHandle* handle, LV_IntercomVoiceMetrics* out);
 
+/* Built-in Real-Time Mic Voice DSP: STFT Spectral NR + Speech Clarity EQ + Call Chime (v3.1.1+). */
+#define LV_HAVE_INTERCOM_VOICE_DSP 1
+LV_API void lv_intercom_set_voice_dsp(LvTallyIntercomHandle* handle, float mic_gain,
+                                      int nr_enabled, float nr_intensity, int speech_clarity,
+                                      int noise_gate_enabled, float noise_gate_db);
+LV_API void lv_intercom_trigger_call_chime(LvTallyIntercomHandle* handle);
+LV_API int lv_intercom_is_chime_active(LvTallyIntercomHandle* handle);
+LV_API float lv_intercom_get_nr_reduction_db(LvTallyIntercomHandle* handle);
+
 /* ---- Network Interface Enumeration ---- */
 LV_API int lv_net_list_interfaces(LvNetInterfaceInfo* out_list, int max_count);
 LV_API int lv_net_list_interfaces_ex(LvNetInterfaceInfo* out_list, int max_count,

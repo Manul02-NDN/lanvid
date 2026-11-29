@@ -1603,6 +1603,29 @@ int lv_intercom_get_voice_metrics(LvTallyIntercomHandle* handle, LV_IntercomVoic
     return LV_OK;
 }
 
+void lv_intercom_set_voice_dsp(LvTallyIntercomHandle* handle, float mic_gain, int nr_enabled,
+                               float nr_intensity, int speech_clarity, int noise_gate_enabled,
+                               float noise_gate_db) {
+    if (handle && handle->eng) {
+        handle->eng->set_voice_dsp(mic_gain, nr_enabled != 0, nr_intensity, speech_clarity != 0,
+                                   noise_gate_enabled != 0, noise_gate_db);
+    }
+}
+
+void lv_intercom_trigger_call_chime(LvTallyIntercomHandle* handle) {
+    if (handle && handle->eng) {
+        handle->eng->trigger_call_chime();
+    }
+}
+
+int lv_intercom_is_chime_active(LvTallyIntercomHandle* handle) {
+    return (handle && handle->eng && handle->eng->is_chime_active()) ? 1 : 0;
+}
+
+float lv_intercom_get_nr_reduction_db(LvTallyIntercomHandle* handle) {
+    return (handle && handle->eng) ? handle->eng->nr_reduction_db() : 0.0f;
+}
+
 /* ---- LAN Video Auto-Discovery ---- */
 int lv_discovery_scan_peers(int timeout_ms, uint16_t discovery_port, LV_DiscoveredPeer* out_peers,
                             int max_peers) {

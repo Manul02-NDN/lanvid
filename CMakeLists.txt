@@ -173,6 +173,8 @@ if(_ENABLE_LANVID)
     src/lanvid/codec/video_codec_common.cpp
     src/lanvid/parallel/thread_pool.cpp
     src/lanvid/audio/stereo_audio_buffer.cpp
+    src/lanvid/audio/noise_suppressor.cpp
+    src/lanvid/audio/voice_dsp.cpp
     src/lanvid/audio/intercom_engine.cpp
     src/lanvid/net/packet.cpp
     src/lanvid/net/packetizer.cpp

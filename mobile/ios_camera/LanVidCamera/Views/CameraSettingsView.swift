@@ -241,6 +241,87 @@ struct CameraSettingsView: View {
                         }
                     }
 
+                    // Section 4b: Intercom V2 Voice Profile & Spectral NR
+                    sectionBlock(title: tr("Інтерком V2 — Профіль мови та Шумодав", "Intercom V2 — Voice Profile & Spectral NR")) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text(tr("Бітрейт Opus", "Opus Bitrate"))
+                                    .font(.system(size: 13))
+                                    .foregroundColor(s.text)
+                                Spacer()
+                                Picker("", selection: $engine.intercomBitrateKbps) {
+                                    Text("12k").tag(12)
+                                    Text("16k").tag(16)
+                                    Text("24k").tag(24)
+                                }
+                                .pickerStyle(.segmented)
+                                .frame(width: 170)
+                            }
+                            Divider().overlay(s.border)
+                            HStack {
+                                Text(tr("Розмір кадру", "Frame Size"))
+                                    .font(.system(size: 13))
+                                    .foregroundColor(s.text)
+                                Spacer()
+                                Picker("", selection: $engine.intercomFrameMs) {
+                                    Text("20 ms (FEC)").tag(20)
+                                    Text("10 ms").tag(10)
+                                }
+                                .pickerStyle(.segmented)
+                                .frame(width: 170)
+                            }
+                            Divider().overlay(s.border)
+                            Toggle(tr("Захист втрат (Opus In-Band FEC)", "Packet Loss Recovery (In-Band FEC)"),
+                                   isOn: $engine.intercomInbandFec)
+                                .font(.system(size: 13)).foregroundColor(s.text).tint(s.accent)
+                            Divider().overlay(s.border)
+                            Toggle(tr("Тиша 0 кбіт/с у паузах (DTX)", "Zero-Bitrate Silence (DTX)"),
+                                   isOn: $engine.intercomDtx)
+                                .font(.system(size: 13)).foregroundColor(s.text).tint(s.accent)
+                            Divider().overlay(s.border)
+                            Toggle(tr("Підсилення розбірливості мови", "Speech Clarity Boost (160 Hz + 2.8 kHz)"),
+                                   isOn: $engine.intercomSpeechClarity)
+                                .font(.system(size: 13)).foregroundColor(s.text).tint(s.accent)
+                            Divider().overlay(s.border)
+                            Toggle(tr("Wi-Fi 1+1 захист дублюванням", "Wi-Fi 1+1 Duplicate Protection"),
+                                   isOn: $engine.intercomWifiRedundancy)
+                                .font(.system(size: 13)).foregroundColor(s.text).tint(s.accent)
+                            Divider().overlay(s.border)
+                            Toggle(tr("Гучномовець (без гарнітури)", "Loudspeaker Output (No Headset)"),
+                                   isOn: $engine.intercomSpeakerOut)
+                                .font(.system(size: 13)).foregroundColor(s.text).tint(s.accent)
+                            Divider().overlay(s.border)
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(tr("Спектральний шумодав (STFT NR)", "Spectral Noise Suppressor (STFT NR)"))
+                                        .font(.system(size: 13)).foregroundColor(s.text)
+                                    Spacer()
+                                    Text(engine.intercomNrEnabled ? "\(Int((engine.intercomNrIntensity * 100).rounded()))%" : tr("Вимк", "Off"))
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(engine.intercomNrEnabled ? s.violet : s.text3)
+                                }
+                                Slider(value: $engine.intercomNrIntensity, in: 0...1)
+                                    .onChange(of: engine.intercomNrIntensity) { val in
+                                        let want = val > 0.01
+                                        if engine.intercomNrEnabled != want { engine.intercomNrEnabled = want }
+                                    }
+                                    .tint(s.violet)
+                            }
+                            if engine.isIntercomActive {
+                                Divider().overlay(s.border)
+                                HStack {
+                                    Text(String(format: "TX %.1f / RX %.1f kbps", engine.intercomStats.txKbps, engine.intercomStats.rxKbps))
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(s.text2)
+                                    Spacer()
+                                    Text("FEC \(engine.intercomStats.fecRecovered) · PLC \(engine.intercomStats.plcConcealed) · NR -\(String(format: "%.1f", engine.intercomStats.nrReductionDb)) dB")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundColor(s.text3)
+                                }
+                            }
+                        }
+                    }
+
                     // Section 5: Assistants
                     sectionBlock(title: tr("Асистенти кадру", "Viewfinder Assistants")) {
                         VStack(spacing: 8) {

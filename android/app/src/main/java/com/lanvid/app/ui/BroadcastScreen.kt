@@ -9,14 +9,15 @@ import android.graphics.Matrix
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.NoiseSuppressor
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.util.DisplayMetrics
@@ -165,11 +166,48 @@ private fun configureCameraTextureTransform(
     textureView.setTransform(matrix)
 }
 
+@Suppress("DEPRECATION")
+private fun applyIntercomAudioRoute(am: AudioManager?, speakerOut: Boolean) {
+    if (am == null) return
+    runCatching {
+        am.mode = AudioManager.MODE_IN_COMMUNICATION
+        val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val hasExternal = outputs.any {
+            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                (Build.VERSION.SDK_INT >= 31 && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (hasExternal) {
+                val pref = am.availableCommunicationDevices.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                }
+                if (pref != null) am.setCommunicationDevice(pref) else am.clearCommunicationDevice()
+            } else {
+                val targetType = if (speakerOut) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                val dev = am.availableCommunicationDevices.firstOrNull { it.type == targetType }
+                if (dev != null) am.setCommunicationDevice(dev)
+            }
+        } else {
+            am.isSpeakerphoneOn = !hasExternal && speakerOut
+        }
+    }
+}
+
 @Composable
 fun BroadcastScreen(
     cameraStreamer: Camera2Streamer,
     micStreamer: AudioInputStreamer,
-    hasCameraPermission: Boolean
+    hasCameraPermission: Boolean,
+    pairingUri: Uri? = null,
+    onConsumePairingUri: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
@@ -251,9 +289,61 @@ fun BroadcastScreen(
         mutableStateOf(
             ProCameraState(
                 syncedDelayMs = prefs.getInt("playoutDelayMs", 33).coerceIn(5, 500),
-                syncedFixedDelay = prefs.getBoolean("playoutFixedDelay", true)
+                syncedFixedDelay = prefs.getBoolean("playoutFixedDelay", true),
+                micGain = prefs.getFloat("icMicGain", 1.0f).coerceIn(0f, 2f),
+                ifbGain = prefs.getFloat("icIfbGain", 1.0f).coerceIn(0f, 2f),
+                nrEnabled = prefs.getBoolean("icNrEnabled", true),
+                nrIntensity = prefs.getFloat("icNrIntensity", 0.35f).coerceIn(0f, 1f),
+                speechClarity = prefs.getBoolean("icSpeechClarity", true),
+                icBitrateKbps = prefs.getInt("icBitrateKbps", 16).let { if (it in listOf(12, 16, 24)) it else 16 },
+                icFrameMs = prefs.getInt("icFrameMs", 20).let { if (it == 10 || it == 20) it else 20 },
+                icInbandFec = prefs.getBoolean("icInbandFec", true),
+                icDtx = prefs.getBoolean("icDtx", false),
+                icWifiRedundancy = prefs.getBoolean("icWifiRedundancy", true),
+                icSpeakerOut = prefs.getBoolean("icSpeakerOut", true),
             )
         )
+    }
+
+    fun applyIntercomVoiceConfig(state: ProCameraState) {
+        prefs.edit()
+            .putFloat("icMicGain", state.micGain)
+            .putFloat("icIfbGain", state.ifbGain)
+            .putBoolean("icNrEnabled", state.nrEnabled)
+            .putFloat("icNrIntensity", state.nrIntensity)
+            .putBoolean("icSpeechClarity", state.speechClarity)
+            .putInt("icBitrateKbps", state.icBitrateKbps)
+            .putInt("icFrameMs", state.icFrameMs)
+            .putBoolean("icInbandFec", state.icInbandFec)
+            .putBoolean("icDtx", state.icDtx)
+            .putBoolean("icWifiRedundancy", state.icWifiRedundancy)
+            .putBoolean("icSpeakerOut", state.icSpeakerOut)
+            .apply()
+        scope.launch(Dispatchers.IO) {
+            LanVidNative.nativeIntercomSetVoiceConfig(
+                micGain = state.micGain,
+                nrEnabled = state.nrEnabled,
+                nrIntensity = state.nrIntensity,
+                speechClarity = state.speechClarity,
+                bitrateKbps = state.icBitrateKbps,
+                frameMs = state.icFrameMs,
+                inbandFec = state.icInbandFec,
+                dtx = state.icDtx,
+                wifiRedundancy = state.icWifiRedundancy
+            )
+            if (state.intercomActive) {
+                LanVidNative.nativeIntercomSetState(state.pttHeld || state.latchTalk, state.ifbMuted, state.ifbGain, 0f)
+            }
+        }
+        if (state.intercomActive) {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            applyIntercomAudioRoute(am, state.icSpeakerOut)
+        }
+    }
+
+    // Push persisted Intercom V2 voice profile & DSP settings to native JNI once on startup
+    LaunchedEffect(Unit) {
+        applyIntercomVoiceConfig(proState)
     }
     var tallyControlConnected by remember { mutableStateOf(false) }
     var dedicatedIntercomConnected by remember { mutableStateOf(false) }
@@ -334,6 +424,54 @@ fun BroadcastScreen(
             .putInt("intercomPort", state.intercomPort)
             .putString("intercomName", state.intercomName)
             .apply()
+    }
+
+    // Handle incoming lanvid:// QR pairing links (e.g. from LanVid Intercom Desk or Studio!)
+    LaunchedEffect(pairingUri) {
+        val uri = pairingUri ?: return@LaunchedEffect
+        val role = uri.getQueryParameter("role")?.lowercase() ?: ""
+        val ihost = uri.getQueryParameter("ihost")?.trim().orEmpty()
+        val host = uri.getQueryParameter("host")?.trim().orEmpty()
+        val name = uri.getQueryParameter("name")?.trim().orEmpty()
+        val iport = (uri.getQueryParameter("iport") ?: uri.getQueryParameter("tport") ?: "5024")
+            .toIntOrNull()?.coerceIn(1024, 65535) ?: 5024
+        if (role == "intercom" || (ihost.isNotEmpty() && host.isEmpty())) {
+            val targetIp = ihost.ifEmpty { host }
+            if (targetIp.isNotEmpty()) {
+                val nextUi = ui.copy(
+                    useSeparateIntercom = true,
+                    intercomIp = targetIp,
+                    intercomPort = iport,
+                    intercomName = name.ifEmpty { "LanVid Intercom" }
+                )
+                ui = nextUi
+                saveRoutingPrefs(nextUi)
+                proState = proState.copy(intercomActive = true)
+                postTouchToast("Інтерком QR → $targetIp:$iport")
+            }
+        } else if (host.isNotEmpty()) {
+            val vport = uri.getQueryParameter("vport")?.toIntOrNull()?.coerceIn(1024, 65535) ?: ui.destPort
+            val tport = uri.getQueryParameter("tport")?.toIntOrNull()?.coerceIn(1024, 65535) ?: ui.destTallyPort
+            var nextUi = ui.copy(
+                destIp = host,
+                destPort = vport,
+                destTallyPort = tport,
+                destName = name.ifEmpty { ui.destName }
+            )
+            if (ihost.isNotEmpty()) {
+                nextUi = nextUi.copy(
+                    useSeparateIntercom = true,
+                    intercomIp = ihost,
+                    intercomPort = iport,
+                    intercomName = name.ifEmpty { "LanVid Intercom" }
+                )
+            }
+            userManuallyPickedIp = true
+            ui = nextUi
+            saveRoutingPrefs(nextUi)
+            postTouchToast("Підключено за QR → $host")
+        }
+        onConsumePairingUri()
     }
 
     fun applyExtraDestinationsToNative(extras: List<String>, primaryIp: String, primaryPort: Int) {
@@ -489,12 +627,20 @@ fun BroadcastScreen(
     val anyControlLinkUp = tallyControlConnected || dedicatedIntercomConnected
     LaunchedEffect(anyControlLinkUp) {
         if (!anyControlLinkUp) {
-            proState = proState.copy(directorSpeaking = false, duckingGain = 1.0f)
+            proState = proState.copy(
+                directorSpeaking = false,
+                duckingGain = 1.0f,
+                intercomDeskConfirmed = false,
+                chimeActive = false
+            )
             return@LaunchedEffect
         }
         var tickCount = 0
+        var prevIcTxBytes = 0L
+        var prevIcRxBytes = 0L
+        var prevRateNs = System.nanoTime()
         while (true) {
-            val pollMs = if (proState.intercomActive) 10L else 20L
+            val pollMs = if (proState.intercomActive) 5L else 20L
             delay(pollMs)
             tickCount++
             val bat = battery.coerceIn(0, 100)
@@ -502,7 +648,7 @@ fun BroadcastScreen(
             val raw = withContext(Dispatchers.IO) {
                 LanVidNative.nativeTallyPollJson(bat, temp)
             }
-            val uiRefreshMod = if (proState.intercomActive) 10 else 5
+            val uiRefreshMod = if (proState.intercomActive) 20 else 5
             if (tickCount % uiRefreshMod != 0) continue
             if (raw.isNotEmpty()) {
                 runCatching {
@@ -540,6 +686,36 @@ fun BroadcastScreen(
                     val nextLabel = newTag.ifBlank { obj.optString("label", proState.cameraLabel) }
                         .ifBlank { proState.cameraLabel }
 
+                    // Parse Intercom V2 Isolated Groups & live voice telemetry
+                    val parsedGroups = buildList {
+                        val arr = obj.optJSONArray("groups")
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val g = arr.optJSONObject(i) ?: continue
+                                val gid = g.optInt("id", 0)
+                                if (gid <= 0) continue
+                                add(
+                                    IsolatedIntercomGroup(
+                                        id = gid,
+                                        colorIdx = g.optInt("colorIdx", 0),
+                                        memberCount = g.optInt("members", 0),
+                                        speakingCount = g.optInt("speaking", 0),
+                                        name = g.optString("name", "Group $gid").ifBlank { "Group $gid" }
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    val nowNs = System.nanoTime()
+                    val dtSec = ((nowNs - prevRateNs) / 1_000_000_000.0).coerceAtLeast(0.05)
+                    val curTxB = obj.optLong("icTxBytes", 0L)
+                    val curRxB = obj.optLong("icRxBytes", 0L)
+                    val dtx = if (curTxB >= prevIcTxBytes) curTxB - prevIcTxBytes else 0L
+                    val drx = if (curRxB >= prevIcRxBytes) curRxB - prevIcRxBytes else 0L
+                    prevIcTxBytes = curTxB
+                    prevIcRxBytes = curRxB
+                    prevRateNs = nowNs
+
                     proState = proState.copy(
                         tally = tState,
                         remoteRec = obj.optBoolean("remoteRec", obj.optInt("rec", 0) != 0),
@@ -551,7 +727,20 @@ fun BroadcastScreen(
                         configSynced = synced,
                         syncedDelayMs = delayMs,
                         syncedFixedDelay = fixedDelay,
-                        lastSyncRev = maxOf(prevSyncRev, syncRev)
+                        lastSyncRev = maxOf(prevSyncRev, syncRev),
+                        intercomDeskConfirmed = obj.optBoolean("deskConfirmed", proState.intercomDeskConfirmed),
+                        chimeActive = obj.optBoolean("chimeActive", false),
+                        assignedGroupId = obj.optInt("assignedGroupId", proState.assignedGroupId),
+                        allowGroupSwitch = obj.optBoolean("allowGroupSwitch", proState.allowGroupSwitch),
+                        groupPartyline = obj.optBoolean("groupPartyline", proState.groupPartyline),
+                        intercomGroups = parsedGroups,
+                        icTxKbps = dtx * 8.0 / (dtSec * 1000.0),
+                        icRxKbps = drx * 8.0 / (dtSec * 1000.0),
+                        icFecRecovered = obj.optLong("icFecRecovered", 0L),
+                        icPlcConcealed = obj.optLong("icPlcConcealed", 0L),
+                        icNrReductionDb = obj.optDouble("nrReductionDb", 0.0).toFloat(),
+                        icTxPeakDbfs = obj.optDouble("txPeakDbfs", -120.0).toFloat(),
+                        icRxPeakDbfs = obj.optDouble("rxPeakDbfs", -120.0).toFloat(),
                     )
 
                     if (remoteSyncArrived) {
@@ -625,23 +814,34 @@ fun BroadcastScreen(
         }
     }
 
-    // 2) Independent Full-Duplex Intercom Audio Hardware (runs ONLY while proState.intercomActive == true!)
+    // 2) Independent Full-Duplex Intercom V2 Audio Hardware (runs ONLY while proState.intercomActive == true!)
     val intercomLinkReady = if (ui.isIntercomSplit) dedicatedIntercomConnected else tallyControlConnected
     LaunchedEffect(ui.mode, proState.intercomActive, intercomLinkReady) {
         if (ui.mode != BroadcastMode.SENDER || !proState.intercomActive || !intercomLinkReady) {
             return@LaunchedEffect
         }
         withContext(Dispatchers.IO) {
+            LanVidNative.nativeIntercomSetVoiceConfig(
+                micGain = proState.micGain,
+                nrEnabled = proState.nrEnabled,
+                nrIntensity = proState.nrIntensity,
+                speechClarity = proState.speechClarity,
+                bitrateKbps = proState.icBitrateKbps,
+                frameMs = proState.icFrameMs,
+                inbandFec = proState.icInbandFec,
+                dtx = proState.icDtx,
+                wifiRedundancy = proState.icWifiRedundancy
+            )
             LanVidNative.nativeIntercomSetState(proState.pttHeld || proState.latchTalk, proState.ifbMuted, proState.ifbGain, 0f)
         }
         val audioMgr = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val prevAudioMode = audioMgr?.mode ?: AudioManager.MODE_NORMAL
-        runCatching { audioMgr?.mode = AudioManager.MODE_IN_COMMUNICATION }
+        applyIntercomAudioRoute(audioMgr, proState.icSpeakerOut)
 
         val sr = 48000
-        val framesPerChunk = 240 // 5 ms
+        val framesPerChunk = 480 // 10 ms @ 48 kHz mono (exact 1:2 alignment with 20 ms Opus FEC packets)
         val trackBuf = AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
-            .coerceAtLeast(framesPerChunk * 4 * 4)
+            .coerceAtLeast(framesPerChunk * 4 * 2)
         val track = withContext(Dispatchers.IO) {
             runCatching {
                 AudioTrack.Builder()
@@ -669,9 +869,8 @@ fun BroadcastScreen(
 
         val hasMicPerm = context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val recBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT)
-            .coerceAtLeast(framesPerChunk * 4 * 4)
+            .coerceAtLeast(framesPerChunk * 4 * 2)
         var aec: AcousticEchoCanceler? = null
-        var ns: NoiseSuppressor? = null
         val recorder = if (hasMicPerm) {
             withContext(Dispatchers.IO) {
                 runCatching {
@@ -692,11 +891,6 @@ fun BroadcastScreen(
                             AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
                         }.getOrNull()
                     }
-                    if (NoiseSuppressor.isAvailable()) {
-                        ns = runCatching {
-                            NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true }
-                        }.getOrNull()
-                    }
                     runCatching { rec.startRecording() }
                 }
             }
@@ -706,11 +900,13 @@ fun BroadcastScreen(
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
             val rxPcm = FloatArray(framesPerChunk)
             while (isActive) {
-                val got = LanVidNative.nativeIntercomPullRx(rxPcm, framesPerChunk)
-                if (got > 0 && track != null && !proState.ifbMuted) {
-                    track.write(rxPcm, 0, got, AudioTrack.WRITE_BLOCKING)
+                LanVidNative.nativeIntercomPullRx(rxPcm, framesPerChunk)
+                if (proState.ifbMuted) rxPcm.fill(0f)
+                if (track != null) {
+                    val written = track.write(rxPcm, 0, framesPerChunk, AudioTrack.WRITE_BLOCKING)
+                    if (written < 0) delay(10)
                 } else {
-                    delay(5)
+                    delay(10)
                 }
             }
         }
@@ -721,7 +917,9 @@ fun BroadcastScreen(
             while (isActive) {
                 val read = recorder.read(txPcm, 0, framesPerChunk, AudioRecord.READ_BLOCKING)
                 if (read < 0) break
-                if (read > 0 && (proState.pttHeld || proState.latchTalk)) {
+                // Always feed 48 kHz mono mic into LanVidCore Voice DSP so STFT Spectral NR
+                // continuously tracks room noise and Call Chime transmits cleanly with PTT off!
+                if (read > 0) {
                     LanVidNative.nativeIntercomPushMic(txPcm, read)
                 }
             }
@@ -734,12 +932,16 @@ fun BroadcastScreen(
             txJob.cancel()
             withContext(NonCancellable + Dispatchers.IO) {
                 runCatching { aec?.release() }
-                runCatching { ns?.release() }
                 runCatching { recorder?.stop() }
                 runCatching { recorder?.release() }
                 runCatching { track?.stop() }
                 runCatching { track?.release() }
-                runCatching { audioMgr?.mode = prevAudioMode }
+                @Suppress("DEPRECATION")
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= 31) audioMgr?.clearCommunicationDevice()
+                    else audioMgr?.isSpeakerphoneOn = false
+                    audioMgr?.mode = prevAudioMode
+                }
                 LanVidNative.nativeIntercomSetState(false, true, 0f, 0f)
             }
         }
@@ -955,7 +1157,15 @@ fun BroadcastScreen(
 
     fun toggleIntercom() {
         if (proState.intercomActive) {
-            proState = proState.copy(intercomActive = false, pttHeld = false, latchTalk = false)
+            proState = proState.copy(
+                intercomActive = false,
+                intercomDeskConfirmed = false,
+                pttHeld = false,
+                latchTalk = false,
+                chimeActive = false,
+                assignedGroupId = 0,
+                intercomGroups = emptyList()
+            )
             scope.launch(Dispatchers.IO) {
                 LanVidNative.nativeIntercomSetState(false, true, 0f, 0f)
             }
@@ -1621,6 +1831,7 @@ fun BroadcastScreen(
                         ToolPanel(
                             tool = tool,
                             ui = ui,
+                            proState = proState,
                             appVersion = appVersion,
                             simdInfo = simdInfo,
                             txStats = txStats,
@@ -1664,6 +1875,10 @@ fun BroadcastScreen(
                                     if (peer == null) "Інтерком: як у відео-студії"
                                     else "Інтерком → ${peer.name} (:${peer.port})"
                                 )
+                            },
+                            onProStateChange = { next ->
+                                proState = next
+                                applyIntercomVoiceConfig(next)
                             },
                             onUpdate = { next ->
                                 val prevUi = ui
@@ -1758,6 +1973,39 @@ fun BroadcastScreen(
                                 scope.launch(Dispatchers.IO) {
                                     LanVidNative.nativeIntercomSetState(talk, listenMuted, rxGain, 0f)
                                 }
+                            },
+                            onJoinGroup = { gid ->
+                                if (!proState.allowGroupSwitch) {
+                                    postTouchToast("Групу призначає режисер")
+                                } else {
+                                    proState = proState.copy(assignedGroupId = gid)
+                                    scope.launch(Dispatchers.IO) {
+                                        LanVidNative.nativeIntercomRequestGroupJoin(gid)
+                                    }
+                                    val nm = proState.intercomGroups.firstOrNull { it.id == gid }?.name ?: "Режисер"
+                                    postTouchToast("Група: $nm")
+                                }
+                            },
+                            onTriggerChime = {
+                                if (proState.intercomActive || ensureIntercomActive()) {
+                                    proState = proState.copy(chimeActive = true)
+                                    scope.launch(Dispatchers.IO) {
+                                        LanVidNative.nativeIntercomTriggerCallChime()
+                                    }
+                                    postTouchToast("Сигнал виклику надіслано")
+                                }
+                            },
+                            onToggleSpeaker = {
+                                val next = proState.copy(icSpeakerOut = !proState.icSpeakerOut)
+                                proState = next
+                                applyIntercomVoiceConfig(next)
+                                postTouchToast(if (next.icSpeakerOut) "Вивід: Динамік" else "Вивід: Слухавка / Гарнітура")
+                            },
+                            onToggleNr = {
+                                val next = proState.copy(nrEnabled = !proState.nrEnabled)
+                                proState = next
+                                applyIntercomVoiceConfig(next)
+                                postTouchToast(if (next.nrEnabled) "STFT NR: ${(next.nrIntensity * 100).toInt()}%" else "STFT NR вимкнено")
                             }
                         )
                     }

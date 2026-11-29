@@ -702,3 +702,111 @@ TEST(sender_multitarget_fanout_and_multicam_relay) {
     rx2.stop();
     rx1.stop();
 }
+
+TEST(intercom_v2_voice_dsp_and_isolated_groups) {
+    LvTallyIntercomHandle* studio = lv_tally_intercom_create_studio(0);
+    REQUIRE(studio != nullptr);
+    const uint16_t port = lv_tally_intercom_port(studio);
+    REQUIRE(port != 0);
+
+    LvTallyIntercomHandle* cam = lv_tally_intercom_create_camera("127.0.0.1", port, 42, "CAM 1");
+    REQUIRE(cam != nullptr);
+
+    // Configure V2 low-bandwidth voice profile + Wi-Fi 1+1 redundancy + built-in Voice DSP
+    lv_intercom_set_voice_profile(studio, 16000, 20, 1, 0);
+    lv_intercom_set_voice_profile(cam, 16000, 20, 1, 0);
+    lv_tally_intercom_set_wifi_redundancy(cam, 1, 1500);
+    lv_intercom_set_voice_dsp(cam, 1.0f, 1, 0.70f, 1, 0, -48.0f);
+    lv_intercom_set_state(cam, 0, 0, 1.0f, 0.0f);
+
+    struct GsCtx {
+        std::atomic<int> events{0};
+        std::atomic<uint8_t> assigned{0};
+    } gs_ctx;
+    lv_intercom_set_group_sync_callback(
+        cam,
+        [](const LV_IntercomGroupSync* gs, void* ud) {
+            if (!gs || !ud) return;
+            auto* c = static_cast<GsCtx*>(ud);
+            c->assigned.store(gs->assigned_group_id, std::memory_order_relaxed);
+            c->events.fetch_add(1, std::memory_order_relaxed);
+        },
+        &gs_ctx);
+
+    // Wait for registration heartbeat from cam -> studio
+    for (int i = 0; i < 15; ++i) {
+        lv_tally_intercom_poll(studio);
+        lv_tally_intercom_poll(cam);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    // Broadcast Isolated Groups V2 from Studio -> Camera
+    LV_IntercomGroupSync gs{};
+    gs.revision = 1;
+    gs.assigned_group_id = 2;
+    gs.group_count = 2;
+    gs.flags = LV_GROUP_SYNC_FLAG_ALLOW_SWITCH | LV_GROUP_SYNC_FLAG_PARTYLINE;
+    gs.groups[0].id = 1;
+    gs.groups[0].color_idx = 2;
+    gs.groups[0].member_count = 3;
+    std::snprintf(gs.groups[0].name, sizeof(gs.groups[0].name), "Cameras");
+    gs.groups[1].id = 2;
+    gs.groups[1].color_idx = 3;
+    gs.groups[1].member_count = 1;
+    std::snprintf(gs.groups[1].name, sizeof(gs.groups[1].name), "Stage");
+    REQUIRE(lv_intercom_set_group_sync(studio, 42, &gs) == LV_OK);
+
+    for (int i = 0; i < 15 && gs_ctx.events.load() == 0; ++i) {
+        lv_tally_intercom_poll(cam);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(gs_ctx.events.load() >= 1);
+    CHECK(gs_ctx.assigned.load() == 2);
+
+    // Trigger Call Chime with PTT OFF: must transmit chime packets and adapt STFT NR on broadband noise
+    lv_intercom_trigger_call_chime(cam);
+    CHECK(lv_intercom_is_chime_active(cam) == 1);
+
+    std::vector<float> noise_frame(480, 0.0f);
+    uint32_t rng = 0x12345678u;
+    for (int f = 0; f < 30; ++f) {
+        for (int i = 0; i < 480; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            const float u = (float(rng >> 8) / float(1u << 24)) * 2.0f - 1.0f;
+            noise_frame[size_t(i)] = u * 0.08f;
+        }
+        lv_intercom_push_mic_pcm(cam, noise_frame.data(), 480);
+        lv_tally_intercom_poll(studio);
+        lv_tally_intercom_poll(cam);
+    }
+
+    LV_IntercomVoiceMetrics vm{};
+    REQUIRE(lv_intercom_get_voice_metrics(cam, &vm) == LV_OK);
+    CHECK(vm.tx_bytes > 0);
+    CHECK(vm.bitrate_bps == 16000);
+    CHECK(vm.frame_ms == 20);
+    CHECK(lv_intercom_get_nr_reduction_db(cam) > 1.0f);
+    CHECK(lv_intercom_is_chime_active(cam) == 0);
+
+    // Verify group join request Camera -> Studio
+    std::atomic<uint8_t> studio_req_gid{0};
+    lv_intercom_set_group_sync_callback(
+        studio,
+        [](const LV_IntercomGroupSync* req, void* ud) {
+            if (req && (req->flags & LV_GROUP_SYNC_FLAG_FROM_CLIENT)) {
+                static_cast<std::atomic<uint8_t>*>(ud)->store(req->assigned_group_id, std::memory_order_relaxed);
+            }
+        },
+        &studio_req_gid);
+    REQUIRE(lv_intercom_request_group_join(cam, 1) == LV_OK);
+    for (int i = 0; i < 15 && studio_req_gid.load() == 0; ++i) {
+        lv_tally_intercom_poll(studio);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(studio_req_gid.load() == 1);
+
+    lv_intercom_set_group_sync_callback(cam, nullptr, nullptr);
+    lv_intercom_set_group_sync_callback(studio, nullptr, nullptr);
+    lv_tally_intercom_destroy(cam);
+    lv_tally_intercom_destroy(studio);
+}

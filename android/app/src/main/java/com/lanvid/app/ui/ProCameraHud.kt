@@ -46,6 +46,25 @@ import com.lanvid.app.StabilizationLevel
 /** Full-screen Pro Cine Tally state received from LanVid Studio (PacketType::kTallyState). */
 enum class TallyStatus { STANDBY, PREVIEW, PROGRAM }
 
+data class IsolatedIntercomGroup(
+    val id: Int,
+    val colorIdx: Int,
+    val memberCount: Int,
+    val speakingCount: Int,
+    val name: String,
+)
+
+fun intercomGroupColor(colorIdx: Int): Color = when (Math.floorMod(colorIdx, 8)) {
+    0 -> Color(0xFF6490E2) // Blue
+    1 -> Color(0xFF68CE67) // Green
+    2 -> Color(0xFFA46CF5) // Purple
+    3 -> Color(0xFFE5A043) // Amber
+    4 -> Color(0xFFF25F5C) // Red
+    5 -> Color(0xFF2EC7C7) // Teal
+    6 -> Color(0xFFEB6BAE) // Pink
+    else -> Color(0xFF7A8FF5) // Indigo
+}
+
 data class ProCameraState(
     val tally: TallyStatus = TallyStatus.STANDBY,
     val cameraLabel: String = "CAM 1",
@@ -88,12 +107,37 @@ data class ProCameraState(
     val gopMode: String = "2.0s",
     val colorProfile: String = "Rec.709",
     val lutEnabled: Boolean = false,
-    // Duplex Intercom (independent of video streaming!)
+    // Duplex Intercom V2 (independent of video streaming!)
     val intercomActive: Boolean = false,
+    val intercomDeskConfirmed: Boolean = false,
     val pttHeld: Boolean = false,
     val latchTalk: Boolean = false,
+    val chimeActive: Boolean = false,
     val ifbMuted: Boolean = false,
     val ifbGain: Float = 1.0f,
+    val micGain: Float = 1.0f,
+    val nrEnabled: Boolean = true,
+    val nrIntensity: Float = 0.35f,
+    val speechClarity: Boolean = true,
+    val icBitrateKbps: Int = 16,
+    val icFrameMs: Int = 20,
+    val icInbandFec: Boolean = true,
+    val icDtx: Boolean = false,
+    val icWifiRedundancy: Boolean = true,
+    val icSpeakerOut: Boolean = true,
+    // Isolated Intercom Groups (synced from Director Desk)
+    val assignedGroupId: Int = 0,
+    val allowGroupSwitch: Boolean = true,
+    val groupPartyline: Boolean = true,
+    val intercomGroups: List<IsolatedIntercomGroup> = emptyList(),
+    // Live Intercom V2 Telemetry
+    val icTxKbps: Double = 0.0,
+    val icRxKbps: Double = 0.0,
+    val icFecRecovered: Long = 0L,
+    val icPlcConcealed: Long = 0L,
+    val icNrReductionDb: Float = 0.0f,
+    val icTxPeakDbfs: Float = -120f,
+    val icRxPeakDbfs: Float = -120f,
     // Studio Camera Number Badge & Bidirectional Config Sync
     val assignedCamNumber: Int = 0,
     val assignedCamTag: String = "",
@@ -106,6 +150,9 @@ data class ProCameraState(
         get() = assignedCamTag.ifBlank {
             if (assignedCamNumber > 0) "CAM $assignedCamNumber" else cameraLabel.take(8).ifBlank { "CAM 1" }
         }
+
+    val activeIntercomGroup: IsolatedIntercomGroup?
+        get() = intercomGroups.firstOrNull { it.id == assignedGroupId }
 }
 
 /**
@@ -436,7 +483,8 @@ fun ProEncoderDrawer(
 }
 
 /**
- * Compact LanVid Studio Duplex Intercom Strip (Independent ON/OFF / PTT / LATCH / IFB).
+ * Compact LanVid Studio Duplex Intercom V2 Strip (Independent ON/OFF, Isolated Groups, PTT, LATCH,
+ * Call Chime, IFB, Speaker/Earpiece & Spectral NR status).
  */
 @Composable
 fun ProIntercomStrip(
@@ -445,6 +493,10 @@ fun ProIntercomStrip(
     onEnsureIntercomActive: () -> Boolean,
     onStateChange: (ProCameraState) -> Unit,
     onIntercomChanged: (talk: Boolean, listenMuted: Boolean, rxGain: Float) -> Unit,
+    onJoinGroup: (Int) -> Unit = {},
+    onTriggerChime: () -> Unit = {},
+    onToggleSpeaker: () -> Unit = {},
+    onToggleNr: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val currentState by rememberUpdatedState(state)
@@ -452,11 +504,84 @@ fun ProIntercomStrip(
     val currentOnStateChange by rememberUpdatedState(onStateChange)
     val currentOnIntercomChanged by rememberUpdatedState(onIntercomChanged)
 
-    Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+    Column(
+        modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        // Isolated Groups quick-switch pill bar when Intercom is active and Director Desk synced groups
+        if (state.intercomActive && state.intercomGroups.isNotEmpty()) {
+            Surface(
+                color = Studio.hudBar,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(0.75.dp, Studio.borderStrong),
+            ) {
+                Row(
+                    Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val noGrpSel = state.assignedGroupId == 0
+                    Surface(
+                        onClick = { onJoinGroup(0) },
+                        color = if (noGrpSel) Studio.surface3 else Studio.surface2,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(0.75.dp, if (noGrpSel) Studio.text2 else Studio.border),
+                    ) {
+                        Text(
+                            "Режисер",
+                            Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            color = if (noGrpSel) Studio.text else Studio.text3,
+                            fontWeight = if (noGrpSel) FontWeight.SemiBold else FontWeight.Medium,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                        )
+                    }
+                    state.intercomGroups.forEach { grp ->
+                        val sel = state.assignedGroupId == grp.id
+                        val accent = intercomGroupColor(grp.colorIdx)
+                        Surface(
+                            onClick = { onJoinGroup(grp.id) },
+                            color = if (sel) accent else accent.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(0.8.dp, accent.copy(alpha = if (sel) 1f else 0.55f)),
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(5.dp)
+                                        .clip(CircleShape)
+                                        .background(if (sel) Color.White else if (grp.speakingCount > 0) Studio.amber else accent)
+                                )
+                                Text(
+                                    "${grp.name} (${grp.memberCount})",
+                                    color = if (sel) Color.White else accent,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Surface(
             color = Studio.hudBar,
             shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(0.75.dp, if (state.intercomActive) Studio.green.copy(alpha = 0.65f) else Studio.borderStrong),
+            border = BorderStroke(
+                0.75.dp,
+                if (state.intercomActive) {
+                    if (state.intercomDeskConfirmed) Studio.green.copy(alpha = 0.65f) else Studio.amber.copy(alpha = 0.65f)
+                } else Studio.borderStrong
+            ),
         ) {
             Row(
                 Modifier
@@ -466,11 +591,16 @@ fun ProIntercomStrip(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 // Dedicated independent Intercom power toggle
+                val dotCol = when {
+                    !state.intercomActive -> Studio.text3
+                    state.intercomDeskConfirmed -> Studio.green
+                    else -> Studio.amber
+                }
                 Surface(
                     onClick = onToggleIntercom,
                     color = if (state.intercomActive) Studio.greenSoft else Studio.surface2,
                     shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(0.75.dp, if (state.intercomActive) Studio.green else Studio.border),
+                    border = BorderStroke(0.75.dp, if (state.intercomActive) dotCol else Studio.border),
                 ) {
                     Row(
                         Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -481,7 +611,7 @@ fun ProIntercomStrip(
                             Modifier
                                 .size(6.dp)
                                 .clip(CircleShape)
-                                .background(if (state.intercomActive) Studio.green else Studio.text3)
+                                .background(dotCol)
                         )
                         Text(
                             if (state.intercomActive) "Інтерком" else "Інтерком Вимк",
@@ -540,8 +670,23 @@ fun ProIntercomStrip(
                     }
                 }
 
+                // Broadcast 2-Tone Call Alert Chime
+                Surface(
+                    onClick = onTriggerChime,
+                    color = if (state.chimeActive) Studio.amber else Studio.surface2,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(0.75.dp, if (state.chimeActive) Studio.amber else Studio.borderStrong),
+                ) {
+                    Text(
+                        "🔔",
+                        Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                    )
+                }
+
                 val ifbListening = state.intercomActive && !state.ifbMuted
-                StudioPill(if (ifbListening) "IFB Увімк" else "IFB Вимк", ifbListening) {
+                StudioPill(if (ifbListening) "IFB" else "IFB Вимк", ifbListening) {
                     if (!state.intercomActive) {
                         if (onEnsureIntercomActive()) {
                             onStateChange(state.copy(intercomActive = true, ifbMuted = false))
@@ -551,6 +696,31 @@ fun ProIntercomStrip(
                         val nxtMuted = !state.ifbMuted
                         onStateChange(state.copy(ifbMuted = nxtMuted))
                         onIntercomChanged(state.latchTalk || state.pttHeld, nxtMuted, state.ifbGain)
+                    }
+                }
+
+                if (state.intercomActive) {
+                    // Quick STFT Spectral NR toggle pill
+                    val nrLbl = if (state.nrEnabled) "NR ${(state.nrIntensity * 100).toInt()}%" else "NR Вимк"
+                    Surface(
+                        onClick = onToggleNr,
+                        color = if (state.nrEnabled) Studio.violet.copy(alpha = 0.18f) else Studio.surface2,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(0.75.dp, if (state.nrEnabled) Studio.violet else Studio.border),
+                    ) {
+                        Text(
+                            nrLbl,
+                            Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            color = if (state.nrEnabled) Studio.violet else Studio.text3,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                        )
+                    }
+
+                    // Speaker / Earpiece toggle pill
+                    StudioPill(if (state.icSpeakerOut) "Динамік" else "Слухавка", state.icSpeakerOut) {
+                        onToggleSpeaker()
                     }
                 }
             }

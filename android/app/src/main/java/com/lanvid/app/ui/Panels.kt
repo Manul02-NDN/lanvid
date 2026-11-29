@@ -365,6 +365,7 @@ private fun TextSetting(
 fun ToolPanel(
     tool: HudTool,
     ui: HudUiState,
+    proState: ProCameraState = ProCameraState(),
     appVersion: String,
     simdInfo: String,
     txStats: SenderStats,
@@ -376,6 +377,7 @@ fun ToolPanel(
     onSelectPeerAndGoLive: ((LanPeer) -> Unit)? = null,
     onToggleExtraVideoDest: (String) -> Unit = {},
     onSelectIntercomPeer: (LanPeer?) -> Unit = {},
+    onProStateChange: (ProCameraState) -> Unit = {},
     onUpdate: (HudUiState) -> Unit,
     onSwitchMode: (BroadcastMode) -> Unit,
     onVolumeChange: (Float) -> Unit,
@@ -644,7 +646,84 @@ fun ToolPanel(
                 }
 
                 HudTool.AUDIO -> {
-                    SectionHeader("Аудіо та затримка буфера")
+                    SectionHeader("Інтерком V2 — Шумодав і профіль мови")
+                    Row2(
+                        "Спектральний шумодав (STFT NR)",
+                        if (proState.nrEnabled) "${(proState.nrIntensity * 100).toInt()}%" +
+                            (if (proState.icNrReductionDb > 0.2f) " · -%.1f dB".format(proState.icNrReductionDb) else "")
+                        else "Вимк."
+                    ) {
+                        StudioPill(if (proState.nrEnabled) "Увімк" else "Вимк", proState.nrEnabled) {
+                            onProStateChange(proState.copy(nrEnabled = !proState.nrEnabled))
+                        }
+                    }
+                    ValueSlider(proState.nrIntensity.toDouble(), 0.0..1.0) { v ->
+                        val f = v.toFloat().coerceIn(0f, 1f)
+                        onProStateChange(proState.copy(nrIntensity = f, nrEnabled = f > 0.01f))
+                    }
+                    PresetRow(listOf(0, 30, 55, 85), if (proState.nrEnabled) (proState.nrIntensity * 100).toInt() else 0, {
+                        when (it) {
+                            0 -> "Вимк"
+                            30 -> "М'який 30%"
+                            55 -> "Студія 55%"
+                            else -> "Сильний 85%"
+                        }
+                    }) { pct ->
+                        onProStateChange(proState.copy(nrEnabled = pct > 0, nrIntensity = pct / 100f))
+                    }
+                    Row2("Підсилення мікрофона інтеркому", "${(proState.micGain * 100).toInt()}%") {
+                        StudioPill("100%", false) { onProStateChange(proState.copy(micGain = 1.0f)) }
+                    }
+                    ValueSlider(proState.micGain.toDouble(), 0.0..2.0) {
+                        onProStateChange(proState.copy(micGain = it.toFloat().coerceIn(0f, 2f)))
+                    }
+                    Row2("Гучність режисера (IFB)", "${(proState.ifbGain * 100).toInt()}%") {
+                        StudioPill("100%", false) { onProStateChange(proState.copy(ifbGain = 1.0f)) }
+                    }
+                    ValueSlider(proState.ifbGain.toDouble(), 0.0..2.0) {
+                        onProStateChange(proState.copy(ifbGain = it.toFloat().coerceIn(0f, 2f)))
+                    }
+                    Row2("Бітрейт Opus / Кадр", "${proState.icBitrateKbps}k · ${proState.icFrameMs} мс")
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(12, 16, 24).forEach { br ->
+                            StudioPill("${br}k", proState.icBitrateKbps == br) {
+                                onProStateChange(proState.copy(icBitrateKbps = br))
+                            }
+                        }
+                        Spacer(Modifier.width(4.dp))
+                        listOf(20, 10).forEach { fm ->
+                            StudioPill(if (fm == 20) "20 мс FEC" else "10 мс", proState.icFrameMs == fm) {
+                                onProStateChange(proState.copy(icFrameMs = fm))
+                            }
+                        }
+                    }
+                    SwitchRow("Підсилення чіткості (160 Гц + 2.8 кГц)", proState.speechClarity) {
+                        onProStateChange(proState.copy(speechClarity = it))
+                    }
+                    SwitchRow("Захист втрат (Opus In-Band FEC)", proState.icInbandFec) {
+                        onProStateChange(proState.copy(icInbandFec = it))
+                    }
+                    SwitchRow("Тиша 0 кбіт/с у паузах (DTX)", proState.icDtx) {
+                        onProStateChange(proState.copy(icDtx = it))
+                    }
+                    SwitchRow("Wi-Fi 1+1 захист дублюванням", proState.icWifiRedundancy) {
+                        onProStateChange(proState.copy(icWifiRedundancy = it))
+                    }
+                    SwitchRow("Гучномовець (без гарнітури)", proState.icSpeakerOut) {
+                        onProStateChange(proState.copy(icSpeakerOut = it))
+                    }
+                    if (proState.intercomActive) {
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Chip("↑%.0f ↓%.0f кбіт/с".format(proState.icTxKbps, proState.icRxKbps), Studio.accent)
+                            Chip("FEC ${proState.icFecRecovered} · PLC ${proState.icPlcConcealed}", Studio.green)
+                            if (proState.nrEnabled) {
+                                Chip("NR -%.1f dB".format(proState.icNrReductionDb), Studio.violet)
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = Studio.border)
+                    SectionHeader("Програмне аудіо та буфер")
                     Row2("Гучність моніторингу", "${(ui.volume * 100).toInt()}%") {
                         StudioPill("100%", false) { onVolumeChange(1.0f) }
                     }

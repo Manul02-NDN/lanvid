@@ -158,6 +158,19 @@ object LanVidNative {
         lens: Int
     ): Boolean
     @JvmStatic external fun nativeIntercomSetState(talk: Boolean, listenMuted: Boolean, rxGain: Float, sidetone: Float)
+    @JvmStatic external fun nativeIntercomSetVoiceConfig(
+        micGain: Float,
+        nrEnabled: Boolean,
+        nrIntensity: Float,
+        speechClarity: Boolean,
+        bitrateKbps: Int,
+        frameMs: Int,
+        inbandFec: Boolean,
+        dtx: Boolean,
+        wifiRedundancy: Boolean
+    )
+    @JvmStatic external fun nativeIntercomRequestGroupJoin(groupId: Int)
+    @JvmStatic external fun nativeIntercomTriggerCallChime()
     @JvmStatic external fun nativeIntercomPushMic(samples: FloatArray, frames: Int)
     @JvmStatic external fun nativeIntercomPullRx(outSamples: FloatArray, frames: Int): Int
 

@@ -292,6 +292,40 @@ struct DiscoveredIntercomDesk: Identifiable, Equatable {
     let isDedicated: Bool
 }
 
+struct IsolatedIntercomGroup: Identifiable, Equatable, Hashable {
+    let id: UInt8
+    let colorIdx: UInt8
+    let memberCount: UInt8
+    let speakingCount: UInt8
+    let name: String
+
+    var accentColor: Color {
+        switch colorIdx % 8 {
+        case 0: return Color(red: 0.39, green: 0.56, blue: 0.89) // Blue
+        case 1: return Color(red: 0.41, green: 0.81, blue: 0.40) // Green
+        case 2: return Color(red: 0.64, green: 0.42, blue: 0.96) // Purple
+        case 3: return Color(red: 0.90, green: 0.63, blue: 0.26) // Amber
+        case 4: return Color(red: 0.95, green: 0.37, blue: 0.36) // Red
+        case 5: return Color(red: 0.18, green: 0.78, blue: 0.78) // Teal
+        case 6: return Color(red: 0.92, green: 0.42, blue: 0.68) // Pink
+        default: return Color(red: 0.48, green: 0.56, blue: 0.96) // Indigo
+        }
+    }
+}
+
+struct IntercomVoiceStats: Equatable {
+    var txKbps: Double = 0.0
+    var rxKbps: Double = 0.0
+    var txPackets: UInt64 = 0
+    var rxPackets: UInt64 = 0
+    var fecRecovered: UInt64 = 0
+    var plcConcealed: UInt64 = 0
+    var duplicatesDropped: UInt64 = 0
+    var bitrateKbps: Int = 16
+    var frameMs: Int = 20
+    var nrReductionDb: Float = 0.0
+}
+
 struct DuoPeerCamera: Identifiable, Equatable {
     var id: String { host }
     let host: String

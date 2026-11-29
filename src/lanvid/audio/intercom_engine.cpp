@@ -1,4 +1,5 @@
 #include "audio/intercom_engine.hpp"
+#include "audio/voice_dsp.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -58,6 +59,8 @@ struct TallyIntercomEngine::Impl {
         std::vector<float> tx_stage;
         std::deque<float> rx_fifo;
         bool rx_prebuf = true;
+        int rx_plc_budget = 0;
+        int last_rx_frame_samples = kIntercomFrameSamples;
 #ifdef LV_HAVE_OPUS
         OpusDecoder* opus_dec = nullptr;
         OpusEncoder* opus_tx_enc = nullptr;
@@ -108,11 +111,11 @@ struct TallyIntercomEngine::Impl {
     std::string my_assigned_cam_tag;
     uint64_t last_director_voice_us = 0;
 
-    // Low-bandwidth speech codec profile (defaults: 16 kbps Wideband, 20 ms, In-Band FEC, DTX)
+    // Low-bandwidth speech codec profile (defaults: 16 kbps Wideband, 20 ms, In-Band FEC, smooth continuous TX)
     int voice_bitrate_bps = 16000;
     int voice_frame_samples = kIntercomFrameSamples;  // 960 = 20 ms @ 48 kHz
     bool voice_inband_fec = true;
-    bool voice_dtx = true;
+    bool voice_dtx = false;
 
     // Local intercom controls
     bool talk_active = false;
@@ -124,10 +127,13 @@ struct TallyIntercomEngine::Impl {
     uint64_t last_hb_us = 0;
     uint32_t tx_seq = 1;
 
-    // Audio FIFOs (48 kHz mono float32)
+    // Audio FIFOs (48 kHz mono float32) & optional built-in real-time Voice DSP
+    VoiceDsp voice_dsp;
     std::vector<float> tx_stage;
     std::deque<float> rx_fifo;
     bool rx_prebuf = true;
+    int rx_plc_budget = 0;
+    int cam_last_rx_frame_samples = kIntercomFrameSamples;
     std::deque<float> sidetone_fifo;
 
 #ifdef LV_HAVE_OPUS
@@ -628,6 +634,7 @@ void TallyIntercomEngine::stop() {
     running_.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->sock.close();
+    impl_->voice_dsp.reset();
     impl_->tx_stage.clear();
     impl_->rx_fifo.clear();
     impl_->rx_prebuf = true;
@@ -865,6 +872,28 @@ void TallyIntercomEngine::set_voice_profile(int bitrate_bps, int frame_ms, bool 
 #endif
 }
 
+void TallyIntercomEngine::set_voice_dsp(float mic_gain, bool nr_enabled, float nr_intensity,
+                                        bool speech_clarity, bool noise_gate_enabled,
+                                        float noise_gate_db) {
+    impl_->voice_dsp.set_mic_gain(mic_gain);
+    impl_->voice_dsp.set_noise_suppressor(nr_enabled, nr_intensity);
+    impl_->voice_dsp.set_speech_clarity(speech_clarity);
+    impl_->voice_dsp.set_noise_gate(noise_gate_enabled, noise_gate_db);
+    voice_dsp_enabled_.store(true, std::memory_order_release);
+}
+
+void TallyIntercomEngine::trigger_call_chime() {
+    impl_->voice_dsp.trigger_chime();
+}
+
+bool TallyIntercomEngine::is_chime_active() const {
+    return impl_->voice_dsp.is_chime_active();
+}
+
+float TallyIntercomEngine::nr_reduction_db() const {
+    return impl_->voice_dsp.nr_reduction_db();
+}
+
 void TallyIntercomEngine::set_intercom_state(bool talk_active, bool listen_muted, float rx_gain,
                                              float sidetone_gain) {
     std::lock_guard<std::mutex> lk(impl_->mu);
@@ -889,38 +918,86 @@ void TallyIntercomEngine::studio_set_camera_intercom(uint32_t camera_id, bool ta
 
 void TallyIntercomEngine::push_mic_pcm(const float* samples, int frames) {
     if (!running_.load(std::memory_order_acquire) || !samples || frames <= 0) return;
-    float pk = 0.0f;
-    for (int i = 0; i < frames; ++i) pk = std::max(pk, std::fabs(samples[i]));
-    tx_peak_dbfs_.store(peak_to_dbfs(pk), std::memory_order_relaxed);
 
     const bool is_studio = studio_mode_.load(std::memory_order_relaxed);
     const bool all_call_flag = all_call_.load(std::memory_order_relaxed);
+    const bool use_dsp = voice_dsp_enabled_.load(std::memory_order_acquire) ||
+                         impl_->voice_dsp.is_chime_active();
 
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    // Require talk_active (PTT/Latch) or explicit All-Call on Studio side so per-camera routing
-    // targets (`c.talk_to_cam`) never keep a hot mic open after PTT is released or intercom disabled!
-    const bool should_tx = impl_->talk_active || (is_studio && all_call_flag);
-    if (!should_tx) {
-        impl_->tx_stage.clear();
+    if (!use_dsp) {
+        float pk = 0.0f;
+        for (int i = 0; i < frames; ++i) pk = std::max(pk, std::fabs(samples[i]));
+        tx_peak_dbfs_.store(peak_to_dbfs(pk), std::memory_order_relaxed);
+
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        const bool should_tx = impl_->talk_active || (is_studio && all_call_flag);
+        if (!should_tx) {
+            impl_->tx_stage.clear();
+            return;
+        }
+
+        const bool red = wifi_redundancy_.load(std::memory_order_acquire);
+        const uint32_t stag = dup_stagger_us_.load(std::memory_order_relaxed);
+        if (impl_->sidetone_gain > 0.0f) {
+            const float sg = impl_->sidetone_gain;
+            for (int i = 0; i < frames; ++i) {
+                impl_->sidetone_fifo.push_back(samples[i] * sg);
+            }
+            while (impl_->sidetone_fifo.size() > 9600) impl_->sidetone_fifo.pop_front();
+        }
+        impl_->tx_stage.insert(impl_->tx_stage.end(), samples, samples + frames);
+        const int frame_n = impl_->voice_frame_samples;
+        while (int(impl_->tx_stage.size()) >= frame_n) {
+            impl_->encode_and_send_voice_locked(impl_->tx_stage.data(), frame_n, is_studio, all_call_flag,
+                                                tx_pkts_, tx_bytes_, red, stag);
+            impl_->tx_stage.erase(impl_->tx_stage.begin(), impl_->tx_stage.begin() + frame_n);
+        }
         return;
     }
 
+    // Built-in real-time Voice DSP path (STFT Spectral NR + Speech Clarity + Call Chime).
+    // Runs continuously even while PTT is released so the STFT noise floor stays calibrated
+    // and live TX VU metering + instant chime-only transmission work seamlessly.
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    const bool mic_live = impl_->talk_active || (is_studio && all_call_flag);
     const bool red = wifi_redundancy_.load(std::memory_order_acquire);
     const uint32_t stag = dup_stagger_us_.load(std::memory_order_relaxed);
-    if (impl_->sidetone_gain > 0.0f) {
-        const float sg = impl_->sidetone_gain;
-        for (int i = 0; i < frames; ++i) {
-            impl_->sidetone_fifo.push_back(samples[i] * sg);
-        }
-        while (impl_->sidetone_fifo.size() > 9600) impl_->sidetone_fifo.pop_front();
-    }
-    impl_->tx_stage.insert(impl_->tx_stage.end(), samples, samples + frames);
     const int frame_n = impl_->voice_frame_samples;
-    while (int(impl_->tx_stage.size()) >= frame_n) {
-        impl_->encode_and_send_voice_locked(impl_->tx_stage.data(), frame_n, is_studio, all_call_flag,
-                                            tx_pkts_, tx_bytes_, red, stag);
-        impl_->tx_stage.erase(impl_->tx_stage.begin(), impl_->tx_stage.begin() + frame_n);
+
+    float max_db = -120.0f;
+    bool sent_any = false;
+    int offset = 0;
+    float scratch[1920];
+    while (offset < frames) {
+        const int chunk = std::min(frames - offset, 1920);
+        std::memcpy(scratch, samples + offset, size_t(chunk) * sizeof(float));
+        bool gate_open = true;
+        bool chime_now = false;
+        const float pk_db = impl_->voice_dsp.process_mic(scratch, chunk, mic_live, gate_open, chime_now);
+        if (pk_db > max_db) max_db = pk_db;
+
+        if (mic_live || chime_now) {
+            sent_any = true;
+            if (mic_live && impl_->sidetone_gain > 0.0f) {
+                const float sg = impl_->sidetone_gain;
+                for (int i = 0; i < chunk; ++i) {
+                    impl_->sidetone_fifo.push_back(scratch[i] * sg);
+                }
+                while (impl_->sidetone_fifo.size() > 9600) impl_->sidetone_fifo.pop_front();
+            }
+            impl_->tx_stage.insert(impl_->tx_stage.end(), scratch, scratch + chunk);
+            while (int(impl_->tx_stage.size()) >= frame_n) {
+                impl_->encode_and_send_voice_locked(impl_->tx_stage.data(), frame_n, is_studio, all_call_flag,
+                                                    tx_pkts_, tx_bytes_, red, stag);
+                impl_->tx_stage.erase(impl_->tx_stage.begin(), impl_->tx_stage.begin() + frame_n);
+            }
+        }
+        offset += chunk;
     }
+    if (!sent_any) {
+        impl_->tx_stage.clear();
+    }
+    tx_peak_dbfs_.store(max_db, std::memory_order_relaxed);
 }
 
 bool TallyIntercomEngine::studio_send_camera_pcm(uint32_t camera_id, const float* samples, int frames,
@@ -952,44 +1029,67 @@ bool TallyIntercomEngine::studio_send_camera_pcm(uint32_t camera_id, const float
 int TallyIntercomEngine::pull_rx_pcm(float* out_samples, int frames) {
     if (!out_samples || frames <= 0) return 0;
     std::lock_guard<std::mutex> lk(impl_->mu);
+    const uint64_t now = now_us();
     const bool is_studio = studio_mode_.load(std::memory_order_relaxed);
     const float g = impl_->listen_muted ? 0.0f : impl_->rx_gain;
     std::fill(out_samples, out_samples + frames, 0.0f);
     int n = 0;
-    const int min_prebuf = std::max(480, impl_->voice_frame_samples);
+
+    auto drain_fifo = [&](std::deque<float>& fifo, bool& prebuf, int& plc_budget,
+                          int frame_n_hint, uint64_t last_pkt_us, Impl::CamSlot* slot_ptr,
+                          float scale, float* dst, bool add_mode) -> int {
+        const int fsz = std::clamp(frame_n_hint, 480, 960);
+        const int min_prebuf = std::max(1440, fsz * 2);  // 40 ms @ 20ms frames, 30 ms @ 10ms frames
+        if (prebuf) {
+            const bool tail_flush =
+                !fifo.empty() && last_pkt_us != 0 && now > last_pkt_us && (now - last_pkt_us) > 45'000ull;
+            if (int(fifo.size()) < min_prebuf && !tail_flush) return 0;
+            prebuf = false;
+            plc_budget = 2;
+        }
+        // Smooth Opus PLC bridge during brief Wi-Fi jitter spikes (< 40 ms) instead of harsh zero gaps
+        if (int(fifo.size()) < frames && plc_budget > 0) {
+            IntercomAudioHeader plc_ih{};
+            plc_ih.codec = 1;
+            plc_ih.num_samples = uint16_t(fsz);
+            plc_ih.sample_rate = 48000;
+            float plc_pcm[960];
+            const int pn = impl_->decode_voice_locked(plc_ih, nullptr, 0, plc_pcm, fsz, slot_ptr, false);
+            if (pn > 0) {
+                const float fade = (plc_budget == 1) ? 0.45f : 0.85f;
+                for (int i = 0; i < pn; ++i) fifo.push_back(plc_pcm[i] * fade);
+                plc_concealed_.fetch_add(1, std::memory_order_relaxed);
+            }
+            --plc_budget;
+        }
+        if (fifo.empty()) {
+            prebuf = true;
+            return 0;
+        }
+        const int take = std::min<int>(frames, int(fifo.size()));
+        for (int i = 0; i < take; ++i) {
+            const float s = fifo.front() * scale;
+            fifo.pop_front();
+            if (add_mode) dst[i] += s;
+            else dst[i] = s;
+        }
+        if (fifo.empty() && plc_budget == 0) {
+            prebuf = true;
+        }
+        return take;
+    };
+
     if (is_studio) {
         for (auto& c : impl_->cams) {
             if (!c.used || !c.listen_from_cam) continue;
-            if (c.rx_prebuf) {
-                if (int(c.rx_fifo.size()) < min_prebuf) continue;
-                c.rx_prebuf = false;
-            }
-            if (c.rx_fifo.empty()) {
-                c.rx_prebuf = true;
-                continue;
-            }
-            const int take = std::min<int>(frames, int(c.rx_fifo.size()));
-            for (int i = 0; i < take; ++i) {
-                out_samples[i] += c.rx_fifo.front() * g;
-                c.rx_fifo.pop_front();
-            }
+            const int take = drain_fifo(c.rx_fifo, c.rx_prebuf, c.rx_plc_budget,
+                                        c.last_rx_frame_samples, c.last_voice_us, &c, g, out_samples, true);
             if (take > n) n = take;
         }
     } else {
-        if (impl_->rx_prebuf) {
-            if (int(impl_->rx_fifo.size()) >= min_prebuf) impl_->rx_prebuf = false;
-        }
-        if (!impl_->rx_prebuf) {
-            if (impl_->rx_fifo.empty()) {
-                impl_->rx_prebuf = true;
-            } else {
-                n = std::min<int>(frames, int(impl_->rx_fifo.size()));
-                for (int i = 0; i < n; ++i) {
-                    out_samples[i] = impl_->rx_fifo.front() * g;
-                    impl_->rx_fifo.pop_front();
-                }
-            }
-        }
+        n = drain_fifo(impl_->rx_fifo, impl_->rx_prebuf, impl_->rx_plc_budget,
+                       impl_->cam_last_rx_frame_samples, impl_->last_director_voice_us, nullptr, g,
+                       out_samples, false);
     }
     if (!impl_->sidetone_fifo.empty()) {
         const int st_n = std::min<int>(frames, int(impl_->sidetone_fifo.size()));
@@ -1013,13 +1113,43 @@ int TallyIntercomEngine::pull_camera_rx_pcm(uint32_t camera_id, float* out_sampl
     std::lock_guard<std::mutex> lk(impl_->mu);
     std::fill(out_samples, out_samples + frames, 0.0f);
     if (!studio_mode_.load(std::memory_order_relaxed)) return 0;
+    const uint64_t now = now_us();
     for (auto& c : impl_->cams) {
         if (!c.used || c.camera_id != camera_id) continue;
-        if (c.rx_fifo.empty()) return 0;
+        const int fsz = std::clamp(c.last_rx_frame_samples, 480, 960);
+        const int min_prebuf = std::max(1440, fsz * 2);  // 40 ms jitter cushion per camera
+        if (c.rx_prebuf) {
+            const bool tail_flush = !c.rx_fifo.empty() && c.last_voice_us != 0 && now > c.last_voice_us &&
+                                    (now - c.last_voice_us) > 45'000ull;
+            if (int(c.rx_fifo.size()) < min_prebuf && !tail_flush) return 0;
+            c.rx_prebuf = false;
+            c.rx_plc_budget = 2;
+        }
+        if (int(c.rx_fifo.size()) < frames && c.rx_plc_budget > 0) {
+            IntercomAudioHeader plc_ih{};
+            plc_ih.codec = 1;
+            plc_ih.num_samples = uint16_t(fsz);
+            plc_ih.sample_rate = 48000;
+            float plc_pcm[960];
+            const int pn = impl_->decode_voice_locked(plc_ih, nullptr, 0, plc_pcm, fsz, &c, false);
+            if (pn > 0) {
+                const float fade = (c.rx_plc_budget == 1) ? 0.45f : 0.85f;
+                for (int i = 0; i < pn; ++i) c.rx_fifo.push_back(plc_pcm[i] * fade);
+                plc_concealed_.fetch_add(1, std::memory_order_relaxed);
+            }
+            --c.rx_plc_budget;
+        }
+        if (c.rx_fifo.empty()) {
+            c.rx_prebuf = true;
+            return 0;
+        }
         const int take = std::min<int>(frames, int(c.rx_fifo.size()));
         for (int i = 0; i < take; ++i) {
             out_samples[i] = c.rx_fifo.front();
             c.rx_fifo.pop_front();
+        }
+        if (c.rx_fifo.empty() && c.rx_plc_budget == 0) {
+            c.rx_prebuf = true;
         }
         return take;
     }
@@ -1208,7 +1338,9 @@ void TallyIntercomEngine::poll() {
                     const bool changed = (gs.revision != impl_->client_last_group_rev) ||
                                          (gs.assigned_group_id != impl_->client_last_group_sync.assigned_group_id) ||
                                          (gs.group_count != impl_->client_last_group_sync.group_count) ||
-                                         (gs.flags != impl_->client_last_group_sync.flags);
+                                         (gs.flags != impl_->client_last_group_sync.flags) ||
+                                         (std::memcmp(gs.groups, impl_->client_last_group_sync.groups,
+                                                      sizeof(gs.groups)) != 0);
                     impl_->client_last_group_rev = gs.revision;
                     impl_->client_last_group_sync = gs;
                     if (changed) gcb = impl_->group_sync_cb;
@@ -1304,11 +1436,20 @@ void TallyIntercomEngine::poll() {
                     pk = std::max(pk, std::fabs(pcm[i]));
                     target_fifo.push_back(pcm[i]);
                 }
-                // Tight 80 ms cap (3840 samples @ 48 kHz) keeps Wi-Fi jitter low without stalls
-                while (target_fifo.size() > 3840) target_fifo.pop_front();
+                // 120 ms burst ceiling trimming back to 80 ms keeps latency tight while absorbing Wi-Fi bursts
+                if (target_fifo.size() > 5760) {
+                    while (target_fifo.size() > 3840) target_fifo.pop_front();
+                }
                 rx_pkts_.fetch_add(1, std::memory_order_relaxed);
                 rx_bytes_.fetch_add(size_t(n), std::memory_order_relaxed);
-                if (cam_slot) cam_slot->voice_peak_dbfs = peak_to_dbfs(pk);
+                if (cam_slot) {
+                    cam_slot->voice_peak_dbfs = peak_to_dbfs(pk);
+                    cam_slot->rx_plc_budget = 2;
+                    cam_slot->last_rx_frame_samples = dec_n;
+                } else {
+                    impl_->rx_plc_budget = 2;
+                    impl_->cam_last_rx_frame_samples = dec_n;
+                }
             }
         }
     }

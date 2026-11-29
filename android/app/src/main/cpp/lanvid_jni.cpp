@@ -469,15 +469,45 @@ LV_TallyState g_last_tally{};
 LV_VideoConfigSync g_last_vcfg{};
 bool g_has_vcfg = false;
 uint64_t g_vcfg_tx_rev = 0;
+
+LV_IntercomGroupSync g_last_group_sync{};
+bool g_has_group_sync = false;
+bool g_intercom_desk_confirmed = false;
+
+// Persisted Intercom V2 Voice DSP & Low-Bandwidth Speech Profile (applied to g_ti & g_intercom)
+float g_ic_mic_gain = 1.0f;
+bool g_ic_nr_enabled = true;
+float g_ic_nr_intensity = 0.35f;
+bool g_ic_speech_clarity = true;
+int g_ic_bitrate_kbps = 16;
+int g_ic_frame_ms = 20;
+bool g_ic_inband_fec = true;
+bool g_ic_dtx = false;
+bool g_ic_wifi_red = true;
+
+void apply_intercom_config_locked(LvTallyIntercomHandle* h) {
+    if (!h) return;
+    lv_intercom_set_voice_profile(h, std::clamp(g_ic_bitrate_kbps, 8, 64) * 1000,
+                                  g_ic_frame_ms <= 10 ? 10 : 20,
+                                  g_ic_inband_fec ? 1 : 0,
+                                  g_ic_dtx ? 1 : 0);
+    lv_tally_intercom_set_wifi_redundancy(h, g_ic_wifi_red ? 1 : 0, 1500);
+    lv_intercom_set_voice_dsp(h, g_ic_mic_gain, g_ic_nr_enabled ? 1 : 0,
+                              g_ic_nr_intensity, g_ic_speech_clarity ? 1 : 0,
+                              0, -48.0f);
+}
 }  // namespace
 
-static void on_android_tally(const LV_TallyState* st, void*) {
+static void on_android_tally(const LV_TallyState* st, void* user_data) {
     if (!st) return;
     std::lock_guard<std::recursive_mutex> lk(g_ti_mu);
     g_last_tally = *st;
+    if (user_data != nullptr || g_intercom == nullptr) {
+        g_intercom_desk_confirmed = true;
+    }
 }
 
-static void on_android_video_config_sync(const LV_VideoConfigSync* cfg, void*) {
+static void on_android_video_config_sync(const LV_VideoConfigSync* cfg, void* user_data) {
     if (!cfg) return;
     if ((cfg->flags & 0x01u) != 0) {
         std::shared_lock<std::shared_mutex> slk(g_sender_mu);
@@ -488,18 +518,48 @@ static void on_android_video_config_sync(const LV_VideoConfigSync* cfg, void*) {
         return;
     }
     std::lock_guard<std::recursive_mutex> lk(g_ti_mu);
+    const bool from_intercom = (user_data != nullptr);
+    if (from_intercom) {
+        g_intercom_desk_confirmed = true;
+        // Standalone Intercom Desk sends badge/label sync (target_fps=0, bitrate_kbps=0):
+        // update badge fields without wiping OBS's full video config sync!
+        if (cfg->target_fps < 15 || cfg->bitrate_kbps < 1000) {
+            if (cfg->assigned_cam_number > 0) g_last_vcfg.assigned_cam_number = cfg->assigned_cam_number;
+            if (cfg->assigned_cam_tag[0] != '\0') {
+                std::snprintf(g_last_vcfg.assigned_cam_tag, sizeof(g_last_vcfg.assigned_cam_tag),
+                              "%s", cfg->assigned_cam_tag);
+            }
+            return;
+        }
+    }
     g_last_vcfg = *cfg;
     g_has_vcfg = true;
+}
+
+static void on_android_group_sync(const LV_IntercomGroupSync* gs, void* /*user_data*/) {
+    if (!gs) return;
+    std::lock_guard<std::recursive_mutex> lk(g_ti_mu);
+    g_last_group_sync = *gs;
+    g_has_group_sync = true;
+    g_intercom_desk_confirmed = true;
 }
 
 JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeTallyConnect(
     JNIEnv* env, jclass, jstring studio_ip, jint studio_port, jint camera_id, jstring label) {
     std::lock_guard<std::recursive_mutex> lk(g_ti_mu);
     if (g_ti) {
+        lv_camera_set_tally_callback(g_ti, nullptr, nullptr);
+        lv_tally_intercom_set_video_config_sync_callback(g_ti, nullptr, nullptr);
+        lv_intercom_set_group_sync_callback(g_ti, nullptr, nullptr);
         lv_tally_intercom_destroy(g_ti);
         g_ti = nullptr;
     }
-    g_last_tally = {};
+    if (!g_intercom) {
+        g_last_tally = {};
+        g_last_group_sync = {};
+        g_has_group_sync = false;
+        g_intercom_desk_confirmed = false;
+    }
     g_last_vcfg = {};
     g_has_vcfg = false;
     const std::string ip = jstr_to_std(env, studio_ip);
@@ -508,8 +568,10 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeTallyConnect(
                                            uint32_t(camera_id > 0 ? camera_id : 1),
                                            lbl.empty() ? "CAM 1" : lbl.c_str());
     if (!g_ti) return JNI_FALSE;
+    apply_intercom_config_locked(g_ti);
     lv_camera_set_tally_callback(g_ti, on_android_tally, nullptr);
     lv_tally_intercom_set_video_config_sync_callback(g_ti, on_android_video_config_sync, nullptr);
+    lv_intercom_set_group_sync_callback(g_ti, on_android_group_sync, nullptr);
     // If dedicated Split Intercom is already active, keep Video Studio Tally voice muted!
     if (g_intercom) lv_intercom_set_state(g_ti, 0, 1, 0.0f, 0.0f);
     return JNI_TRUE;
@@ -518,10 +580,18 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeTallyConnect(
 JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeTallyDisconnect(JNIEnv*, jclass) {
     std::lock_guard<std::recursive_mutex> lk(g_ti_mu);
     if (g_ti) {
+        lv_camera_set_tally_callback(g_ti, nullptr, nullptr);
+        lv_tally_intercom_set_video_config_sync_callback(g_ti, nullptr, nullptr);
+        lv_intercom_set_group_sync_callback(g_ti, nullptr, nullptr);
         lv_tally_intercom_destroy(g_ti);
         g_ti = nullptr;
     }
-    g_last_tally = {};
+    if (!g_intercom) {
+        g_last_tally = {};
+        g_last_group_sync = {};
+        g_has_group_sync = false;
+        g_intercom_desk_confirmed = false;
+    }
     g_last_vcfg = {};
     g_has_vcfg = false;
 }
@@ -530,9 +600,15 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeIntercomConnec
     JNIEnv* env, jclass, jstring intercom_ip, jint intercom_port, jint camera_id, jstring label) {
     std::lock_guard<std::recursive_mutex> lk(g_ti_mu);
     if (g_intercom) {
+        lv_camera_set_tally_callback(g_intercom, nullptr, nullptr);
+        lv_tally_intercom_set_video_config_sync_callback(g_intercom, nullptr, nullptr);
+        lv_intercom_set_group_sync_callback(g_intercom, nullptr, nullptr);
         lv_tally_intercom_destroy(g_intercom);
         g_intercom = nullptr;
     }
+    g_last_group_sync = {};
+    g_has_group_sync = false;
+    g_intercom_desk_confirmed = false;
     const std::string ip = jstr_to_std(env, intercom_ip);
     if (ip.empty()) return JNI_FALSE;
     const std::string lbl = jstr_to_std(env, label);
@@ -541,6 +617,11 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeIntercomConnec
                                                  uint32_t(camera_id > 0 ? camera_id : 1),
                                                  lbl.empty() ? "CAM 1" : lbl.c_str());
     if (!g_intercom) return JNI_FALSE;
+    apply_intercom_config_locked(g_intercom);
+    lv_camera_set_tally_callback(g_intercom, on_android_tally, reinterpret_cast<void*>(1));
+    lv_tally_intercom_set_video_config_sync_callback(g_intercom, on_android_video_config_sync,
+                                                     reinterpret_cast<void*>(1));
+    lv_intercom_set_group_sync_callback(g_intercom, on_android_group_sync, reinterpret_cast<void*>(1));
     // Keep Video Studio Tally socket silent for voice while dedicated Intercom is connected
     if (g_ti) lv_intercom_set_state(g_ti, 0, 1, 0.0f, 0.0f);
     return JNI_TRUE;
@@ -549,9 +630,15 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeIntercomConnec
 JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeIntercomDisconnect(JNIEnv*, jclass) {
     std::lock_guard<std::recursive_mutex> lk(g_ti_mu);
     if (g_intercom) {
+        lv_camera_set_tally_callback(g_intercom, nullptr, nullptr);
+        lv_tally_intercom_set_video_config_sync_callback(g_intercom, nullptr, nullptr);
+        lv_intercom_set_group_sync_callback(g_intercom, nullptr, nullptr);
         lv_tally_intercom_destroy(g_intercom);
         g_intercom = nullptr;
     }
+    g_last_group_sync = {};
+    g_has_group_sync = false;
+    g_intercom_desk_confirmed = false;
 }
 
 JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeForceKeyframe(JNIEnv*, jclass) {
@@ -623,9 +710,15 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeTallyPollJson(
     JNIEnv* env, jclass, jint battery_pct, jint temp_c) {
     LV_TallyState st{};
     LV_VideoConfigSync vc{};
+    LV_IntercomGroupSync gs{};
+    LV_IntercomStats ic_stats{};
+    LV_IntercomVoiceMetrics ic_vm{};
     bool has_vc = false;
+    bool desk_confirmed = false;
     int dir_speaking = 0;
     float duck = 1.0f;
+    float nr_db = 0.0f;
+    int chime_active = 0;
     const uint8_t bat_clamped = uint8_t(std::clamp(int(battery_pct), 0, 100));
     const int8_t temp_clamped = int8_t(std::clamp(int(temp_c), -40, 125));
     {
@@ -633,42 +726,123 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeTallyPollJson(
         if (g_ti) {
             lv_tally_intercom_update_camera_telemetry(g_ti, bat_clamped, temp_clamped);
             lv_tally_intercom_poll(g_ti);
-            st = g_last_tally;
-            vc = g_last_vcfg;
-            has_vc = g_has_vcfg;
         }
         if (g_intercom) {
             lv_tally_intercom_update_camera_telemetry(g_intercom, bat_clamped, temp_clamped);
             lv_tally_intercom_poll(g_intercom);
         }
+        if (g_ti || g_intercom) {
+            st = g_last_tally;
+            vc = g_last_vcfg;
+            has_vc = g_has_vcfg;
+            gs = g_last_group_sync;
+            desk_confirmed = g_intercom_desk_confirmed;
+        }
         LvTallyIntercomHandle* voice = g_intercom ? g_intercom : g_ti;
         if (voice) {
             dir_speaking = lv_tally_intercom_is_director_speaking(voice);
             duck = lv_tally_intercom_ducking_gain(voice);
+            lv_tally_intercom_get_stats(voice, &ic_stats);
+            lv_intercom_get_voice_metrics(voice, &ic_vm);
+            nr_db = lv_intercom_get_nr_reduction_db(voice);
+            chime_active = lv_intercom_is_chime_active(voice);
         }
     }
     const std::string label_esc = json_escape(st.camera_label[0] ? st.camera_label : "CAM 1",
                                               sizeof(st.camera_label));
     const std::string tag_esc = json_escape(vc.assigned_cam_tag, sizeof(vc.assigned_cam_tag));
-    char buf[1024];
     const int rec = (st.flags & 1u) ? 1 : 0;
     const uint32_t rgba = (uint32_t(vc.badge_accent_rgba[0]) << 24) | (uint32_t(vc.badge_accent_rgba[1]) << 16) |
                           (uint32_t(vc.badge_accent_rgba[2]) << 8) | uint32_t(vc.badge_accent_rgba[3]);
+
+    std::string out;
+    out.reserve(1536);
+    char hdr[1200];
     std::snprintf(
-        buf, sizeof(buf),
+        hdr, sizeof(hdr),
         "{\"tally\":%u,\"state\":%u,\"remoteRec\":%s,\"rec\":%d,"
         "\"directorSpeaking\":%s,\"ducking\":%.2f,\"label\":\"%s\","
         "\"configSynced\":%s,\"assignedCamNumber\":%u,\"assignedCamTag\":\"%s\","
         "\"badgeAccentRgba\":%u,\"syncRev\":%llu,\"syncRes\":%u,\"syncFps\":%u,"
-        "\"syncCodec\":%u,\"syncBitrateKbps\":%u,\"syncDelayMs\":%u,\"syncFixedDelay\":%s,\"syncLens\":%u}",
+        "\"syncCodec\":%u,\"syncBitrateKbps\":%u,\"syncDelayMs\":%u,\"syncFixedDelay\":%s,\"syncLens\":%u,"
+        "\"deskConfirmed\":%s,\"chimeActive\":%s,\"nrReductionDb\":%.1f,"
+        "\"txPeakDbfs\":%.1f,\"rxPeakDbfs\":%.1f,"
+        "\"icTxBytes\":%llu,\"icRxBytes\":%llu,\"icFecRecovered\":%llu,\"icPlcConcealed\":%llu,"
+        "\"icDupDropped\":%llu,\"icBitrateKbps\":%d,\"icFrameMs\":%d,"
+        "\"assignedGroupId\":%u,\"allowGroupSwitch\":%s,\"groupPartyline\":%s,\"groups\":[",
         unsigned(st.tally_state), unsigned(st.tally_state), rec ? "true" : "false", rec,
         dir_speaking ? "true" : "false", duck, label_esc.c_str(),
         has_vc ? "true" : "false", unsigned(vc.assigned_cam_number), tag_esc.c_str(),
         unsigned(rgba), static_cast<unsigned long long>(vc.config_revision),
         unsigned(vc.resolution_preset), unsigned(vc.target_fps), unsigned(vc.codec),
         unsigned(vc.bitrate_kbps), unsigned(vc.video_delay_ms),
-        vc.fixed_delay_mode ? "true" : "false", unsigned(vc.camera_lens));
-    return env->NewStringUTF(buf);
+        vc.fixed_delay_mode ? "true" : "false", unsigned(vc.camera_lens),
+        desk_confirmed ? "true" : "false", chime_active ? "true" : "false", nr_db,
+        ic_stats.tx_peak_dbfs, ic_stats.rx_peak_dbfs,
+        static_cast<unsigned long long>(ic_vm.tx_bytes),
+        static_cast<unsigned long long>(ic_vm.rx_bytes),
+        static_cast<unsigned long long>(ic_vm.fec_recovered),
+        static_cast<unsigned long long>(ic_vm.plc_concealed),
+        static_cast<unsigned long long>(ic_stats.duplicates_dropped),
+        int(ic_vm.bitrate_bps / 1000), int(ic_vm.frame_ms),
+        unsigned(gs.assigned_group_id),
+        (gs.flags & LV_GROUP_SYNC_FLAG_ALLOW_SWITCH) ? "true" : "false",
+        (gs.flags & LV_GROUP_SYNC_FLAG_PARTYLINE) ? "true" : "false");
+    out.append(hdr);
+
+    const int gc = std::min<int>(int(gs.group_count), LV_MAX_INTERCOM_GROUPS);
+    bool first_g = true;
+    for (int i = 0; i < gc; ++i) {
+        const auto& e = gs.groups[i];
+        if (e.id == 0) continue;
+        if (!first_g) out.push_back(',');
+        first_g = false;
+        const std::string gname = json_escape(e.name, sizeof(e.name));
+        char gbuf[128];
+        std::snprintf(gbuf, sizeof(gbuf),
+                      "{\"id\":%u,\"colorIdx\":%u,\"members\":%u,\"speaking\":%u,\"name\":\"%s\"}",
+                      unsigned(e.id), unsigned(e.color_idx), unsigned(e.member_count),
+                      unsigned(e.speaking_count), gname.c_str());
+        out.append(gbuf);
+    }
+    out.append("]}");
+    return env->NewStringUTF(out.c_str());
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeIntercomSetVoiceConfig(
+    JNIEnv*, jclass, jfloat mic_gain, jboolean nr_enabled, jfloat nr_intensity,
+    jboolean speech_clarity, jint bitrate_kbps, jint frame_ms, jboolean inband_fec,
+    jboolean dtx, jboolean wifi_redundancy) {
+    std::lock_guard<std::recursive_mutex> lk(g_ti_mu);
+    g_ic_mic_gain = std::clamp(float(mic_gain), 0.0f, 2.0f);
+    g_ic_nr_enabled = (nr_enabled != JNI_FALSE);
+    g_ic_nr_intensity = std::clamp(float(nr_intensity), 0.0f, 1.0f);
+    g_ic_speech_clarity = (speech_clarity != JNI_FALSE);
+    g_ic_bitrate_kbps = std::clamp(int(bitrate_kbps), 8, 64);
+    g_ic_frame_ms = (frame_ms <= 10) ? 10 : 20;
+    g_ic_inband_fec = (inband_fec != JNI_FALSE);
+    g_ic_dtx = (dtx != JNI_FALSE);
+    g_ic_wifi_red = (wifi_redundancy != JNI_FALSE);
+    apply_intercom_config_locked(g_ti);
+    apply_intercom_config_locked(g_intercom);
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeIntercomRequestGroupJoin(
+    JNIEnv*, jclass, jint group_id) {
+    std::lock_guard<std::recursive_mutex> lk(g_ti_mu);
+    LvTallyIntercomHandle* voice = g_intercom ? g_intercom : g_ti;
+    if (voice) {
+        lv_intercom_request_group_join(voice, uint8_t(std::clamp(int(group_id), 0, LV_MAX_INTERCOM_GROUPS)));
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeIntercomTriggerCallChime(
+    JNIEnv*, jclass) {
+    std::lock_guard<std::recursive_mutex> lk(g_ti_mu);
+    LvTallyIntercomHandle* voice = g_intercom ? g_intercom : g_ti;
+    if (voice) {
+        lv_intercom_trigger_call_chime(voice);
+    }
 }
 
 JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeIntercomSetState(
