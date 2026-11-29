@@ -40,6 +40,7 @@ bool ShmAudioBus::open(const char* name, bool as_driver) {
     void* mem = nullptr;
     bool created = false;
 #if defined(_WIN32)
+    (void)as_driver;  // stale-layout replacement below is POSIX-only (Windows mappings vanish with the last handle)
     char full[128];
     std::snprintf(full, sizeof(full), "Local\\%s", nm);
     HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(size), full);

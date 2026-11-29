@@ -156,7 +156,7 @@ if(LANVID_BUILD_TESTS AND NOT LANVID_SDK_CORE_ONLY AND NOT ANDROID AND NOT IOS)
 endif()
 
 # ==============================================================================
-# PROTOCOL 1: LanVid Video + Stereo Audio SDK (v3.0.0)
+# PROTOCOL 1: LanVid Video + Stereo Audio SDK (v${LANVID_SDK_VERSION})
 # ==============================================================================
 if(_ENABLE_LANVID)
   set(LV_CORE_SOURCES
@@ -308,8 +308,34 @@ if(_ENABLE_LANVID)
     endif()
   endif()
 
+  # Non-Windows: compile the core ONCE (PIC + hidden visibility) and reuse the objects for both the
+  # static and the shared library (LV_API symbols are default-visible regardless). This halves
+  # SDK build time and makes the static archive PIC (linkable into plugins / shared libraries).
+  # Windows keeps two compiles because __declspec(dllexport) changes the object code.
+  set(_LV_LIB_SOURCES ${LV_CORE_SOURCES})
+  if(LANVID_BUILD_SHARED AND NOT WIN32)
+    add_library(lanvid_core_objs OBJECT ${LV_CORE_SOURCES})
+    set_target_properties(lanvid_core_objs PROPERTIES
+      POSITION_INDEPENDENT_CODE ON
+      CXX_VISIBILITY_PRESET hidden
+      OBJCXX_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN ON
+    )
+    target_include_directories(lanvid_core_objs PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/sdk/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/sdk/cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/lanvid
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${LV_PLATFORM_INCLUDES}
+    )
+    target_compile_definitions(lanvid_core_objs PRIVATE ${LV_PRIVATE_DEFS})
+    target_link_libraries(lanvid_core_objs PRIVATE ${LV_PLATFORM_LIBS} Opus::opus)
+    lanvid_set_flags(lanvid_core_objs)
+    set(_LV_LIB_SOURCES $<TARGET_OBJECTS:lanvid_core_objs>)
+  endif()
+
   # Static LanVid core
-  add_library(lanvid_core STATIC ${LV_CORE_SOURCES})
+  add_library(lanvid_core STATIC ${_LV_LIB_SOURCES})
   add_library(LanVidSDK::VideoStatic ALIAS lanvid_core)
   set_target_properties(lanvid_core PROPERTIES EXPORT_NAME "VideoStatic")
   target_include_directories(lanvid_core
@@ -328,7 +354,7 @@ if(_ENABLE_LANVID)
 
   # Shared LanVid C ABI SDK library (DLL/.so/.dylib)
   if(LANVID_BUILD_SHARED)
-    add_library(lanvid_core_shared SHARED ${LV_CORE_SOURCES})
+    add_library(lanvid_core_shared SHARED ${_LV_LIB_SOURCES})
     add_library(LanVidSDK::Video ALIAS lanvid_core_shared)
     set_target_properties(lanvid_core_shared PROPERTIES
       OUTPUT_NAME "lanvid_core"
@@ -541,8 +567,33 @@ if(_ENABLE_CROSSLINK)
     list(APPEND CL_CORE_SOURCES src/crosslink/midi/virtual_midi_stub.cpp)
   endif()
 
+  # Non-Windows: compile the core ONCE (PIC + hidden visibility) and reuse the objects for both the
+  # static and the shared library (CL_API symbols are default-visible regardless). This halves
+  # SDK build time and makes the static archive PIC (linkable into plugins / shared libraries).
+  # Windows keeps two compiles because __declspec(dllexport) changes the object code.
+  set(_CL_LIB_SOURCES ${CL_CORE_SOURCES})
+  if(LANVID_BUILD_SHARED AND NOT WIN32)
+    add_library(crosslink_core_objs OBJECT ${CL_CORE_SOURCES})
+    set_target_properties(crosslink_core_objs PROPERTIES
+      POSITION_INDEPENDENT_CODE ON
+      CXX_VISIBILITY_PRESET hidden
+      OBJCXX_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN ON
+    )
+    target_include_directories(crosslink_core_objs PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/sdk/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/sdk/cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/crosslink
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_compile_definitions(crosslink_core_objs PRIVATE ${CL_PRIVATE_DEFS})
+    target_link_libraries(crosslink_core_objs PRIVATE ${CL_PLATFORM_LIBS} Opus::opus)
+    lanvid_set_flags(crosslink_core_objs)
+    set(_CL_LIB_SOURCES $<TARGET_OBJECTS:crosslink_core_objs>)
+  endif()
+
   # Static CrossLink core
-  add_library(crosslink_core STATIC ${CL_CORE_SOURCES})
+  add_library(crosslink_core STATIC ${_CL_LIB_SOURCES})
   add_library(CrossLinkSDK::AudioStatic ALIAS crosslink_core)
   set_target_properties(crosslink_core PROPERTIES EXPORT_NAME "AudioStatic")
   target_include_directories(crosslink_core
@@ -560,7 +611,7 @@ if(_ENABLE_CROSSLINK)
 
   # Shared CrossLink C ABI SDK library (DLL/.so/.dylib)
   if(LANVID_BUILD_SHARED)
-    add_library(crosslink_core_shared SHARED ${CL_CORE_SOURCES})
+    add_library(crosslink_core_shared SHARED ${_CL_LIB_SOURCES})
     add_library(CrossLinkSDK::Audio ALIAS crosslink_core_shared)
     set_target_properties(crosslink_core_shared PROPERTIES
       OUTPUT_NAME "crosslink_core"
