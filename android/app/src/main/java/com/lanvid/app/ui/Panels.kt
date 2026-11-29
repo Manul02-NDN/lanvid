@@ -70,7 +70,7 @@ data class HudUiState(
     val resolution: ResolutionPreset = ResolutionPreset.FHD_1080,
     val audioSource: AudioSourceOption = AudioSourceOption.OFF,
     val codec: VideoCodecOption = VideoCodecOption.H265,
-    val bitrateMbps: Double = 35.0,
+    val bitrateMbps: Double = 20.0,
     val quality: Int = 80,
     val fecGroup: Int = 6,
     val adaptive: Boolean = true,

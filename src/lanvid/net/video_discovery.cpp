@@ -207,6 +207,15 @@ bool DiscoveryResponder::start(uint16_t stream_port, const std::string& custom_n
 
     RawSock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == kInvalidRawSock) return false;
+#if defined(_WIN32)
+    {
+        BOOL new_behavior = FALSE;
+        DWORD bytes_returned = 0;
+        constexpr DWORD kSioUdpConnreset = 0x9800000Cu;
+        WSAIoctl(s, kSioUdpConnreset, &new_behavior, sizeof(new_behavior), nullptr, 0,
+                 &bytes_returned, nullptr, nullptr);
+    }
+#endif
 
     int reuse = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
@@ -289,6 +298,15 @@ std::vector<DiscoveredReceiver> discovery_scan(int timeout_ms, uint16_t discover
 
     RawSock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == kInvalidRawSock) return out;
+#if defined(_WIN32)
+    {
+        BOOL new_behavior = FALSE;
+        DWORD bytes_returned = 0;
+        constexpr DWORD kSioUdpConnreset = 0x9800000Cu;
+        WSAIoctl(s, kSioUdpConnreset, &new_behavior, sizeof(new_behavior), nullptr, 0,
+                 &bytes_returned, nullptr, nullptr);
+    }
+#endif
 
     int bcast = 1;
     setsockopt(s, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));

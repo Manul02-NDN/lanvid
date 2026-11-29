@@ -25,6 +25,7 @@ final class DuoSyncBrowser: ObservableObject {
 
     private var browser: NWBrowser?
     private var resolving: [String: NWConnection] = [:]
+    private var bonjourStudioMap: [String: (host: String, videoPort: UInt16)] = [:]
     private var listener: NWListener?
     private var sweepTask: Task<Void, Never>?
     private var localRole: DuoRole = .camA
@@ -72,6 +73,10 @@ final class DuoSyncBrowser: ObservableObject {
             return
         }
 
+        studios.removeAll()
+        intercomDesks.removeAll()
+        duoPeers.removeAll()
+        bonjourStudioMap.removeAll()
         startBonjourBrowser()
         startDuoListener()
         startSubnetSweep()
@@ -176,6 +181,20 @@ final class DuoSyncBrowser: ObservableObject {
 
     private func handleBonjour(_ results: Set<NWBrowser.Result>) {
         let ownIp = Self.primaryIPv4Address()
+        // Prune Bonjour-discovered studios that went offline since the last browse update
+        let activeNames: Set<String> = Set(results.compactMap { r in
+            if case let .service(name, _, _, _) = r.endpoint { return name }
+            return nil
+        })
+        let disappeared = bonjourStudioMap.keys.filter { !activeNames.contains($0) }
+        if !disappeared.isEmpty {
+            for gone in disappeared {
+                if let info = bonjourStudioMap.removeValue(forKey: gone) {
+                    studios.removeAll { $0.host == info.host && $0.videoPort == info.videoPort }
+                }
+            }
+            onStudiosUpdated?(studios)
+        }
         for r in results {
             guard case let .service(name, _, _, _) = r.endpoint else { continue }
             if name == localServiceName { continue }
@@ -221,6 +240,7 @@ final class DuoSyncBrowser: ObservableObject {
                                     let vPort = txtVport ?? (p == 5022 ? 5006 : p)
                                     let tPort = txtTport ?? 5022
                                     let ep = DiscoveredStudio(name: name, host: h, videoPort: vPort, tallyPort: tPort)
+                                    self.bonjourStudioMap[name] = (host: h, videoPort: vPort)
                                     self.upsertStudio(ep)
                                     if tPort > 0 {
                                         self.upsertIntercomDesk(DiscoveredIntercomDesk(
@@ -422,9 +442,12 @@ final class DuoSyncBrowser: ObservableObject {
         let parts = text.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
         guard parts.count >= 5, let port = UInt16(parts[1]), port > 0 else { return }
         var roleTag = "video"
+        var tallyPort: UInt16 = 5022
         for extra in parts.dropFirst(5) {
             if extra.hasPrefix("ROLE=") {
                 roleTag = String(extra.dropFirst(5)).lowercased()
+            } else if extra.hasPrefix("TPORT="), let parsed = UInt16(extra.dropFirst(6)), parsed > 0 {
+                tallyPort = parsed
             }
         }
         if roleTag == "audio" { return }
@@ -434,9 +457,9 @@ final class DuoSyncBrowser: ObservableObject {
             return
         }
         let name = parts[4].isEmpty ? "LanVid Video" : parts[4]
-        let ep = DiscoveredStudio(name: name, host: host, videoPort: port, tallyPort: 5022)
+        let ep = DiscoveredStudio(name: name, host: host, videoPort: port, tallyPort: tallyPort)
         upsertStudio(ep)
-        upsertIntercomDesk(DiscoveredIntercomDesk(name: name, host: host, port: 5022, isDedicated: false))
+        upsertIntercomDesk(DiscoveredIntercomDesk(name: name, host: host, port: tallyPort, isDedicated: false))
     }
 
     private func upsertStudio(_ ep: DiscoveredStudio) {

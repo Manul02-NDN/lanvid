@@ -135,19 +135,48 @@ FrameAssembler::~FrameAssembler() {
     }
 }
 
-std::vector<size_t> FrameAssembler::active_slots_sorted() const {
-    std::vector<size_t> idx;
-    idx.reserve(kNumSlots);
+FrameAssembler::ActiveSlots FrameAssembler::active_slots_sorted() const {
+    ActiveSlots idx;
     for (size_t i = 0; i < kNumSlots; ++i) {
-        if (slots_[i].active) idx.push_back(i);
+        if (slots_[i].active) idx.data[idx.count++] = i;
     }
-    if (idx.size() > 1) {
-        const uint32_t base = has_finalized_ ? last_finalized_id_ : slots_[idx[0]].frame_id;
-        std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
+    if (idx.count > 1) {
+        const uint32_t base = has_finalized_ ? last_finalized_id_ : slots_[idx.data[0]].frame_id;
+        std::sort(idx.data.begin(), idx.data.begin() + idx.count, [&](size_t a, size_t b) {
             return frame_diff(slots_[a].frame_id, base) < frame_diff(slots_[b].frame_id, base);
         });
     }
     return idx;
+}
+
+void FrameAssembler::reset_stream_state() {
+    for (auto& slot : slots_) {
+        while (slot.in_flight.load(std::memory_order_acquire) > 0) {
+            std::this_thread::yield();
+        }
+        slot.active = false;
+    }
+    has_finalized_ = false;
+    last_finalized_id_ = 0;
+    has_submitted_inter_ = false;
+    last_submitted_fid_ = 0;
+    has_submitted_idr_ = false;
+    last_submitted_idr_fid_ = 0;
+    has_decoded_inter_frame_ = false;
+    last_decoded_inter_fid_ = 0;
+    awaiting_idr_.store(false, std::memory_order_release);
+    last_pli_us_ = 0;
+    last_early_pli_us_ = 0;
+    has_early_pli_fid_ = false;
+    vdec_error_.store(false, std::memory_order_release);
+    seq_.reset();
+    if (cfg_.async_inter_decode) {
+        std::lock_guard<std::mutex> lk(vdec_mu_);
+        vdec_q_.clear();
+        vdec_reset_pending_ = true;
+    } else if (video_decoder_) {
+        video_decoder_->reset();
+    }
 }
 
 void FrameAssembler::init_slot(FrameSlot& slot, const PacketHeader& h, uint64_t now_us) {
@@ -216,9 +245,10 @@ void FrameAssembler::conceal_strip(Image& dst, int y0, int y1) const {
 }
 
 void FrameAssembler::trigger_pli(uint32_t failed_frame_id, uint64_t now_us, bool immediate) {
-    constexpr uint64_t kPliMinIntervalUs = 35000;  // 35 ms cooldown for repeated PLIs
-    if (!immediate && last_pli_us_ != 0 && now_us >= last_pli_us_ &&
-        (now_us - last_pli_us_) < kPliMinIntervalUs) {
+    // Rate-limit PLI requests so transient Wi-Fi jitter cannot trigger a back-to-back IDR storm.
+    // Even an "immediate" first-loss PLI respects an 80 ms floor; repeated PLIs wait 250 ms.
+    const uint64_t min_interval_us = immediate ? 80000ull : 250000ull;
+    if (last_pli_us_ != 0 && now_us >= last_pli_us_ && (now_us - last_pli_us_) < min_interval_us) {
         return;
     }
     last_pli_us_ = now_us;
@@ -300,14 +330,25 @@ void FrameAssembler::finalize_inter_frame_slot(FrameSlot& slot, uint64_t now_us)
     {
         std::lock_guard<std::mutex> lk(vdec_mu_);
         if (!vdec_thread_.joinable() && !vdec_stop_) vdec_thread_ = std::thread([this] { vdec_loop(); });
-        if (vdec_q_.size() < kMaxInterQueue) {
-            vdec_q_.push_back(std::move(job));
-            queued = true;
-        } else if (slot.is_keyframe) {  // backlog full: an IDR supersedes the frames still waiting
+        if (slot.is_keyframe && vdec_q_.size() >= 4) {
+            // A fresh complete IDR arrived while >= 4 older frames are still queued: jump straight
+            // to live instead of draining stale backlog latency.
             vdec_skipped_.fetch_add(vdec_q_.size(), std::memory_order_relaxed);
             vdec_q_.clear();
             vdec_q_.push_back(std::move(job));
             queued = true;
+        } else if (vdec_q_.size() < kMaxInterQueue) {
+            vdec_q_.push_back(std::move(job));
+            queued = true;
+        } else {
+            // Backlog full: drop stale queued frames either way so the worker stops wasting time
+            // on old frames while waiting for (or switching to) the next IDR.
+            vdec_skipped_.fetch_add(vdec_q_.size(), std::memory_order_relaxed);
+            vdec_q_.clear();
+            if (slot.is_keyframe) {
+                vdec_q_.push_back(std::move(job));
+                queued = true;
+            }
         }
     }
     if (!queued) {  // decoder cannot keep up: skip ahead to the next IDR instead of growing latency
@@ -322,7 +363,11 @@ void FrameAssembler::finalize_inter_frame_slot(FrameSlot& slot, uint64_t now_us)
         return;
     }
     vdec_cv_.notify_one();
-    if (slot.is_keyframe) awaiting_idr_.store(false, std::memory_order_release);
+    if (slot.is_keyframe) {
+        awaiting_idr_.store(false, std::memory_order_release);
+        has_submitted_idr_ = true;
+        last_submitted_idr_fid_ = slot.frame_id;
+    }
     has_submitted_inter_ = true;
     last_submitted_fid_ = slot.frame_id;
     slot.active = false;
@@ -349,22 +394,33 @@ void FrameAssembler::fold_vdec_feedback(uint64_t now_us) {
         last_known_h_ = vdec_h_.load(std::memory_order_relaxed);
     }
     if (vdec_error_.exchange(false, std::memory_order_acq_rel)) {
-        awaiting_idr_.store(true, std::memory_order_release);
-        has_submitted_inter_ = false;
-        trigger_pli(vdec_error_fid_.load(std::memory_order_relaxed), now_us, true);
+        const uint32_t err_fid = vdec_error_fid_.load(std::memory_order_relaxed);
+        // Ignore stale decode errors from pre-IDR frames if a newer clean IDR was already queued!
+        if (!has_submitted_idr_ || frame_diff(err_fid, last_submitted_idr_fid_) >= 0) {
+            awaiting_idr_.store(true, std::memory_order_release);
+            has_submitted_inter_ = false;
+            trigger_pli(err_fid, now_us, true);
+        }
     }
 }
 
 void FrameAssembler::vdec_loop() {
     for (;;) {
         InterJob job;
+        bool need_reset = false;
         {
             std::unique_lock<std::mutex> lk(vdec_mu_);
             vdec_cv_.wait(lk, [&] { return vdec_stop_ || !vdec_q_.empty(); });
             if (vdec_q_.empty()) break;  // stop requested and nothing left
             job = std::move(vdec_q_.front());
             vdec_q_.pop_front();
+            need_reset = vdec_reset_pending_;
+            vdec_reset_pending_ = false;
             vdec_busy_ = true;
+        }
+        if (need_reset) {
+            if (video_decoder_) video_decoder_->reset();
+            vdec_need_key_ = true;
         }
         // The decoder is created, used and destroyed on this thread only (Media Foundation / COM
         // apartment and VideoToolbox session stay on one thread).
@@ -916,12 +972,14 @@ void FrameAssembler::try_finalize_ready(uint64_t now_us) {
             // IDR early WITHOUT aborting `s`: if delayed packets do arrive before `tmo_us`, `s` still
             // completes cleanly; if lost, the fresh IDR arrives ~50 ms sooner (inside the 100 ms
             // playout buffer!) so `superseded_by_ready_idr` switches smoothly with zero freeze.
+            const uint64_t early_pli_us =
+                std::min<uint64_t>(28000ull, std::max<uint64_t>(18000ull, tmo_us / 2));
             if (pos == 0 && s.codec != VideoCodecId::kLanVidDct && ordered.size() >= 2 &&
                 !awaiting_idr() && now_us >= s.first_arrival_us &&
-                (now_us - s.first_arrival_us) >= 28000ull) {
+                (now_us - s.first_arrival_us) >= early_pli_us) {
                 const FrameSlot& newest = slots_[ordered.back()];
                 const int32_t newer_gap = frame_diff(newest.frame_id, s.frame_id);
-                constexpr uint64_t kEarlyPliCooldownUs = 150000ull;
+                constexpr uint64_t kEarlyPliCooldownUs = 250000ull;
                 const bool fresh_fid = !has_early_pli_fid_ || last_early_pli_fid_ != s.frame_id;
                 const bool cooled = (last_early_pli_us_ == 0 || now_us < last_early_pli_us_ ||
                                      (now_us - last_early_pli_us_) >= kEarlyPliCooldownUs);
@@ -983,21 +1041,30 @@ void FrameAssembler::ingest_video_packet(const PacketHeader& h, const uint8_t* p
         return;
     }
 
-    if (has_finalized_ && frame_diff(h.frame_id, last_finalized_id_) <= 0) {
-        std::lock_guard<std::mutex> lk(stats_mu_);
-        if ((h.flags & kFlagFecParity) && h.frame_id == last_finalized_id_) {
-            ++stats_.fec_parity_received;
-        } else {
-            ++stats_.late_packets;
+    if (has_finalized_) {
+        const int32_t fd = frame_diff(h.frame_id, last_finalized_id_);
+        if (fd <= 0) {
+            // Auto-recover if the camera restarted its sender (frame_id reset near 0 while receiver
+            // had already finalized frames far ahead). Prevents permanent black screen on reconnect!
+            if (fd < -30 && h.frame_id < 120u) {
+                reset_stream_state();
+            } else {
+                std::lock_guard<std::mutex> lk(stats_mu_);
+                if ((h.flags & kFlagFecParity) && h.frame_id == last_finalized_id_) {
+                    ++stats_.fec_parity_received;
+                } else {
+                    ++stats_.late_packets;
+                }
+                return;
+            }
         }
-        return;
     }
 
     const size_t target_idx = size_t(h.frame_id & (kNumSlots - 1));
     const uint64_t tmo_us = frame_timeout_us_.load(std::memory_order_relaxed);
-    // Scale allowed in-flight frame span with the assembly timeout (e.g. 25 ms -> 2 frames, 80 ms -> 6 frames,
-    // 160 ms -> 11 frames) so Wi-Fi A-MPDU burst jitter never prematurely aborts frames inside a 100+ ms buffer!
-    const int32_t max_gap = std::clamp<int32_t>(int32_t(tmo_us / 16000ull) + 1, 2, int32_t(kNumSlots) - 1);
+    // Scale allowed in-flight frame span with the assembly timeout (minimum 4 frames so 60 fps
+    // Wi-Fi A-MPDU jitter never prematurely aborts a frame before FEC/timeout has a chance).
+    const int32_t max_gap = std::clamp<int32_t>(int32_t(tmo_us / 16000ull) + 2, 4, int32_t(kNumSlots) - 1);
     for (size_t idx : active_slots_sorted()) {
         FrameSlot& s = slots_[idx];
         const int32_t gap = frame_diff(h.frame_id, s.frame_id);

@@ -8,9 +8,14 @@
 namespace lv {
 
 struct VideoPlayoutBuffer::FramePool : std::enable_shared_from_this<VideoPlayoutBuffer::FramePool> {
-    static constexpr size_t kMaxPooled = 48;
+    static constexpr size_t kMaxPooled = 12;
     std::mutex mu;
     std::vector<std::unique_ptr<Image>> free_list;
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mu);
+        free_list.clear();
+    }
 
     std::shared_ptr<const Image> acquire_copy(const Image& src) {
         std::unique_ptr<Image> dst;
@@ -123,6 +128,7 @@ void VideoPlayoutBuffer::reset() {
     last_spike_us_ = 0;
     last_decay_us_ = 0;
     awaiting_idr_ = false;
+    if (pool_) pool_->clear();
 }
 
 uint64_t VideoPlayoutBuffer::unwrap_media_ts_locked(uint32_t raw_ts_us32, uint64_t arrival_us, bool& reanchored) {
@@ -262,8 +268,10 @@ void VideoPlayoutBuffer::push_frame_shared(std::shared_ptr<const Image> img_ptr,
 
                 const int64_t excess = sample_offset - clock_offset_us_;
                 if (excess < 0) {
-                    // Faster network path observed: tighten baseline immediately
-                    clock_offset_us_ = sample_offset;
+                    // Faster network path observed: tighten baseline smoothly (25% step, or 50% on
+                    // huge >150 ms recovery) so one lucky fast Wi-Fi packet never snaps the playout
+                    // clock downward and triggers sawtooth drops/stutter on the next frame!
+                    clock_offset_us_ += (excess < -150'000) ? (excess / 2) : (excess / 4);
                 } else {
                     const uint64_t dt_us = arrival_us > last_arrival_us_ ? (arrival_us - last_arrival_us_) : 0;
                     // Gentle upward slew toward rolling minimum baseline (up to 4 ms/s when rolling_min shifted up,
@@ -348,8 +356,10 @@ done:
 }
 
 bool VideoPlayoutBuffer::advance_locked(uint64_t now_us) {
+    // Hold threshold 45 ms: avoids falsely counting normal 30 fps (33.3 ms) intervals as frame holds.
+    constexpr uint64_t kFrameHoldThresholdUs = 45'000ull;
     if (queue_.empty()) {
-        if (has_held_ && last_advance_us_ != 0 && now_us > last_advance_us_ + 25'000ull) {
+        if (has_held_ && last_advance_us_ != 0 && now_us > last_advance_us_ + kFrameHoldThresholdUs) {
             ++frames_held_;
             last_advance_us_ = now_us;
         }
@@ -374,7 +384,7 @@ bool VideoPlayoutBuffer::advance_locked(uint64_t now_us) {
         return true;
     }
 
-    if (has_held_ && last_advance_us_ != 0 && now_us > last_advance_us_ + 25'000ull) {
+    if (has_held_ && last_advance_us_ != 0 && now_us > last_advance_us_ + kFrameHoldThresholdUs) {
         ++frames_held_;
         last_advance_us_ = now_us;
     }

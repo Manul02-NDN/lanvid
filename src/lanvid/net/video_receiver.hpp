@@ -61,6 +61,8 @@ public:
     void step_once();
     void run(std::atomic<bool>& stop_flag);
     void flush();
+    // Resets assembler, audio jitter buffer, clock sync, and feedback baselines on camera reconnect.
+    void reset_stream();
     void stop_decoder_worker() { assembler_.stop_decoder_worker(); }
 
     double estimate_latency_ms(uint64_t recv_complete_us, uint32_t sender_ts_us) const;

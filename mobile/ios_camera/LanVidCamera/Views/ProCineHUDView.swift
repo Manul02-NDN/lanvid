@@ -1039,7 +1039,7 @@ struct ProCineHUDView: View {
                         get: { Double(engine.syncedDelayMs) },
                         set: { engine.syncedDelayMs = Int($0.rounded()) }
                     ),
-                    in: 10...500,
+                    in: 5...500,
                     step: 5
                 )
                 .tint(s.accent)
@@ -1654,10 +1654,24 @@ struct ProCineHUDView: View {
                     .font(.system(size: 12.5, design: .monospaced))
                     .foregroundColor(s.text)
                     .keyboardType(.decimalPad)
+                    .onSubmit { engine.reconnectIfEndpointChanged() }
                     .padding(.horizontal, 10)
                     .frame(height: 32)
                     .background(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).fill(s.surface))
                     .overlay(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).stroke(s.borderStrong, lineWidth: 0.75))
+
+                Button {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    engine.reconnectIfEndpointChanged()
+                } label: {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundColor(s.accent)
+                        .frame(width: 32, height: 32)
+                        .background(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).fill(s.surface2))
+                        .overlay(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).stroke(s.borderStrong, lineWidth: 0.75))
+                }
+                .buttonStyle(.plain)
 
                 Text(":\(engine.videoPort)")
                     .font(.system(size: 12, weight: .medium, design: .monospaced))

@@ -270,6 +270,57 @@ LV_API int lv_tally_intercom_get_stats(LvTallyIntercomHandle* handle, LV_Interco
 LV_API void lv_tally_intercom_set_wifi_redundancy(LvTallyIntercomHandle* handle, int enabled,
                                                   uint32_t stagger_us);
 
+/* Isolated Intercom Groups, Low-Bandwidth Speech Profile, and Per-Camera Mix-Minus TX (v3.1.0+). */
+#define LV_HAVE_INTERCOM_GROUPS_V2 1
+#define LV_MAX_INTERCOM_GROUPS 8
+
+#define LV_GROUP_SYNC_FLAG_ALLOW_SWITCH 0x01
+#define LV_GROUP_SYNC_FLAG_PARTYLINE    0x02
+#define LV_GROUP_SYNC_FLAG_FROM_CLIENT  0x04
+
+typedef struct LV_IntercomGroupEntry {
+    uint8_t id;             /* 1..8 (0 = unused) */
+    uint8_t color_idx;      /* 0..7 accent palette index */
+    uint8_t member_count;
+    uint8_t speaking_count;
+    char name[20];          /* UTF-8 group name */
+} LV_IntercomGroupEntry;
+
+typedef struct LV_IntercomGroupSync {
+    uint32_t revision;
+    uint32_t target_camera_id;
+    uint8_t assigned_group_id;  /* 0 = ungrouped/director-only, 1..8 = isolated group */
+    uint8_t group_count;        /* 0..8 */
+    uint8_t flags;              /* LV_GROUP_SYNC_FLAG_* */
+    uint8_t reserved0;
+    uint32_t reserved1;
+    LV_IntercomGroupEntry groups[LV_MAX_INTERCOM_GROUPS];
+} LV_IntercomGroupSync;
+
+typedef struct LV_IntercomVoiceMetrics {
+    uint64_t tx_bytes;
+    uint64_t rx_bytes;
+    uint64_t fec_recovered;
+    uint64_t plc_concealed;
+    int32_t bitrate_bps;
+    int32_t frame_ms;
+} LV_IntercomVoiceMetrics;
+
+typedef void (*LV_IntercomGroupSyncCallback)(const LV_IntercomGroupSync* gs, void* user_data);
+
+LV_API void lv_intercom_set_voice_profile(LvTallyIntercomHandle* handle, int bitrate_bps, int frame_ms,
+                                          int inband_fec, int dtx);
+LV_API int lv_intercom_send_camera_pcm(LvTallyIntercomHandle* studio, uint32_t camera_id,
+                                       const float* samples, int frames, int director_speaking,
+                                       int all_call);
+LV_API int lv_intercom_set_group_sync(LvTallyIntercomHandle* studio, uint32_t camera_id,
+                                      const LV_IntercomGroupSync* gs);
+LV_API int lv_intercom_request_group_join(LvTallyIntercomHandle* client, uint8_t group_id);
+LV_API int lv_intercom_get_group_sync(LvTallyIntercomHandle* handle, LV_IntercomGroupSync* out);
+LV_API void lv_intercom_set_group_sync_callback(LvTallyIntercomHandle* handle,
+                                                LV_IntercomGroupSyncCallback cb, void* user_data);
+LV_API int lv_intercom_get_voice_metrics(LvTallyIntercomHandle* handle, LV_IntercomVoiceMetrics* out);
+
 /* ---- Network Interface Enumeration ---- */
 LV_API int lv_net_list_interfaces(LvNetInterfaceInfo* out_list, int max_count);
 LV_API int lv_net_list_interfaces_ex(LvNetInterfaceInfo* out_list, int max_count,

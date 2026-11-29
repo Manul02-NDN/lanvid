@@ -34,6 +34,7 @@ class LanPeerDiscovery(context: Context) {
     private var listener: NsdManager.DiscoveryListener? = null
     private val running = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
+    private val pausedForStreaming = AtomicBoolean(false)
 
     private val mdnsPeers = LinkedHashMap<String, LanPeer>()
     private val udpPeers = LinkedHashMap<String, LanPeer>()
@@ -52,7 +53,7 @@ class LanPeerDiscovery(context: Context) {
         private set
 
     fun start() {
-        if (released.get()) return
+        if (released.get() || pausedForStreaming.get()) return
         if (!running.compareAndSet(false, true)) {
             triggerUdpScan()
             return
@@ -62,8 +63,42 @@ class LanPeerDiscovery(context: Context) {
         main.post(udpLoop)
     }
 
+    /**
+     * Suspends periodic UDP discovery broadcasts, mDNS, and MulticastLock while live video is
+     * streaming so Wi-Fi airtime stays jitter-free (already-discovered peer lists remain visible).
+     */
+    fun pauseForStreaming() {
+        pausedForStreaming.set(true)
+        stop()
+    }
+
+    fun resumeAfterStreaming() {
+        pausedForStreaming.set(false)
+        start()
+    }
+
     fun refreshNow() {
         if (released.get()) return
+        if (pausedForStreaming.get()) {
+            // Allow an explicit manual one-shot scan without restarting the 2.5 s loop
+            runCatching {
+                io.execute {
+                    val foundVideo = runCatching { LanVidNative.scanLanPeers(350) }.getOrDefault(emptyList())
+                    val foundIntercom = runCatching {
+                        LanVidNative.scanLanPeersOnPort(250, 5025, defaultRole = "intercom")
+                    }.getOrDefault(emptyList())
+                    synchronized(peersLock) {
+                        udpPeers.clear()
+                        for (p in foundVideo + foundIntercom) {
+                            if (p.ip.isBlank() || p.ip == "127.0.0.1" || p.ip == "0.0.0.0") continue
+                            udpPeers["${p.ip}:${p.port}:${p.role.lowercase()}"] = p
+                        }
+                    }
+                    publishMerged()
+                }
+            }
+            return
+        }
         if (!running.get()) {
             start()
             return

@@ -77,7 +77,9 @@ void UdpReceiver::maybe_send_ping(uint64_t now) {
     h.timestamp_us = pp.t1_client_send_us;
     uint8_t dgram[64];
     const size_t n = write_packet(dgram, sizeof(dgram), h, pp_bytes, sizeof(pp_bytes));
-    if (n) tx().send_to_qos(dgram, n, ep, QosTrafficClass::kSyncControl);
+    // Keep the shared receiver socket on its stable video QoS class rather than mutating IP_TOS /
+    // SO_NET_SERVICE_TYPE to CS7 on every ping (which gets demoted on consumer Wi-Fi APs).
+    if (n) tx().send_to(dgram, n, ep);
 }
 
 void UdpReceiver::maybe_send_feedback(uint64_t now) {
@@ -94,7 +96,8 @@ void UdpReceiver::maybe_send_feedback(uint64_t now) {
     const AssemblerStats as = assembler_.stats();
 
     const uint64_t cur_rx = seq.received();
-    const uint64_t cur_lost = seq.lost(8);
+    // Use a 24-packet reorder margin so normal Wi-Fi A-MPDU reordering is not mistaken for loss.
+    const uint64_t cur_lost = seq.lost(24);
     const uint64_t d_rx = cur_rx >= fb_prev_rx_ ? (cur_rx - fb_prev_rx_) : 0;
     const uint64_t d_lost = cur_lost >= fb_prev_lost_ ? (cur_lost - fb_prev_lost_) : 0;
     const uint64_t d_exp = d_rx + d_lost;
@@ -104,6 +107,9 @@ void UdpReceiver::maybe_send_feedback(uint64_t now) {
     const uint64_t d_fec_rec = cur_fec_rec >= fb_prev_fec_rec_ ? (cur_fec_rec - fb_prev_fec_rec_) : 0;
     const uint64_t d_fec_par = cur_fec_par >= fb_prev_fec_par_ ? (cur_fec_par - fb_prev_fec_par_) : 0;
     const uint64_t d_data_est = d_exp > d_fec_par ? (d_exp - d_fec_par) : d_exp;
+    // Report TRUE unrecovered packet loss (subtracting FEC-recovered packets) so AIMD does not
+    // double-penalize isolated Wi-Fi packet drops that XOR FEC already healed cleanly!
+    const uint64_t d_unrec = d_lost > d_fec_rec ? (d_lost - d_fec_rec) : 0;
 
     fb_prev_rx_ = cur_rx;
     fb_prev_lost_ = cur_lost;
@@ -112,7 +118,7 @@ void UdpReceiver::maybe_send_feedback(uint64_t now) {
 
     FeedbackPayload fb;
     fb.packet_loss_permille =
-        d_exp ? uint16_t(std::min<uint64_t>(1000, (d_lost * 1000 + d_exp / 2) / d_exp)) : 0;
+        d_exp ? uint16_t(std::min<uint64_t>(1000, (d_unrec * 1000 + d_exp / 2) / d_exp)) : 0;
     fb.fec_recovered_permille =
         d_data_est ? uint16_t(std::min<uint64_t>(1000, (d_fec_rec * 1000 + d_data_est / 2) / d_data_est)) : 0;
     {
@@ -254,6 +260,29 @@ void UdpReceiver::run(std::atomic<bool>& stop_flag) {
 }
 
 void UdpReceiver::flush() { assembler_.flush(now_us()); }
+
+void UdpReceiver::reset_stream() {
+    assembler_.reset_stream_state();
+    audio_buf_.reset();
+    last_ping_us_ = 0;
+    sync_ = {};
+    sync_offset_pub_.store(0, std::memory_order_relaxed);
+    sync_synced_pub_.store(false, std::memory_order_release);
+    last_fb_us_ = 0;
+    fb_prev_rx_ = 0;
+    fb_prev_lost_ = 0;
+    fb_prev_fec_rec_ = 0;
+    fb_prev_fec_par_ = 0;
+    {
+        std::lock_guard<std::mutex> lk(fb_mu_);
+        last_completed_fid_ = 0;
+        has_prev_lat_ = false;
+        prev_lat_us_ = 0.0;
+        jitter_us_ = 0.0;
+        fb_dec_us_sum_ = 0;
+        fb_dec_cnt_ = 0;
+    }
+}
 
 double UdpReceiver::estimate_latency_ms(uint64_t recv_complete_us, uint32_t sender_ts_us) const {
     const int64_t raw = int64_t(diff_us32(uint32_t(recv_complete_us), sender_ts_us));

@@ -142,6 +142,10 @@ object LanVidNative {
     @JvmStatic external fun nativeTallyPollJson(batteryPct: Int, tempC: Int): String
     @JvmStatic external fun nativeForceKeyframe()
     @JvmStatic external fun nativeSetSenderBitrateKbps(bitrateKbps: Int)
+    @JvmStatic external fun nativeSetSenderCodec(codec: Int)
+    @JvmStatic external fun nativeSetSenderFps(fps: Int)
+    @JvmStatic external fun nativeSetSenderFecGroup(fecGroup: Int)
+    @JvmStatic external fun nativeSetSenderAdaptive(enabled: Boolean)
     @JvmStatic external fun nativeSendVideoConfigSync(
         camNum: Int,
         camTag: String,

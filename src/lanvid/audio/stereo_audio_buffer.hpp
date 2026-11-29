@@ -2,6 +2,7 @@
 // Lock-free SPSC stereo PCM16 audio ring buffer with 10-15 ms target jitter buffering
 // and adaptive 1-sample drop/duplicate clock-drift compensation.
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -51,6 +52,15 @@ public:
 
     uint32_t sample_rate() const { return sample_rate_; }
     size_t available_frames() const;
+    // Returns true when popping `num_frames` will return real buffered audio (not prebuffer silence).
+    bool ready_for_pop(size_t num_frames) const {
+        const size_t avail = available_frames();
+        if (prebuffering_) {
+            const size_t tf = target_frames_.load(std::memory_order_relaxed);
+            return avail >= std::max(num_frames, tf);
+        }
+        return avail >= num_frames;
+    }
     double buffered_ms() const;
     AudioStats stats() const;
 

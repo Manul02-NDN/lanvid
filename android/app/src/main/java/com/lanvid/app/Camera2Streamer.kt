@@ -95,6 +95,17 @@ class Camera2Streamer(private val context: Context) {
     @Volatile var maxZoomRatio: Float = 8.0f
         private set
 
+    // Manual exposure / WB / focus state preserved across rotation & resume session restarts
+    @Volatile private var savedManualExposure: Boolean = false
+    @Volatile private var savedIso: Int = 400
+    @Volatile private var savedShutterAngleDeg: Int = 180
+    @Volatile private var savedFps: Int = 60
+    @Volatile private var savedManualWb: Boolean = false
+    @Volatile private var savedWbKelvin: Int = 5600
+    @Volatile private var savedManualFocus: Boolean = false
+    @Volatile private var savedFocusNorm: Float = 0.5f
+    @Volatile private var savedExposureEv: Float = 0.0f
+
     fun setStreamingEnabled(enabled: Boolean) {
         streamFramesEnabled = enabled
     }
@@ -110,7 +121,7 @@ class Camera2Streamer(private val context: Context) {
         val eh = if (encodeHandler != null && encodeThread?.isAlive == true) {
             encodeHandler!!
         } else {
-            val t = HandlerThread("CameraEncode").apply { start() }
+            val t = HandlerThread("CameraEncode", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
             encodeThread = t
             Handler(t.looper).also { encodeHandler = it }
         }
@@ -211,8 +222,10 @@ class Camera2Streamer(private val context: Context) {
             }
             StabilizationLevel.CINEMATIC -> {
                 if (hasVideoEis) {
+                    // Camera2 spec forbids enabling LENS_OPTICAL_STABILIZATION_MODE_ON alongside
+                    // CONTROL_VIDEO_STABILIZATION_MODE != OFF (HAL manages hybrid OIS internally).
+                    if (hasOis) req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
                     req.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
-                    if (hasOis) req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                     StabilizationLevel.CINEMATIC
                 } else if (hasOis) {
                     req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
@@ -223,15 +236,15 @@ class Camera2Streamer(private val context: Context) {
             }
             StabilizationLevel.ACTIVE, StabilizationLevel.ULTRA -> {
                 if (hasPreviewEis && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    if (hasOis) req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
                     req.set(
                         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
                     )
-                    if (hasOis) req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                     level
                 } else if (hasVideoEis) {
+                    if (hasOis) req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
                     req.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
-                    if (hasOis) req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                     StabilizationLevel.CINEMATIC
                 } else if (hasOis) {
                     req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
@@ -452,6 +465,7 @@ class Camera2Streamer(private val context: Context) {
                                 )
                                 activeHardwareStabilization = applyStabilizationToBuilder(this, chars, stabilizationLevel)
                                 applyZoomToBuilder(this, chars, currentZoomRatio)
+                                applySavedManualControlsToBuilder(this, chars)
                             }
                         } catch (_: IllegalStateException) {
                             return
@@ -605,6 +619,7 @@ class Camera2Streamer(private val context: Context) {
     }
 
     fun setExposureCompensationEv(ev: Float) {
+        savedExposureEv = ev
         val h = synchronized(cameraLock) { bgHandler } ?: return
         h.post {
             synchronized(cameraLock) {
@@ -625,6 +640,8 @@ class Camera2Streamer(private val context: Context) {
     }
 
     fun setManualFocusNormalized(focusNormalized: Float) {
+        savedManualFocus = true
+        savedFocusNorm = focusNormalized.coerceIn(0f, 1f)
         val h = synchronized(cameraLock) { bgHandler } ?: return
         h.post {
             synchronized(cameraLock) {
@@ -645,6 +662,9 @@ class Camera2Streamer(private val context: Context) {
     }
 
     fun resetAutoFocusAndExposure() {
+        savedManualExposure = false
+        savedManualFocus = false
+        savedExposureEv = 0.0f
         val h = synchronized(cameraLock) { bgHandler } ?: return
         h.post {
             synchronized(cameraLock) {
@@ -662,6 +682,53 @@ class Camera2Streamer(private val context: Context) {
         }
     }
 
+    private fun applySavedManualControlsToBuilder(req: CaptureRequest.Builder, chars: CameraCharacteristics) {
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+        val hasManualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+
+        if (savedManualExposure && hasManualSensor) {
+            req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { isoRange ->
+                req.set(CaptureRequest.SENSOR_SENSITIVITY, savedIso.coerceIn(isoRange.lower, isoRange.upper))
+            }
+            chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { expRange ->
+                val denom = savedFps.coerceIn(15, 60).toDouble() * (360.0 / savedShutterAngleDeg.coerceIn(15, 360).toDouble())
+                val expNs = (1_000_000_000.0 / denom.coerceAtLeast(15.0)).toLong()
+                req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs.coerceIn(expRange.lower, expRange.upper))
+            }
+        } else {
+            req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            if (abs(savedExposureEv) > 0.01f) {
+                val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+                val step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.333f
+                if (range != null && step > 0f) {
+                    req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, (savedExposureEv / step).roundToInt().coerceIn(range.lower, range.upper))
+                }
+            }
+        }
+
+        if (savedManualWb) {
+            val temp = savedWbKelvin.coerceIn(2500, 10000).toFloat()
+            val norm = (temp - 5600f) / 4400f
+            val rGain = (1.8f + norm * 0.9f).coerceIn(1.0f, 3.0f)
+            val bGain = (1.8f - norm * 0.9f).coerceIn(1.0f, 3.0f)
+            req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+            req.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+            req.set(CaptureRequest.COLOR_CORRECTION_GAINS, RggbChannelVector(rGain, 1.0f, 1.0f, bGain))
+        } else {
+            req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            req.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_FAST)
+        }
+
+        val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        if (savedManualFocus && minFocusDist > 0f) {
+            req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            req.set(CaptureRequest.LENS_FOCUS_DISTANCE, (1f - savedFocusNorm.coerceIn(0f, 1f)) * minFocusDist)
+        } else {
+            req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        }
+    }
+
     /**
      * Applies manual exposure (ISO + shutter angle), white balance (Kelvin), and manual focus
      * live to the active Camera2 repeating request when hardware supports manual controls.
@@ -676,54 +743,22 @@ class Camera2Streamer(private val context: Context) {
         manualFocus: Boolean,
         focusNormalized: Float
     ) {
+        savedManualExposure = manualExposure
+        savedIso = iso
+        savedShutterAngleDeg = shutterAngleDeg
+        savedFps = fps
+        savedManualWb = manualWb
+        savedWbKelvin = wbKelvin
+        savedManualFocus = manualFocus
+        savedFocusNorm = focusNormalized.coerceIn(0f, 1f)
+
         val h = synchronized(cameraLock) { bgHandler } ?: return
         h.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
                 val req = activeReqBuilder ?: return@post
                 val chars = activeChars ?: return@post
-
-                val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
-                val hasManualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
-
-                if (manualExposure && hasManualSensor) {
-                    req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                    val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-                    if (isoRange != null) {
-                        req.set(CaptureRequest.SENSOR_SENSITIVITY, iso.coerceIn(isoRange.lower, isoRange.upper))
-                    }
-                    val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-                    if (expRange != null) {
-                        val denom = fps.coerceIn(15, 60).toDouble() * (360.0 / shutterAngleDeg.coerceIn(15, 360).toDouble())
-                        val expNs = (1_000_000_000.0 / denom.coerceAtLeast(15.0)).toLong()
-                        req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs.coerceIn(expRange.lower, expRange.upper))
-                    }
-                } else {
-                    req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                }
-
-                if (manualWb) {
-                    val temp = wbKelvin.coerceIn(2500, 10000).toFloat()
-                    val norm = (temp - 5600f) / 4400f
-                    val rGain = (1.8f + norm * 0.9f).coerceIn(1.0f, 3.0f)
-                    val bGain = (1.8f - norm * 0.9f).coerceIn(1.0f, 3.0f)
-                    req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
-                    req.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-                    req.set(CaptureRequest.COLOR_CORRECTION_GAINS, RggbChannelVector(rGain, 1.0f, 1.0f, bGain))
-                } else {
-                    req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-                    req.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_FAST)
-                }
-
-                val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-                if (manualFocus && minFocusDist > 0f) {
-                    req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                    val diopters = (1f - focusNormalized.coerceIn(0f, 1f)) * minFocusDist
-                    req.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters)
-                } else {
-                    req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                }
-
+                applySavedManualControlsToBuilder(req, chars)
                 try {
                     s.setRepeatingRequest(req.build(), null, h)
                 } catch (_: Exception) {}

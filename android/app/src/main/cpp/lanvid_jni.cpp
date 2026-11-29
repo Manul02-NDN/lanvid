@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -29,7 +30,8 @@
 namespace {
 
 // Separate locks for sender and receiver lifecycles (lock ordering: g_ti_mu -> g_sender_mu).
-std::mutex g_sender_mu;
+// Shared mutex allows concurrent video, urgent audio, stats, and Tally IDR calls without blocking each other!
+std::shared_mutex g_sender_mu;
 LvSenderHandle* g_sender = nullptr;
 std::atomic<bool> g_sender_running{false};
 
@@ -226,7 +228,7 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeScanLanPort(JNI
 
 JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeSenderAddDestination(
     JNIEnv* env, jclass, jstring ip, jint port) {
-    std::lock_guard<std::mutex> lk(g_sender_mu);
+    std::unique_lock<std::shared_mutex> lk(g_sender_mu);
     if (!g_sender) g_sender = lv_sender_create();
     if (!g_sender) return JNI_FALSE;
     const std::string dst = jstr_to_std(env, ip);
@@ -236,7 +238,7 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeSenderAddDesti
 
 JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeSenderRemoveDestination(
     JNIEnv* env, jclass, jstring ip, jint port) {
-    std::lock_guard<std::mutex> lk(g_sender_mu);
+    std::shared_lock<std::shared_mutex> lk(g_sender_mu);
     if (!g_sender) return JNI_FALSE;
     const std::string dst = jstr_to_std(env, ip);
     if (dst.empty() || port <= 0 || port > 65535) return JNI_FALSE;
@@ -245,14 +247,14 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeSenderRemoveDe
 
 JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeSenderClearExtraDestinations(
     JNIEnv*, jclass) {
-    std::lock_guard<std::mutex> lk(g_sender_mu);
+    std::shared_lock<std::shared_mutex> lk(g_sender_mu);
     if (g_sender) lv_sender_clear_extra_destinations(g_sender);
 }
 
 JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeStartSender(
     JNIEnv* env, jclass, jstring dest_ip, jint dest_port, jint width, jint height, jint fps,
     jint quality, jint fec_group, jboolean adaptive, jint codec, jint bitrate_kbps) {
-    std::lock_guard<std::mutex> lk(g_sender_mu);
+    std::unique_lock<std::shared_mutex> lk(g_sender_mu);
     g_sender_running.store(false, std::memory_order_release);
     if (!g_sender) g_sender = lv_sender_create();
     else lv_sender_stop(g_sender);
@@ -270,6 +272,7 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeStartSender(
     sc.adaptive_quality = adaptive ? 1 : 0;
     sc.codec = std::clamp(int(codec), 0, 2);
     sc.bitrate_kbps = uint32_t(std::clamp(int(bitrate_kbps), 250, 150000));
+    sc.keyframe_interval = uint32_t(std::max(48, int(sc.fps * 2.0 + 0.5)));
     sc.q_min = 35;
     sc.q_max = 85;
     sc.threads = 0;
@@ -288,7 +291,7 @@ JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeSetAudioLatencyMs(
 
 JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeStopSender(JNIEnv*, jclass) {
     g_sender_running.store(false, std::memory_order_release);
-    std::lock_guard<std::mutex> lk(g_sender_mu);
+    std::unique_lock<std::shared_mutex> lk(g_sender_mu);
     if (g_sender) lv_sender_stop(g_sender);
 }
 
@@ -321,7 +324,7 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativePushYuv420(
     yp.uv_pixel_stride = uv_pix;
     yp.pixel_format = (yp.uv_pixel_stride == 2) ? LV_PIXEL_FORMAT_NV12 : LV_PIXEL_FORMAT_I420;
 
-    std::lock_guard<std::mutex> lk(g_sender_mu);
+    std::shared_lock<std::shared_mutex> lk(g_sender_mu);
     if (!g_sender || !g_sender_running.load(std::memory_order_acquire)) return JNI_FALSE;
     return lv_sender_push_yuv_planes_ex(g_sender, &yp, width, height, rotation_deg,
                                         mirror_h ? 1 : 0, 0) == LV_OK
@@ -340,7 +343,7 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativePushRgba(
     const auto* ptr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(rgba_buf));
     if (!ptr) return JNI_FALSE;
 
-    std::lock_guard<std::mutex> lk(g_sender_mu);
+    std::shared_lock<std::shared_mutex> lk(g_sender_mu);
     if (!g_sender || !g_sender_running.load(std::memory_order_acquire)) return JNI_FALSE;
     return lv_sender_push_packed_frame(g_sender, ptr, width, height, stride,
                                        LV_PIXEL_FORMAT_RGBA8888, 0) == LV_OK
@@ -358,7 +361,7 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativePushAudioPcm16
     if (!data) return JNI_FALSE;
     int ok = 0;
     {
-        std::lock_guard<std::mutex> lk(g_sender_mu);
+        std::shared_lock<std::shared_mutex> lk(g_sender_mu);
         if (g_sender && g_sender_running.load(std::memory_order_acquire)) {
             ok = lv_sender_push_audio_chunk(g_sender, data, num_frames, sample_rate, channels,
                                             LV_AUDIO_FORMAT_PCM16, 0) == LV_OK
@@ -373,7 +376,7 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativePushAudioPcm16
 JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeGetSenderStatsJson(JNIEnv* env, jclass) {
     LV_StreamStats st{};
     {
-        std::lock_guard<std::mutex> lk(g_sender_mu);
+        std::shared_lock<std::shared_mutex> lk(g_sender_mu);
         if (g_sender) lv_sender_get_stream_stats(g_sender, &st);
     }
     char buf[512];
@@ -477,7 +480,7 @@ static void on_android_tally(const LV_TallyState* st, void*) {
 static void on_android_video_config_sync(const LV_VideoConfigSync* cfg, void*) {
     if (!cfg) return;
     if ((cfg->flags & 0x01u) != 0) {
-        std::lock_guard<std::mutex> slk(g_sender_mu);
+        std::shared_lock<std::shared_mutex> slk(g_sender_mu);
         if (g_sender && g_sender_running.load(std::memory_order_acquire)) {
             lv_sender_force_keyframe(g_sender);
         }
@@ -496,6 +499,9 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeTallyConnect(
         lv_tally_intercom_destroy(g_ti);
         g_ti = nullptr;
     }
+    g_last_tally = {};
+    g_last_vcfg = {};
+    g_has_vcfg = false;
     const std::string ip = jstr_to_std(env, studio_ip);
     const std::string lbl = jstr_to_std(env, label);
     g_ti = lv_tally_intercom_create_camera(ip.c_str(), uint16_t(std::clamp(int(studio_port), 1, 65535)),
@@ -504,6 +510,8 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeTallyConnect(
     if (!g_ti) return JNI_FALSE;
     lv_camera_set_tally_callback(g_ti, on_android_tally, nullptr);
     lv_tally_intercom_set_video_config_sync_callback(g_ti, on_android_video_config_sync, nullptr);
+    // If dedicated Split Intercom is already active, keep Video Studio Tally voice muted!
+    if (g_intercom) lv_intercom_set_state(g_ti, 0, 1, 0.0f, 0.0f);
     return JNI_TRUE;
 }
 
@@ -547,7 +555,7 @@ JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeIntercomDisconnect
 }
 
 JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeForceKeyframe(JNIEnv*, jclass) {
-    std::lock_guard<std::mutex> lk(g_sender_mu);
+    std::shared_lock<std::shared_mutex> lk(g_sender_mu);
     if (g_sender && g_sender_running.load(std::memory_order_acquire)) {
         lv_sender_force_keyframe(g_sender);
     }
@@ -556,9 +564,37 @@ JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeForceKeyframe(JNIE
 JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeSetSenderBitrateKbps(JNIEnv*, jclass,
                                                                                    jint bitrate_kbps) {
     if (bitrate_kbps <= 0) return;
-    std::lock_guard<std::mutex> lk(g_sender_mu);
+    std::shared_lock<std::shared_mutex> lk(g_sender_mu);
     if (g_sender && g_sender_running.load(std::memory_order_acquire)) {
         lv_sender_set_bitrate(g_sender, uint32_t(std::clamp(int(bitrate_kbps), 250, 150000)));
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeSetSenderCodec(JNIEnv*, jclass, jint codec) {
+    std::shared_lock<std::shared_mutex> lk(g_sender_mu);
+    if (g_sender && g_sender_running.load(std::memory_order_acquire)) {
+        lv_sender_set_codec(g_sender, std::clamp(int(codec), 0, 2));
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeSetSenderFps(JNIEnv*, jclass, jint fps) {
+    std::shared_lock<std::shared_mutex> lk(g_sender_mu);
+    if (g_sender && g_sender_running.load(std::memory_order_acquire)) {
+        lv_sender_set_fps(g_sender, double(std::clamp(int(fps), 15, 120)));
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeSetSenderFecGroup(JNIEnv*, jclass, jint fec_group) {
+    std::shared_lock<std::shared_mutex> lk(g_sender_mu);
+    if (g_sender && g_sender_running.load(std::memory_order_acquire)) {
+        lv_sender_set_fec_group(g_sender, std::max(0, int(fec_group)));
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeSetSenderAdaptive(JNIEnv*, jclass, jboolean enabled) {
+    std::shared_lock<std::shared_mutex> lk(g_sender_mu);
+    if (g_sender && g_sender_running.load(std::memory_order_acquire)) {
+        lv_sender_set_adaptive_quality(g_sender, enabled ? 1 : 0, 35, 85);
     }
 }
 
@@ -630,7 +666,7 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeTallyPollJson(
         has_vc ? "true" : "false", unsigned(vc.assigned_cam_number), tag_esc.c_str(),
         unsigned(rgba), static_cast<unsigned long long>(vc.config_revision),
         unsigned(vc.resolution_preset), unsigned(vc.target_fps), unsigned(vc.codec),
-        unsigned(vc.bitrate_kbps), unsigned(vc.video_delay_ms ? vc.video_delay_ms : 33),
+        unsigned(vc.bitrate_kbps), unsigned(vc.video_delay_ms),
         vc.fixed_delay_mode ? "true" : "false", unsigned(vc.camera_lens));
     return env->NewStringUTF(buf);
 }

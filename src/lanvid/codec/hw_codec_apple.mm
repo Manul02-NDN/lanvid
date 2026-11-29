@@ -434,64 +434,69 @@ public:
         const auto nalus = annexb_scan_nalus(data, size, codec_);
         if (nalus.empty()) return false;
 
-        std::vector<const uint8_t*> ps_ptrs;
-        std::vector<size_t> ps_sizes;
-        std::vector<uint8_t> avcc_payload;
-        avcc_payload.reserve(size + 32);
+        ps_ptrs_.clear();
+        ps_sizes_.clear();
+        avcc_payload_.clear();
+        if (avcc_payload_.capacity() < size + 32) avcc_payload_.reserve(size + 32);
 
         for (const auto& n : nalus) {
             if (annexb_is_param_set(codec_, n.nal_type)) {
-                ps_ptrs.push_back(n.payload);
-                ps_sizes.push_back(n.payload_size);
+                ps_ptrs_.push_back(n.payload);
+                ps_sizes_.push_back(n.payload_size);
             } else {
                 const uint32_t len = uint32_t(n.payload_size);
-                avcc_payload.push_back(uint8_t((len >> 24) & 0xFF));
-                avcc_payload.push_back(uint8_t((len >> 16) & 0xFF));
-                avcc_payload.push_back(uint8_t((len >> 8) & 0xFF));
-                avcc_payload.push_back(uint8_t(len & 0xFF));
-                avcc_payload.insert(avcc_payload.end(), n.payload, n.payload + n.payload_size);
+                avcc_payload_.push_back(uint8_t((len >> 24) & 0xFF));
+                avcc_payload_.push_back(uint8_t((len >> 16) & 0xFF));
+                avcc_payload_.push_back(uint8_t((len >> 8) & 0xFF));
+                avcc_payload_.push_back(uint8_t(len & 0xFF));
+                avcc_payload_.insert(avcc_payload_.end(), n.payload, n.payload + n.payload_size);
             }
         }
 
-        if (!ps_ptrs.empty()) {
+        if (!ps_ptrs_.empty()) {
             CMFormatDescriptionRef new_fmt = nullptr;
             OSStatus st = noErr;
             if (codec_ == VideoCodecId::kH264) {
                 st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                    kCFAllocatorDefault, ps_ptrs.size(), ps_ptrs.data(), ps_sizes.data(), 4, &new_fmt);
+                    kCFAllocatorDefault, ps_ptrs_.size(), ps_ptrs_.data(), ps_sizes_.data(), 4, &new_fmt);
             } else {
                 st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                    kCFAllocatorDefault, ps_ptrs.size(), ps_ptrs.data(), ps_sizes.data(), 4, nullptr,
+                    kCFAllocatorDefault, ps_ptrs_.size(), ps_ptrs_.data(), ps_sizes_.data(), 4, nullptr,
                     &new_fmt);
             }
             if (st == noErr && new_fmt) {
                 if (!fmt_desc_ || !CMFormatDescriptionEqual(fmt_desc_, new_fmt)) {
-                    reset();
-                    fmt_desc_ = new_fmt;
-                    create_session();
+                    if (session_ && VTDecompressionSessionCanAcceptFormatDescription(session_, new_fmt)) {
+                        if (fmt_desc_) CFRelease(fmt_desc_);
+                        fmt_desc_ = new_fmt;
+                    } else {
+                        reset();
+                        fmt_desc_ = new_fmt;
+                        create_session();
+                    }
                 } else {
                     CFRelease(new_fmt);
                 }
             }
         }
 
-        if (!session_ || !fmt_desc_ || avcc_payload.empty()) return false;
+        if (!session_ || !fmt_desc_ || avcc_payload_.empty()) return false;
 
         CMBlockBufferRef bb = nullptr;
-        if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, avcc_payload.size(),
-                                               kCFAllocatorDefault, nullptr, 0, avcc_payload.size(),
+        if (CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, avcc_payload_.size(),
+                                               kCFAllocatorDefault, nullptr, 0, avcc_payload_.size(),
                                                0, &bb) != kCMBlockBufferNoErr ||
             !bb) {
             return false;
         }
-        if (CMBlockBufferReplaceDataBytes(avcc_payload.data(), bb, 0, avcc_payload.size()) !=
+        if (CMBlockBufferReplaceDataBytes(avcc_payload_.data(), bb, 0, avcc_payload_.size()) !=
             kCMBlockBufferNoErr) {
             CFRelease(bb);
             return false;
         }
 
         CMSampleBufferRef sbuf = nullptr;
-        const size_t sample_sz = avcc_payload.size();
+        const size_t sample_sz = avcc_payload_.size();
         OSStatus st = CMSampleBufferCreateReady(kCFAllocatorDefault, bb, fmt_desc_, 1, 0, nullptr, 1,
                                                 &sample_sz, &sbuf);
         CFRelease(bb);
@@ -503,9 +508,23 @@ public:
             got_frame_ = false;
         }
         VTDecodeInfoFlags info = 0;
-        // Synchronous zero-latency decode (flags = 0 waits until callback finishes on this call!)
+        // Synchronous zero-latency decode (flags = 0 waits until callback finishes on this call).
         st = VTDecompressionSessionDecodeFrame(session_, sbuf, 0, nullptr, &info);
         CFRelease(sbuf);
+        // If the sender's SPS omitted max_num_reorder_frames=0, VideoToolbox may hold the frame
+        // inside its DPB while returning noErr; flush delayed frames so we deliver immediately
+        // instead of failing decode() and looping on reset() + PLI!
+        if (st == noErr) {
+            bool got = false;
+            {
+                std::lock_guard<std::mutex> lk(out_mu_);
+                got = got_frame_;
+            }
+            if (!got) {
+                (void)VTDecompressionSessionFinishDelayedFrames(session_);
+                (void)VTDecompressionSessionWaitForAsynchronousFrames(session_);
+            }
+        }
         std::lock_guard<std::mutex> lk(out_mu_);
         current_out_ = nullptr;
         return st == noErr && got_frame_;
@@ -529,10 +548,20 @@ public:
 
     VideoCodecId codec_id() const override { return codec_; }
     std::string backend_name() const override { return backend_name_; }
-    bool is_hardware() const override { return true; }
+    bool is_hardware() const override { return is_hardware_; }
 
 private:
     bool create_session() {
+        CFMutableDictionaryRef dec_spec = nullptr;
+#if !TARGET_OS_IPHONE
+        dec_spec = CFDictionaryCreateMutable(
+            kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (dec_spec) {
+            CFDictionarySetValue(dec_spec,
+                                 kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+                                 kCFBooleanTrue);
+        }
+#endif
         CFMutableDictionaryRef dst_attrs = CFDictionaryCreateMutable(
             kCFAllocatorDefault, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         const int32_t pf = int32_t(kCVPixelFormatType_32BGRA);
@@ -550,11 +579,26 @@ private:
         cb.decompressionOutputCallback = &VtVideoDecoder::decode_callback;
         cb.decompressionOutputRefCon = this;
 
-        OSStatus st = VTDecompressionSessionCreate(kCFAllocatorDefault, fmt_desc_, nullptr, dst_attrs,
+        OSStatus st = VTDecompressionSessionCreate(kCFAllocatorDefault, fmt_desc_, dec_spec, dst_attrs,
                                                    &cb, &session_);
+        if (dec_spec) CFRelease(dec_spec);
         CFRelease(dst_attrs);
         if (st == noErr && session_ != nullptr) {
             VTSessionSetProperty(session_, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+            is_hardware_ = true;
+#if !TARGET_OS_IPHONE
+            CFBooleanRef using_hw = nullptr;
+            if (VTSessionCopyProperty(session_,
+                                      kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                                      kCFAllocatorDefault, &using_hw) == noErr &&
+                using_hw != nullptr) {
+                is_hardware_ = CFBooleanGetValue(using_hw);
+                CFRelease(using_hw);
+            }
+#endif
+            backend_name_ = std::string("VideoToolbox ") +
+                            (codec_ == VideoCodecId::kH265 ? "HEVC" : "H264") +
+                            (is_hardware_ ? " (HW)" : " (SW)");
             return true;
         }
         return false;
@@ -625,6 +669,10 @@ private:
     CMFormatDescriptionRef fmt_desc_ = nullptr;
     VTDecompressionSessionRef session_ = nullptr;
     std::string backend_name_;
+    bool is_hardware_ = true;
+    std::vector<const uint8_t*> ps_ptrs_;
+    std::vector<size_t> ps_sizes_;
+    std::vector<uint8_t> avcc_payload_;
     std::mutex out_mu_;
     Image* current_out_ = nullptr;
     bool got_frame_ = false;

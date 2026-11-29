@@ -131,10 +131,11 @@ std::string wide_to_utf8(const wchar_t* w) {
 bool is_virtual_win_desc(const std::string& friendly, const std::string& desc) {
     const std::string combined = to_lower_ascii(friendly + " " + desc);
     static const char* kVirtKeys[] = {
-        "virtual", "vmware", "virtualbox", "hyper-v", "vethernet", "tap-windows",
+        "virtual", "vmware", "virtualbox", "vbox", "hyper-v", "vethernet", "tap-windows",
         "wintun", "wireguard", "tailscale", "zerotier", "openvpn", "hamachi",
-        "radmin", "bluetooth", "npcap loopback", "km-test", "teredo", "isatap",
-        "6to4", "miniport", "wsl", "docker", "nordlynx", "protonvpn", "mullvad"
+        "radmin", "bluetooth", "npcap", "loopback", "km-test", "teredo", "isatap",
+        "6to4", "miniport", "wsl", "docker", "nordlynx", "protonvpn", "mullvad",
+        "cloudflare", "warp", "parsec"
     };
     for (const char* k : kVirtKeys) {
         if (combined.find(k) != std::string::npos) return true;
@@ -204,7 +205,9 @@ bool linux_is_virtual(const std::string& ifname) {
     static const char* kPrefixes[] = {
         "lo", "docker", "veth", "br-", "virbr", "tun", "tap", "wg",
         "tailscale", "zt", "dummy", "rmnet", "ccmni", "p2p", "ip6tnl",
-        "sit", "gre", "vxlan", "cni", "flannel", "cali", "lxc"
+        "sit", "gre", "vxlan", "cni", "flannel", "cali", "lxc",
+        "vboxnet", "vmnet", "podman", "incus", "lxd", "cilium", "kube",
+        "nordlynx", "mullvad", "utun", "waydroid"
     };
     for (const char* p : kPrefixes) {
         if (ifname.rfind(p, 0) == 0) return true;
@@ -423,7 +426,9 @@ std::vector<NetworkInterfaceInfo> enumerate_network_interfaces(bool include_disc
             name.rfind("utun", 0) == 0 || name.rfind("awdl", 0) == 0 || name.rfind("llw", 0) == 0 ||
             name.rfind("ipsec", 0) == 0 || name.rfind("pdp_ip", 0) == 0 || name.rfind("bridge", 0) == 0 ||
             name.rfind("anpi", 0) == 0 || name.rfind("ap", 0) == 0 || name.rfind("gif", 0) == 0 ||
-            name.rfind("stf", 0) == 0 || name.rfind("XHC", 0) == 0;
+            name.rfind("stf", 0) == 0 || name.rfind("XHC", 0) == 0 || name.rfind("vmenet", 0) == 0 ||
+            name.rfind("feth", 0) == 0 || name.rfind("vmnet", 0) == 0 || name.rfind("vboxnet", 0) == 0 ||
+            name.rfind("tailscale", 0) == 0;
         auto sc_it = sc_map.find(name);
         if (sc_it != sc_map.end()) {
             info.type = sc_it->second.type;

@@ -84,8 +84,8 @@ data class ProCameraState(
     val codec: String = "H.265",
     val tenBit: Boolean = false,
     val cbrMode: Boolean = true,
-    val bitrateMbps: Float = 35f,
-    val gopMode: String = "1.0s",
+    val bitrateMbps: Float = 20f,
+    val gopMode: String = "2.0s",
     val colorProfile: String = "Rec.709",
     val lutEnabled: Boolean = false,
     // Duplex Intercom (independent of video streaming!)

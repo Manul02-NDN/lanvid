@@ -228,6 +228,9 @@ bool UdpSocket::set_qos_class(QosTrafficClass cls) const {
         case QosTrafficClass::kBestEffort:
         default:
             ok = set_tos(0);
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
+            desired_svc = NET_SERVICE_TYPE_BE;
+#endif
             break;
     }
 #if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE)
@@ -333,8 +336,10 @@ int UdpSocket::send_batch(const DatagramView* msgs, int count, const Endpoint& d
 
 #if defined(__linux__)
     constexpr int kMaxStack = 64;
+    constexpr int kMaxBackoffUs = 1200;
     int total_sent = 0;
     int off = 0;
+    int backoff_us = 0;
     while (off < count) {
         const int batch = std::min(count - off, kMaxStack);
         mmsghdr hdrs[kMaxStack]{};
@@ -348,27 +353,50 @@ int UdpSocket::send_batch(const DatagramView* msgs, int count, const Endpoint& d
             hdrs[i].msg_hdr.msg_iovlen = 1;
         }
         const int sent = ::sendmmsg(fd_, hdrs, unsigned(batch), 0);
-        if (sent <= 0) break;
-        total_sent += sent;
-        off += sent;
+        if (sent > 0) {
+            total_sent += sent;
+            off += sent;
+            continue;
+        }
+        if (sent < 0 && errno == EINTR) continue;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) &&
+            backoff_us < kMaxBackoffUs) {
+            constexpr int kStepUs = 150;
+            ::usleep(useconds_t(kStepUs));
+            backoff_us += kStepUs;
+            continue;
+        }
+        break;
     }
     return total_sent;
 #else
+    // Bound total ENOBUFS backoff across the whole batch to <= 1.5 ms so a saturated Wi-Fi TX ring
+    // never stalls the camera capture/encode queue for tens of milliseconds; let FEC/AIMD absorb it.
+    constexpr int kMaxBatchBackoffUs = 1500;
     int sent = 0;
+    int batch_backoff_us = 0;
     for (int i = 0; i < count; ++i) {
-        for (int attempt = 0; attempt < 5; ++attempt) {
+        bool pkt_ok = false;
+        for (int attempt = 0; attempt < 3; ++attempt) {
             const ssize_t n = ::sendto(fd_, msgs[i].data, msgs[i].len, 0,
                                        reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
             if (n == ssize_t(msgs[i].len)) {
                 ++sent;
+                pkt_ok = true;
                 break;
             }
             if (n < 0 && errno == EINTR) continue;
-            if (n < 0 && (errno == ENOBUFS || errno == EAGAIN || errno == EWOULDBLOCK) && attempt < 4) {
-                ::usleep(useconds_t(120 * (attempt + 1)));
+            if (n < 0 && (errno == ENOBUFS || errno == EAGAIN || errno == EWOULDBLOCK) &&
+                attempt < 2 && batch_backoff_us < kMaxBatchBackoffUs) {
+                const int wait_us = 150 * (attempt + 1);
+                ::usleep(useconds_t(wait_us));
+                batch_backoff_us += wait_us;
                 continue;
             }
             break;
+        }
+        if (!pkt_ok && batch_backoff_us >= kMaxBatchBackoffUs) {
+            break;  // Wi-Fi TX queue is still full — abort remaining burst immediately
         }
     }
     return sent;

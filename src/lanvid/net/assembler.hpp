@@ -138,6 +138,9 @@ public:
 
     void poll(uint64_t now_us);
     void flush(uint64_t now_us);
+    // Resets frame ordering, sequence tracker, and async decoder queue on sender restart/reconnect
+    // so a sender restarting frame_id from 0 is never dropped as late packets.
+    void reset_stream_state();
 
     AssemblerStats stats() const {
         std::lock_guard<std::mutex> lk(stats_mu_);
@@ -257,8 +260,19 @@ private:
     void set_backend(const std::string& name, bool hw);
     void trigger_pli(uint32_t failed_frame_id, uint64_t now_us, bool immediate);
     void conceal_strip(Image& dst, int y0, int y1) const;
+    struct ActiveSlots {
+        std::array<size_t, kNumSlots> data{};
+        size_t count = 0;
+        const size_t* begin() const { return data.data(); }
+        const size_t* end() const { return data.data() + count; }
+        size_t size() const { return count; }
+        bool empty() const { return count == 0; }
+        size_t operator[](size_t i) const { return data[i]; }
+        size_t back() const { return data[count - 1]; }
+    };
+
     void try_finalize_ready(uint64_t now_us);
-    std::vector<size_t> active_slots_sorted() const;
+    ActiveSlots active_slots_sorted() const;
 
     AssemblerConfig cfg_;
     std::atomic<uint64_t> frame_timeout_us_{25000};
@@ -299,6 +313,7 @@ private:
     std::deque<InterJob> vdec_q_;
     bool vdec_busy_ = false;
     bool vdec_stop_ = false;
+    bool vdec_reset_pending_ = false;
     bool vdec_need_key_ = true;                // worker: fresh / failed decoder waits for an IDR
     Image vdec_frame_;                         // worker-owned output image
     std::atomic<bool> vdec_error_{false};      // worker -> ingest thread: decode failed, request IDR
@@ -308,6 +323,8 @@ private:
     uint64_t vdec_ok_seen_ = 0, vdec_fail_seen_ = 0, vdec_skipped_seen_ = 0;
     bool has_submitted_inter_ = false;         // ingest thread: frame-gap tracking in async mode
     uint32_t last_submitted_fid_ = 0;
+    bool has_submitted_idr_ = false;
+    uint32_t last_submitted_idr_fid_ = 0;
     std::atomic<bool> awaiting_idr_{false};
     bool has_decoded_inter_frame_ = false;
     uint32_t last_decoded_inter_fid_ = 0;

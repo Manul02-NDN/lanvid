@@ -5,8 +5,11 @@
 #include "common/cpu_features.hpp"
 
 #if defined(_M_X64) || defined(__x86_64__)
-#define NET_CRC_HW 1
+#define NET_CRC_HW_X86 1
 #include <nmmintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#define NET_CRC_HW_ARM64 1
+#include <arm_acle.h>
 #endif
 
 namespace NET_COMMON_NS {
@@ -38,7 +41,7 @@ const CrcTables& sw_tables() {
     return tbl;
 }
 
-#if NET_CRC_HW
+#if defined(NET_CRC_HW_X86)
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((target("sse4.2")))
 #endif
@@ -56,6 +59,28 @@ uint32_t crc32c_hw(uint32_t prev_crc, const uint8_t* data, size_t len) {
         c32 = _mm_crc32_u8(c32, *data++);
     }
     return ~c32;
+}
+#elif defined(NET_CRC_HW_ARM64)
+uint32_t crc32c_hw_arm64(uint32_t prev_crc, const uint8_t* data, size_t len) {
+    uint32_t crc = ~prev_crc;
+    while (len >= 8) {
+        uint64_t w;
+        std::memcpy(&w, data, 8);
+        crc = __crc32cd(crc, w);
+        data += 8;
+        len -= 8;
+    }
+    if (len >= 4) {
+        uint32_t w;
+        std::memcpy(&w, data, 4);
+        crc = __crc32cw(crc, w);
+        data += 4;
+        len -= 4;
+    }
+    while (len--) {
+        crc = __crc32cb(crc, *data++);
+    }
+    return ~crc;
 }
 #endif
 
@@ -80,8 +105,10 @@ uint32_t crc32c_update_sw(uint32_t prev_crc, const uint8_t* data, size_t len) {
 }
 
 uint32_t crc32c_update(uint32_t prev_crc, const uint8_t* data, size_t len) {
-#if NET_CRC_HW
+#if defined(NET_CRC_HW_X86)
     if (cpu_has_sse42() && simd_enabled()) return crc32c_hw(prev_crc, data, len);
+#elif defined(NET_CRC_HW_ARM64)
+    if (simd_enabled()) return crc32c_hw_arm64(prev_crc, data, len);
 #endif
     return crc32c_update_sw(prev_crc, data, len);
 }

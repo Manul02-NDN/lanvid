@@ -10,9 +10,12 @@ import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.media.projection.MediaProjectionManager
 import android.os.BatteryManager
 import android.os.Build
@@ -58,6 +61,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.lanvid.app.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -191,6 +195,11 @@ fun BroadcastScreen(
                 Lifecycle.Event.ON_RESUME -> {
                     isAppResumed = true
                     discovery.start()
+                    scope.launch(Dispatchers.IO) {
+                        if (LanVidNative.senderStats().running) {
+                            LanVidNative.nativeForceKeyframe()
+                        }
+                    }
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     isAppResumed = false
@@ -267,7 +276,19 @@ fun BroadcastScreen(
         toastSeq++
     }
 
-    fun pushLocalConfigSync(nextUi: HudUiState, nextPro: ProCameraState) {
+    var configSyncJob by remember { mutableStateOf<Job?>(null) }
+
+    // Suspend active Wi-Fi discovery (UDP broadcast bursts, mDNS, MulticastLock) while live video
+    // is streaming so Pixel's Wi-Fi radio has zero periodic scan spikes — matches iPhone behavior!
+    LaunchedEffect(ui.senderActive, isAppResumed) {
+        if (ui.senderActive) {
+            discovery.pauseForStreaming()
+        } else if (isAppResumed) {
+            discovery.resumeAfterStreaming()
+        }
+    }
+
+    fun pushLocalConfigSync(nextUi: HudUiState, nextPro: ProCameraState, immediate: Boolean = false) {
         if (!nextUi.senderActive && !nextPro.intercomActive) return
         val resIdx = when (nextUi.resolution) {
             ResolutionPreset.HD_720 -> 1
@@ -275,7 +296,9 @@ fun BroadcastScreen(
             ResolutionPreset.UHD_4K -> 3
         }
         val fpsInt = nextPro.fps.toIntOrNull() ?: 60
-        scope.launch(Dispatchers.IO) {
+        configSyncJob?.cancel()
+        configSyncJob = scope.launch(Dispatchers.IO) {
+            if (!immediate) delay(150L)
             LanVidNative.nativeSendVideoConfigSync(
                 camNum = nextPro.assignedCamNumber,
                 camTag = nextPro.badgeDisplayText,
@@ -414,11 +437,12 @@ fun BroadcastScreen(
             }
             tallyControlConnected = connected
             if (!connected) return@LaunchedEffect
+            proState = proState.copy(lastSyncRev = 0L)
             // Push camera's persisted static delay & video profile to Studio/OBS immediately on connect
-            pushLocalConfigSync(ui, proState)
+            pushLocalConfigSync(ui, proState, immediate = true)
             launch {
                 delay(450L)
-                pushLocalConfigSync(ui, proState)
+                pushLocalConfigSync(ui, proState, immediate = true)
             }
             try {
                 while (true) delay(1000L)
@@ -495,17 +519,19 @@ fun BroadcastScreen(
                     val synced = obj.optBoolean("configSynced", false)
                     val prevSyncRev = proState.lastSyncRev
                     val remoteSyncArrived = synced && syncRev > prevSyncRev
-                    val delayMs = if (remoteSyncArrived) {
-                        obj.optInt("syncDelayMs", proState.syncedDelayMs).coerceIn(5, 500)
+                    val syncDelayRaw = obj.optInt("syncDelayMs", 0)
+                    val hasValidRemoteDelay = remoteSyncArrived && syncDelayRaw >= 5
+                    val delayMs = if (hasValidRemoteDelay) {
+                        syncDelayRaw.coerceIn(5, 500)
                     } else {
                         proState.syncedDelayMs
                     }
-                    val fixedDelay = if (remoteSyncArrived) {
+                    val fixedDelay = if (hasValidRemoteDelay) {
                         obj.optBoolean("syncFixedDelay", proState.syncedFixedDelay)
                     } else {
                         proState.syncedFixedDelay
                     }
-                    if (remoteSyncArrived) {
+                    if (hasValidRemoteDelay) {
                         prefs.edit()
                             .putInt("playoutDelayMs", delayMs)
                             .putBoolean("playoutFixedDelay", fixedDelay)
@@ -535,73 +561,62 @@ fun BroadcastScreen(
                         val syncFps = obj.optInt("syncFps", 0)
                         val syncLens = obj.optInt("syncLens", -1)
 
-                        val targetRes = when (syncRes) {
-                            0, 1 -> ResolutionPreset.HD_720
-                            2 -> ResolutionPreset.FHD_1080
-                            3 -> ResolutionPreset.UHD_4K
-                            else -> ui.resolution
-                        }
-                        val targetCodec = when (syncCodec) {
-                            0 -> VideoCodecOption.DCT
-                            1 -> VideoCodecOption.H264
-                            2 -> VideoCodecOption.H265
-                            else -> ui.codec
-                        }
-                        val targetBitrateMbps = if (syncBitrateKbps >= 1000) {
-                            (syncBitrateKbps / 1000.0).coerceIn(1.0, 150.0)
-                        } else ui.bitrateMbps
-                        val targetSource = if (syncLens == 3) CaptureSource.FRONT_CAM
-                        else if (syncLens in 0..2 && ui.source == CaptureSource.FRONT_CAM) CaptureSource.BACK_CAM
-                        else ui.source
-
-                        val prevFps = proState.fps.toIntOrNull() ?: 60
-                        val targetFps = if (syncFps >= 15) syncFps else prevFps
-
-                        val onlyBitrateChanged = (targetRes == ui.resolution &&
-                            targetCodec == ui.codec &&
-                            targetFps == prevFps &&
-                            targetSource == ui.source &&
-                            targetBitrateMbps != ui.bitrateMbps)
-
-                        val needRestartSender = (targetRes != ui.resolution || targetCodec != ui.codec || targetFps != prevFps)
-                        ui = ui.copy(
-                            resolution = targetRes,
-                            codec = targetCodec,
-                            bitrateMbps = targetBitrateMbps,
-                            source = targetSource
-                        )
-                        proState = proState.copy(
-                            resolution = when (targetRes) {
-                                ResolutionPreset.UHD_4K -> "4K UHD"
-                                ResolutionPreset.FHD_1080 -> "1080p"
-                                ResolutionPreset.HD_720 -> "720p"
-                            },
-                            codec = when (targetCodec) {
-                                VideoCodecOption.H265 -> "H.265"
-                                VideoCodecOption.H264 -> "H.264"
-                                VideoCodecOption.DCT -> "DCT"
-                            },
-                            bitrateMbps = targetBitrateMbps.toFloat(),
-                            fps = targetFps.toString(),
-                            lens = if (syncLens == 3) "Front" else if (syncLens == 1) "0.5x" else if (syncLens == 2) "2x" else "1x"
-                        )
-                        if (onlyBitrateChanged && ui.senderActive) {
-                            withContext(Dispatchers.IO) {
-                                LanVidNative.nativeSetSenderBitrateKbps((targetBitrateMbps * 1000).toInt())
+                        // Only apply video encoder/resolution/codec/lens fields when Studio sent a
+                        // full video config (syncFps >= 15 && syncBitrateKbps >= 1000). Partial
+                        // badge/delay sync packets leave zeros and must NEVER downgrade Pixel to 720p DCT!
+                        if (syncFps >= 15 && syncBitrateKbps >= 1000) {
+                            val targetRes = when (syncRes) {
+                                0, 1 -> ResolutionPreset.HD_720
+                                2 -> ResolutionPreset.FHD_1080
+                                3 -> ResolutionPreset.UHD_4K
+                                else -> ui.resolution
                             }
-                        } else if (needRestartSender && ui.senderActive) {
-                            val encW = targetRes.width
-                            val encH = targetRes.height
-                            val snapExtras = ui.extraVideoDestinations
-                            val snapIp = ui.destIp
-                            val snapPort = ui.destPort
-                            withContext(Dispatchers.IO) {
-                                LanVidNative.nativeStartSender(
-                                    snapIp, snapPort, encW, encH, targetFps,
-                                    ui.quality, ui.fecGroup, ui.adaptive, targetCodec.id,
-                                    (targetBitrateMbps * 1000).toInt()
-                                )
-                                applyExtraDestinationsToNative(snapExtras, snapIp, snapPort)
+                            val targetCodec = when (syncCodec) {
+                                0 -> VideoCodecOption.DCT
+                                1 -> VideoCodecOption.H264
+                                2 -> VideoCodecOption.H265
+                                else -> ui.codec
+                            }
+                            val targetBitrateMbps = (syncBitrateKbps / 1000.0).coerceIn(1.0, 150.0)
+                            val targetSource = if (syncLens == 3) CaptureSource.FRONT_CAM
+                            else if (syncLens in 0..2 && ui.source == CaptureSource.FRONT_CAM) CaptureSource.BACK_CAM
+                            else ui.source
+
+                            val prevFps = proState.fps.toIntOrNull() ?: 60
+                            val targetFps = syncFps.coerceIn(15, 120)
+                            val codecChanged = (targetCodec != ui.codec)
+                            val fpsChanged = (targetFps != prevFps)
+                            val bitrateChanged = (targetBitrateMbps != ui.bitrateMbps)
+
+                            ui = ui.copy(
+                                resolution = targetRes,
+                                codec = targetCodec,
+                                bitrateMbps = targetBitrateMbps,
+                                source = targetSource
+                            )
+                            proState = proState.copy(
+                                resolution = when (targetRes) {
+                                    ResolutionPreset.UHD_4K -> "4K UHD"
+                                    ResolutionPreset.FHD_1080 -> "1080p"
+                                    ResolutionPreset.HD_720 -> "720p"
+                                },
+                                codec = when (targetCodec) {
+                                    VideoCodecOption.H265 -> "H.265"
+                                    VideoCodecOption.H264 -> "H.264"
+                                    VideoCodecOption.DCT -> "DCT"
+                                },
+                                bitrateMbps = targetBitrateMbps.toFloat(),
+                                fps = targetFps.toString(),
+                                lens = if (syncLens == 3) "Front" else if (syncLens == 1) "0.5x" else if (syncLens == 2) "2x" else "1x"
+                            )
+                            if (ui.senderActive) {
+                                // Zero-disconnect live reconfiguration on the exact same UDP socket!
+                                withContext(Dispatchers.IO) {
+                                    if (codecChanged) LanVidNative.nativeSetSenderCodec(targetCodec.id)
+                                    if (fpsChanged) LanVidNative.nativeSetSenderFps(targetFps)
+                                    if (bitrateChanged) LanVidNative.nativeSetSenderBitrateKbps((targetBitrateMbps * 1000).toInt())
+                                    if (codecChanged || fpsChanged) LanVidNative.nativeForceKeyframe()
+                                }
                             }
                         }
                     }
@@ -619,6 +634,10 @@ fun BroadcastScreen(
         withContext(Dispatchers.IO) {
             LanVidNative.nativeIntercomSetState(proState.pttHeld || proState.latchTalk, proState.ifbMuted, proState.ifbGain, 0f)
         }
+        val audioMgr = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val prevAudioMode = audioMgr?.mode ?: AudioManager.MODE_NORMAL
+        runCatching { audioMgr?.mode = AudioManager.MODE_IN_COMMUNICATION }
+
         val sr = 48000
         val framesPerChunk = 240 // 5 ms
         val trackBuf = AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
@@ -641,6 +660,7 @@ fun BroadcastScreen(
                     )
                     .setBufferSizeInBytes(trackBuf)
                     .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                     .build()
             }.getOrNull()?.takeIf { it.state == AudioTrack.STATE_INITIALIZED }?.also {
                 runCatching { it.play() }
@@ -650,6 +670,8 @@ fun BroadcastScreen(
         val hasMicPerm = context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val recBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT)
             .coerceAtLeast(framesPerChunk * 4 * 4)
+        var aec: AcousticEchoCanceler? = null
+        var ns: NoiseSuppressor? = null
         val recorder = if (hasMicPerm) {
             withContext(Dispatchers.IO) {
                 runCatching {
@@ -664,13 +686,24 @@ fun BroadcastScreen(
                         )
                         .setBufferSizeInBytes(recBuf)
                         .build()
-                }.getOrNull()?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }?.also {
-                    runCatching { it.startRecording() }
+                }.getOrNull()?.takeIf { it.state == AudioRecord.STATE_INITIALIZED }?.also { rec ->
+                    if (AcousticEchoCanceler.isAvailable()) {
+                        aec = runCatching {
+                            AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
+                        }.getOrNull()
+                    }
+                    if (NoiseSuppressor.isAvailable()) {
+                        ns = runCatching {
+                            NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true }
+                        }.getOrNull()
+                    }
+                    runCatching { rec.startRecording() }
                 }
             }
         } else null
 
         val rxJob = launch(Dispatchers.IO) {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
             val rxPcm = FloatArray(framesPerChunk)
             while (isActive) {
                 val got = LanVidNative.nativeIntercomPullRx(rxPcm, framesPerChunk)
@@ -683,6 +716,7 @@ fun BroadcastScreen(
         }
         val txJob = launch(Dispatchers.IO) {
             if (recorder == null) return@launch
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
             val txPcm = FloatArray(framesPerChunk)
             while (isActive) {
                 val read = recorder.read(txPcm, 0, framesPerChunk, AudioRecord.READ_BLOCKING)
@@ -699,10 +733,13 @@ fun BroadcastScreen(
             rxJob.cancel()
             txJob.cancel()
             withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { aec?.release() }
+                runCatching { ns?.release() }
                 runCatching { recorder?.stop() }
                 runCatching { recorder?.release() }
                 runCatching { track?.stop() }
                 runCatching { track?.release() }
+                runCatching { audioMgr?.mode = prevAudioMode }
                 LanVidNative.nativeIntercomSetState(false, true, 0f, 0f)
             }
         }
@@ -1560,18 +1597,18 @@ fun BroadcastScreen(
                                 ui = nextUi
                                 pushLocalConfigSync(nextUi, next)
                                 if (nextUi.senderActive) {
-                                    val needRestart = (nextRes != prevUi.resolution || nextCodec != prevUi.codec || next.fps != prevFps)
+                                    // Zero-disconnect live encoder update on the exact same UDP socket!
+                                    val codecChanged = (nextCodec != prevUi.codec)
+                                    val fpsChanged = (next.fps != prevFps)
+                                    val brChanged = (nextMbps != prevUi.bitrateMbps)
+                                    val resChanged = (nextRes != prevUi.resolution)
                                     val fpsVal = next.fps.toIntOrNull() ?: 60
-                                    scope.launch(Dispatchers.IO) {
-                                        if (needRestart) {
-                                            LanVidNative.nativeStartSender(
-                                                nextUi.destIp, nextUi.destPort, nextRes.width, nextRes.height,
-                                                fpsVal, nextUi.quality, nextUi.fecGroup, nextUi.adaptive,
-                                                nextCodec.id, (nextMbps * 1000).toInt()
-                                            )
-                                            applyExtraDestinationsToNative(nextUi.extraVideoDestinations, nextUi.destIp, nextUi.destPort)
-                                        } else if (nextMbps != prevUi.bitrateMbps) {
-                                            LanVidNative.nativeSetSenderBitrateKbps((nextMbps * 1000).toInt())
+                                    if (codecChanged || fpsChanged || brChanged || resChanged) {
+                                        scope.launch(Dispatchers.IO) {
+                                            if (codecChanged) LanVidNative.nativeSetSenderCodec(nextCodec.id)
+                                            if (fpsChanged) LanVidNative.nativeSetSenderFps(fpsVal)
+                                            if (brChanged) LanVidNative.nativeSetSenderBitrateKbps((nextMbps * 1000).toInt())
+                                            if (codecChanged || fpsChanged || resChanged) LanVidNative.nativeForceKeyframe()
                                         }
                                     }
                                 }
@@ -1630,10 +1667,11 @@ fun BroadcastScreen(
                             },
                             onUpdate = { next ->
                                 val prevUi = ui
-                                if (next.destIp != ui.destIp || next.destPort != ui.destPort || next.destTallyPort != ui.destTallyPort ||
-                                    next.extraVideoDestinations != ui.extraVideoDestinations ||
-                                    next.useSeparateIntercom != ui.useSeparateIntercom ||
-                                    next.intercomIp != ui.intercomIp || next.intercomPort != ui.intercomPort) {
+                                val endpointChanged = (next.destIp.trim() != prevUi.destIp.trim() || next.destPort != prevUi.destPort)
+                                if (endpointChanged || next.destTallyPort != prevUi.destTallyPort ||
+                                    next.extraVideoDestinations != prevUi.extraVideoDestinations ||
+                                    next.useSeparateIntercom != prevUi.useSeparateIntercom ||
+                                    next.intercomIp != prevUi.intercomIp || next.intercomPort != prevUi.intercomPort) {
                                     userManuallyPickedIp = true
                                     saveRoutingPrefs(next)
                                 }
@@ -1654,20 +1692,30 @@ fun BroadcastScreen(
                                     )
                                     proState = syncedPro
                                     pushLocalConfigSync(next, syncedPro)
-                                    if (next.senderActive) {
-                                        val needRestart = (next.resolution != prevUi.resolution || next.codec != prevUi.codec)
-                                        val fpsVal = syncedPro.fps.toIntOrNull() ?: 60
-                                        scope.launch(Dispatchers.IO) {
-                                            if (needRestart) {
-                                                LanVidNative.nativeStartSender(
-                                                    next.destIp, next.destPort, next.resolution.width, next.resolution.height,
-                                                    fpsVal, next.quality, next.fecGroup, next.adaptive,
-                                                    next.codec.id, (next.bitrateMbps * 1000).toInt()
-                                                )
-                                                applyExtraDestinationsToNative(next.extraVideoDestinations, next.destIp, next.destPort)
-                                            } else if (next.bitrateMbps != prevUi.bitrateMbps) {
-                                                LanVidNative.nativeSetSenderBitrateKbps((next.bitrateMbps * 1000).toInt())
-                                            }
+                                }
+                                if (next.senderActive) {
+                                    val fpsVal = proState.fps.toIntOrNull() ?: 60
+                                    val fecChanged = (next.fecGroup != prevUi.fecGroup)
+                                    val aimdChanged = (next.adaptive != prevUi.adaptive)
+                                    val codecChanged = (next.codec != prevUi.codec)
+                                    val brChanged = (next.bitrateMbps != prevUi.bitrateMbps)
+                                    val resChanged = (next.resolution != prevUi.resolution)
+                                    scope.launch(Dispatchers.IO) {
+                                        if (endpointChanged && next.destIp.isNotBlank()) {
+                                            val encW = cameraStreamer.outputWidth.takeIf { it > 0 } ?: next.resolution.width
+                                            val encH = cameraStreamer.outputHeight.takeIf { it > 0 } ?: next.resolution.height
+                                            LanVidNative.nativeStartSender(
+                                                next.destIp.trim(), next.destPort, encW, encH,
+                                                fpsVal, next.quality, next.fecGroup, next.adaptive,
+                                                next.codec.id, (next.bitrateMbps * 1000).toInt()
+                                            )
+                                            applyExtraDestinationsToNative(next.extraVideoDestinations, next.destIp, next.destPort)
+                                        } else {
+                                            if (codecChanged) LanVidNative.nativeSetSenderCodec(next.codec.id)
+                                            if (brChanged) LanVidNative.nativeSetSenderBitrateKbps((next.bitrateMbps * 1000).toInt())
+                                            if (fecChanged) LanVidNative.nativeSetSenderFecGroup(next.fecGroup)
+                                            if (aimdChanged) LanVidNative.nativeSetSenderAdaptive(next.adaptive)
+                                            if (codecChanged || resChanged) LanVidNative.nativeForceKeyframe()
                                         }
                                     }
                                 }

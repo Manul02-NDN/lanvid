@@ -179,6 +179,8 @@ private:
     std::atomic<double> target_fps_{60.0};
     uint32_t applied_bitrate_kbps_ = 0;
     std::atomic<uint32_t> target_bitrate_kbps_{8000};
+    uint32_t user_max_bitrate_kbps_ = 8000;
+    uint64_t last_pli_idr_us_ = 0;
     std::atomic<bool> force_idr_{false};
     EncodedVideoPacket enc_pkt_;
     mutable std::mutex enc_meta_mu_;

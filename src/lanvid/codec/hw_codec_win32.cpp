@@ -838,8 +838,10 @@ public:
         bitrate_kbps_ = bitrate_kbps;
         if (!codec_api_) return false;
         set_codec_u32(codec_api_.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrate_kbps_ * 1000u);
-        set_codec_u32(codec_api_.Get(), CODECAPI_AVEncCommonMaxBitRate,
-                      uint32_t(uint64_t(bitrate_kbps_) * 2000u));
+        // Cap peak burst to 1.35x mean bitrate (matching iOS/Android Wi-Fi spike suppression).
+        const uint32_t max_bps =
+            uint32_t(std::min<uint64_t>(uint64_t(bitrate_kbps_) * 1350ull, 0xFFFFFFFFull));
+        set_codec_u32(codec_api_.Get(), CODECAPI_AVEncCommonMaxBitRate, max_bps);
         return true;
     }
 
@@ -1006,19 +1008,23 @@ private:
     void configure_codec_api(ICodecAPI* api) {
         if (!api) return;
         set_codec_bool(api, CODECAPI_AVLowLatencyMode, true);
+        // Prefer CBR to prevent 2x scene-cut bitrate bursts from overflowing Wi-Fi AP TX queues;
+        // fall back cleanly to LowDelayVBR / PeakConstrainedVBR on drivers that don't expose CBR.
         VARIANT rc;
         VariantInit(&rc);
         rc.vt = VT_UI4;
-        rc.ulVal = eAVEncCommonRateControlMode_LowDelayVBR;
+        rc.ulVal = eAVEncCommonRateControlMode_CBR;
         if (FAILED(api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc))) {
-            rc.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
+            rc.ulVal = eAVEncCommonRateControlMode_LowDelayVBR;
             if (FAILED(api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc))) {
-                rc.ulVal = eAVEncCommonRateControlMode_CBR;
+                rc.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
                 api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &rc);
             }
         }
         set_codec_u32(api, CODECAPI_AVEncCommonMeanBitRate, bitrate_kbps_ * 1000u);
-        set_codec_u32(api, CODECAPI_AVEncCommonMaxBitRate, uint32_t(uint64_t(bitrate_kbps_) * 2000u));
+        const uint32_t max_bps =
+            uint32_t(std::min<uint64_t>(uint64_t(bitrate_kbps_) * 1350ull, 0xFFFFFFFFull));
+        set_codec_u32(api, CODECAPI_AVEncCommonMaxBitRate, max_bps);
         set_codec_u32(api, CODECAPI_AVEncMPVDefaultBPictureCount, 0u);
         set_codec_u32(api, CODECAPI_AVEncVideoMaxNumRefFrame, 1u);
         set_codec_u32(api, CODECAPI_AVEncMPVGOPSize, keyint_);
@@ -1084,12 +1090,14 @@ private:
         out.is_keyframe = false;
         out.has_codec_config = false;
 
+        const uint64_t cur_frame_idx = frame_index_++;
         const LONGLONG dur_100ns = 10000000LL / LONGLONG(fps_num_);
-        sample->SetSampleTime(LONGLONG(frame_index_) * dur_100ns);
+        sample->SetSampleTime(LONGLONG(cur_frame_idx) * dur_100ns);
         sample->SetSampleDuration(dur_100ns);
-        ++frame_index_;
 
-        const bool want_idr = force_idr_.exchange(false, std::memory_order_acq_rel);
+        // Enforce periodic IDR even on HW MFT drivers that ignore CODECAPI_AVEncMPVGOPSize.
+        const bool want_idr = force_idr_.exchange(false, std::memory_order_acq_rel) ||
+                              (keyint_ > 0 && (cur_frame_idx % uint64_t(keyint_)) == 0);
         if (want_idr && codec_api_) {
             set_codec_u32(codec_api_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1u);
         }
@@ -1242,46 +1250,46 @@ public:
         sample->SetSampleDuration(dur_100ns);
         ++frame_index_;
 
+        bool produced = false;
         if (is_async_) {
             for (int guard = 0; guard < 16 && pending_need_input_ <= 0; ++guard) {
                 ComPtr<IMFMediaEvent> ev;
-                if (FAILED(event_gen_->GetEvent(0, &ev)) || !ev) return false;
+                if (FAILED(event_gen_->GetEvent(0, &ev)) || !ev) return produced;
                 MediaEventType met = MEUnknown;
                 ev->GetType(&met);
-                if (met == MEError) return false;
+                if (met == MEError) return produced;
                 if (met == METransformNeedInput) ++pending_need_input_;
                 else if (met == METransformHaveOutput) {
-                    pull_decoded_frame(output_order, out_image);
+                    if (pull_decoded_frame(output_order, out_image)) produced = true;
                 }
             }
-            if (pending_need_input_ <= 0) return false;
+            if (pending_need_input_ <= 0) return produced;
             --pending_need_input_;
-            if (FAILED(mft_->ProcessInput(in_stream_id_, sample.Get(), 0))) return false;
+            if (FAILED(mft_->ProcessInput(in_stream_id_, sample.Get(), 0))) return produced;
 
             for (int guard = 0; guard < 16; ++guard) {
                 ComPtr<IMFMediaEvent> ev;
-                if (FAILED(event_gen_->GetEvent(0, &ev)) || !ev) return false;
+                if (FAILED(event_gen_->GetEvent(0, &ev)) || !ev) return produced;
                 MediaEventType met = MEUnknown;
                 ev->GetType(&met);
-                if (met == MEError) return false;
+                if (met == MEError) return produced;
                 if (met == METransformHaveOutput) {
                     if (pull_decoded_frame(output_order, out_image)) return true;
                 } else if (met == METransformNeedInput) {
                     ++pending_need_input_;
-                    return false;
+                    return produced;
                 }
             }
-            return false;
+            return produced;
         }
 
         HRESULT hr = mft_->ProcessInput(in_stream_id_, sample.Get(), 0);
         if (hr == MF_E_NOTACCEPTING) {
-            pull_decoded_frame(output_order, out_image);
+            if (pull_decoded_frame(output_order, out_image)) produced = true;
             hr = mft_->ProcessInput(in_stream_id_, sample.Get(), 0);
         }
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) return produced;
 
-        bool produced = false;
         for (int guard = 0; guard < 8; ++guard) {
             const int rc = pull_decoded_frame_status(output_order, out_image);
             if (rc == 1) {
@@ -1303,6 +1311,7 @@ public:
         }
         nv12_to_rgb_.reset();
         pending_need_input_ = 0;
+        frame_index_ = 0;
     }
 
     VideoCodecId codec_id() const override { return codec_; }

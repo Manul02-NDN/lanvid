@@ -81,11 +81,18 @@ void AudioJitterBuffer::push_packet(uint32_t audio_seq_id, const AudioHeader& hd
 
     if (has_seq_) {
         const int32_t gap = frame_diff(audio_seq_id, expected_seq_);
-        if (gap < 0) return;  // late / duplicate audio packet -> ignore
-        if (gap > 0) {
-            packets_lost_.fetch_add(uint64_t(gap), std::memory_order_relaxed);
+        if (gap < -50 && audio_seq_id < 120u) {
+            // Sender restarted its audio sequence counter from 0 (camera reconnect/restart).
+            expected_seq_ = audio_seq_id + 1;
+            prebuffering_ = true;
+        } else if (gap < 0) {
+            return;  // late / duplicate audio packet -> ignore
+        } else {
+            if (gap > 0) {
+                packets_lost_.fetch_add(uint64_t(gap), std::memory_order_relaxed);
+            }
+            expected_seq_ = audio_seq_id + 1;
         }
-        expected_seq_ = audio_seq_id + 1;
     } else {
         has_seq_ = true;
         expected_seq_ = audio_seq_id + 1;

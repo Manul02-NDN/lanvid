@@ -13,6 +13,7 @@ struct CameraLayerPreview: UIViewRepresentable {
     let session: AVCaptureSession
     var connectionPosition: AVCaptureDevice.Position? = nil
     var gestureCallbacks: ViewfinderGestureCallbacks? = nil
+    var onOrientationChanged: (() -> Void)? = nil
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         weak var boundSession: AVCaptureSession?
@@ -153,6 +154,9 @@ struct CameraLayerPreview: UIViewRepresentable {
             }
             if conn.videoOrientation != desired {
                 conn.videoOrientation = desired
+                if let cb = onOrientationChanged {
+                    DispatchQueue.main.async { cb() }
+                }
             }
         }
     }
@@ -424,7 +428,9 @@ struct ViewfinderStageView: View {
                 } else if engine.duoMode == .dualCamPIP, let mc = engine.multiCamSession {
                     pipDualHardware(mc)
                 } else {
-                    CameraLayerPreview(session: engine.singleSession, gestureCallbacks: callbacks)
+                    CameraLayerPreview(session: engine.singleSession, gestureCallbacks: callbacks) {
+                        engine.syncCaptureConnectionOrientation()
+                    }
                 }
 
                 // Cinema rule-of-thirds & crosshair guides

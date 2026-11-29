@@ -23,6 +23,7 @@ UdpSender::UdpSender(const SenderConfig& cfg)
       active_codec_(uint8_t(cfg.codec)),
       target_fps_(cfg.fps > 1.0 ? cfg.fps : 60.0),
       target_bitrate_kbps_(cfg.bitrate_kbps > 0 ? cfg.bitrate_kbps : 8000u),
+      user_max_bitrate_kbps_(cfg.bitrate_kbps > 0 ? cfg.bitrate_kbps : 8000u),
       enc_backend_name_(std::string("LanVid DCT (") + dct_kernels_best().name + ")"),
       aq_(cfg.adaptive),
       fec_group_size_(cfg.fec_group_size),
@@ -232,7 +233,12 @@ void UdpSender::send_encoded_slice(uint32_t frame_id, uint32_t capture_ts_us, in
                 }();
                 mach_wait_until(mach_absolute_time() + pace_gap_us * 1000ull * tb.denom / tb.numer);
 #else
-                std::this_thread::sleep_for(std::chrono::microseconds(pace_gap_us));
+                // High-precision yield-wait for short 50..180 us IDR micro-pacing: avoids Windows
+                // sleep_for() 1-15.6 ms OS timer quantization stalls and Linux slack jitter.
+                const uint64_t pace_deadline = now_us() + pace_gap_us;
+                while (now_us() < pace_deadline) {
+                    std::this_thread::yield();
+                }
 #endif
                 send_lk.lock();
             }
@@ -329,7 +335,9 @@ bool UdpSender::ensure_video_encoder(int width, int height) {
     ecfg.height = height;
     ecfg.fps = want_fps > 1.0 ? want_fps : 60.0;
     ecfg.bitrate_kbps = target_bitrate_kbps_.load(std::memory_order_relaxed);
-    ecfg.keyframe_interval = std::max<uint32_t>(24u, uint32_t(ecfg.fps + 0.5));
+    ecfg.keyframe_interval = cfg_.keyframe_interval_frames > 0
+                                 ? cfg_.keyframe_interval_frames
+                                 : std::max<uint32_t>(48u, uint32_t(ecfg.fps * 2.0 + 0.5));
     ecfg.prefer_hardware = true;
 
     video_enc_ = create_video_encoder(want_codec, ecfg);
@@ -475,7 +483,9 @@ bool UdpSender::send_audio_raw(uint32_t audio_seq_id, uint32_t timestamp_us, con
     if (!n) return false;
 
     std::lock_guard<std::mutex> lk(pace_mu_);
-    const int sent = send_with_failover(dgram, n, QosTrafficClass::kAudio);
+    // Keep the shared video/audio socket pinned to kVideo so Darwin SO_NET_SERVICE_TYPE does not
+    // flip VI <-> VO 200 times/sec (which flushes/resets XNU Wi-Fi flow queues on iOS/macOS).
+    const int sent = send_with_failover(dgram, n, QosTrafficClass::kVideo);
     if (sent == int(n)) {
         audio_packets_sent_.fetch_add(1, std::memory_order_relaxed);
         audio_bytes_sent_.fetch_add(uint64_t(n), std::memory_order_relaxed);
@@ -498,8 +508,9 @@ void UdpSender::set_adaptive_quality(bool enabled, int q_min, int q_max, int cur
     c.q_min = std::clamp(q_min, 1, 100);
     c.q_max = std::clamp(q_max, c.q_min, 100);
     c.initial_q = std::clamp(current_q, c.q_min, c.q_max);
-    c.initial_bitrate_kbps = target_bitrate_kbps_.load(std::memory_order_relaxed);
-    c.bitrate_max_kbps = std::max<uint32_t>(c.initial_bitrate_kbps, c.bitrate_min_kbps);
+    const uint32_t cur_br = target_bitrate_kbps_.load(std::memory_order_relaxed);
+    c.initial_bitrate_kbps = cur_br;
+    c.bitrate_max_kbps = std::max<uint32_t>(std::max(user_max_bitrate_kbps_, cur_br), c.bitrate_min_kbps);
     cfg_.adaptive = c;
     aq_.reset(c);
 }
@@ -508,6 +519,7 @@ void UdpSender::set_bitrate_kbps(uint32_t bitrate_kbps) {
     const uint32_t clamped = std::clamp<uint32_t>(bitrate_kbps, 250u, 150000u);
     target_bitrate_kbps_.store(clamped, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(aq_mu_);
+    user_max_bitrate_kbps_ = clamped;
     aq_.set_target_bitrate_kbps(clamped);
 }
 
@@ -613,10 +625,21 @@ void UdpSender::service_control_locked() {
             FeedbackPayload fb;
             if (!parse_feedback(payload, h.payload_size, fb)) continue;
             if (fb.request_idr) {
-                force_idr_.store(true, std::memory_order_release);
                 pli_received_.fetch_add(1, std::memory_order_relaxed);
+                // Enforce a 200 ms IDR cooldown on PLI requests so multiple in-flight PLIs over
+                // Wi-Fi cannot trigger consecutive massive IDR bursts that saturate the channel.
+                constexpr uint64_t kPliIdrCooldownUs = 200000ull;
+                if (last_pli_idr_us_ == 0 || now < last_pli_idr_us_ ||
+                    (now - last_pli_idr_us_) >= kPliIdrCooldownUs) {
+                    last_pli_idr_us_ = now;
+                    force_idr_.store(true, std::memory_order_release);
+                }
             }
-            {
+            // Pure-PLI feedback packets carry synthetic zero loss/FEC/decode metrics; skip feeding
+            // them into AIMD so they cannot corrupt the clean-channel recovery window.
+            const bool is_pure_pli = fb.request_idr && fb.packet_loss_permille == 0 &&
+                                     fb.fec_recovered_permille == 0 && fb.decode_time_us == 0;
+            if (!is_pure_pli) {
                 std::lock_guard<std::mutex> alk(aq_mu_);
                 if (aq_.on_feedback(fb, now) && active_codec() != VideoCodecId::kLanVidDct) {
                     target_bitrate_kbps_.store(aq_.current_bitrate_kbps(), std::memory_order_relaxed);

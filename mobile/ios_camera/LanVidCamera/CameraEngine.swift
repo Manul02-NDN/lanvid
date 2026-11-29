@@ -691,7 +691,7 @@ final class CameraEngine: NSObject, ObservableObject {
     private nonisolated(unsafe) var intercomHandle: OpaquePointer?
     private nonisolated(unsafe) var isMicTalkOpen: Bool = false
     private nonisolated(unsafe) var isIfbListenOpen: Bool = true
-    private let tallyPollQueue = DispatchQueue(label: "com.manul02.lanvid.camera.tally", qos: .utility)
+    private let tallyPollQueue = DispatchQueue(label: "com.manul02.lanvid.camera.tally", qos: .userInitiated)
     private var tallyPollTimer: DispatchSourceTimer?
     private nonisolated(unsafe) var lastPolledSpeaking: Bool = false
     private nonisolated(unsafe) var lastPolledDuck: Float = 1.0
@@ -2082,9 +2082,6 @@ final class CameraEngine: NSObject, ObservableObject {
         stopVideoSenderOnly()
         isDemoMode = false
         lastRemoteConfigSyncRev = 0
-        // Pause active Wi-Fi discovery (UDP sweep + Bonjour mDNS browsing) while streaming live video
-        // to eliminate iOS mDNS/AWDL off-channel radio jitter spikes!
-        browser.pauseForStreaming(keepDuoListener: duoMode != .singleHUD)
 
         let cleanIp = resolveCleanStudioIp()
         guard !cleanIp.isEmpty else {
@@ -2108,7 +2105,7 @@ final class CameraEngine: NSObject, ObservableObject {
             cfg.bitrate_kbps = UInt32(max(2000, Int(bitrateMbps * 1000.0)))
             cfg.fec_group_size = fecEnabled ? 6 : 0
             cfg.adaptive_quality = adaptiveQuality ? 1 : 0
-            cfg.keyframe_interval = UInt32(max(24, fps))
+            cfg.keyframe_interval = UInt32(max(48, fps * 2))
 
             let rc = lv_sdk_sender_start(s, &cfg)
             if rc == LV_OK.rawValue {
@@ -2124,6 +2121,9 @@ final class CameraEngine: NSObject, ObservableObject {
             statusText = tr("Не вдалося ініціалізувати відеопотік", "Failed to initialize sender")
             return
         }
+
+        // Pause active Wi-Fi discovery only after the video sender actually started (no leak on early error).
+        browser.pauseForStreaming(keepDuoListener: duoMode != .singleHUD)
 
         if duoMode != .duoCompanion {
             configureAndStartCapture(reuseIfMatching: true)
@@ -2503,10 +2503,12 @@ final class CameraEngine: NSObject, ObservableObject {
             cameraLabel = assignedCamTag
         }
 
-        if cfg.video_delay_ms >= 5 { syncedDelayMs = min(500, Int(cfg.video_delay_ms)) }
-        syncedFixedDelay = (cfg.fixed_delay_mode != 0)
-        UserDefaults.standard.set(syncedDelayMs, forKey: "cam_playout_delay_ms")
-        UserDefaults.standard.set(syncedFixedDelay, forKey: "cam_playout_fixed")
+        if cfg.video_delay_ms >= 5 {
+            syncedDelayMs = min(500, Int(cfg.video_delay_ms))
+            syncedFixedDelay = (cfg.fixed_delay_mode != 0)
+            UserDefaults.standard.set(syncedDelayMs, forKey: "cam_playout_delay_ms")
+            UserDefaults.standard.set(syncedFixedDelay, forKey: "cam_playout_fixed")
+        }
         configSynced = true
 
         // Only apply video encoder/lens fields when Studio sent a full config (target_fps >= 15 && bitrate_kbps >= 1000)
@@ -2599,8 +2601,12 @@ final class CameraEngine: NSObject, ObservableObject {
 
     func setStaticPlayoutDelay(ms: Int, fixed: Bool? = nil) {
         let clamped = max(5, min(500, ms))
+        // Suppress per-property didSet sync triggers so changing both delay + mode sends ONE ConfigSync.
+        let prevApplying = isApplyingRemoteSync
+        isApplyingRemoteSync = true
         if let fixed { syncedFixedDelay = fixed }
         syncedDelayMs = clamped
+        isApplyingRemoteSync = prevApplying
         configSyncDebounceTask?.cancel()
         sendLocalConfigSyncToStudio()
         selectionFeedback.selectionChanged()
@@ -2688,7 +2694,7 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
-    private func syncCaptureConnectionOrientation() {
+    func syncCaptureConnectionOrientation() {
         let orient = currentVideoOrientation()
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -3233,6 +3239,7 @@ final class CameraEngine: NSObject, ObservableObject {
             let totalLocalMs = st.encode_ms + ((capLag > 0.0 && capLag < 5000.0) ? capLag : 0.0)
             next.bitrateMbps = st.bitrate_mbps
             next.latencyMs = totalLocalMs
+            next.lossPct = st.packet_loss_pct
             next.actualFps = st.fps
             next.codecBackend = withUnsafePointer(to: st.codec_backend) {
                 $0.withMemoryRebound(to: CChar.self, capacity: 64) { String(cString: $0) }

@@ -2,15 +2,47 @@
 
 #include "common/udp_socket.hpp"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
+#include "common/clock.hpp"
+
 namespace NET_COMMON_NS {
 
 namespace {
+
+void set_sockbuf_best_effort(SOCKET s, int opt, int requested) {
+    if (requested <= 0) return;
+    static constexpr int kSteps[] = {
+        32 * 1024 * 1024, 16 * 1024 * 1024, 12 * 1024 * 1024, 8 * 1024 * 1024,
+        4 * 1024 * 1024,  2 * 1024 * 1024,  1 * 1024 * 1024,  512 * 1024,
+        256 * 1024,
+    };
+    if (::setsockopt(s, SOL_SOCKET, opt, reinterpret_cast<const char*>(&requested), sizeof(requested)) == 0) return;
+    for (int sz : kSteps) {
+        if (sz >= requested) continue;
+        if (::setsockopt(s, SOL_SOCKET, opt, reinterpret_cast<const char*>(&sz), sizeof(sz)) == 0) return;
+    }
+}
+
+void micro_backoff_us(uint64_t wait_us) {
+    const uint64_t deadline = now_us() + wait_us;
+    while (now_us() < deadline) {
+        std::this_thread::yield();
+    }
+}
 
 struct WsaInit {
     bool ok = false;
@@ -172,12 +204,8 @@ uint16_t UdpSocket::local_port() const {
 
 void UdpSocket::set_buffer_sizes(int send_bytes, int recv_bytes) {
     if (!is_open()) return;
-    if (send_bytes > 0)
-        ::setsockopt(SOCKET(fd_), SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&send_bytes),
-                     sizeof(send_bytes));
-    if (recv_bytes > 0)
-        ::setsockopt(SOCKET(fd_), SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&recv_bytes),
-                     sizeof(recv_bytes));
+    set_sockbuf_best_effort(SOCKET(fd_), SO_SNDBUF, send_bytes);
+    set_sockbuf_best_effort(SOCKET(fd_), SO_RCVBUF, recv_bytes);
 }
 
 bool UdpSocket::set_tos(int tos_value) const {
@@ -247,9 +275,18 @@ int UdpSocket::send_to(const uint8_t* data, size_t len, const Endpoint& dst) con
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = dst.ipv4_be;
     sa.sin_port = htons(dst.port);
-    const int n = ::sendto(SOCKET(fd_), reinterpret_cast<const char*>(data), int(len), 0,
-                           reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
-    return n == SOCKET_ERROR ? -1 : n;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const int n = ::sendto(SOCKET(fd_), reinterpret_cast<const char*>(data), int(len), 0,
+                               reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
+        if (n != SOCKET_ERROR) return n;
+        const int err = WSAGetLastError();
+        if ((err == WSAEWOULDBLOCK || err == WSAENOBUFS) && attempt < 3) {
+            micro_backoff_us(120ull * uint64_t(attempt + 1));
+            continue;
+        }
+        return -1;
+    }
+    return -1;
 }
 
 int UdpSocket::send_to_qos(const uint8_t* data, size_t len, const Endpoint& dst, QosTrafficClass cls) const {
@@ -284,11 +321,34 @@ int UdpSocket::send_batch(const DatagramView* msgs, int count, const Endpoint& d
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = dst.ipv4_be;
     sa.sin_port = htons(dst.port);
+    // Bound total WSAEWOULDBLOCK/WSAENOBUFS backoff across the batch to <= 1.2 ms so a saturated
+    // Windows Wi-Fi NIC TX queue never stalls capture/encode; let FEC/AIMD absorb transient drops.
+    constexpr uint64_t kMaxBatchBackoffUs = 1200;
     int sent = 0;
+    uint64_t batch_backoff_us = 0;
     for (int i = 0; i < count; ++i) {
-        const int n = ::sendto(SOCKET(fd_), reinterpret_cast<const char*>(msgs[i].data), int(msgs[i].len), 0,
-                               reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
-        if (n == int(msgs[i].len)) ++sent;
+        bool pkt_ok = false;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const int n = ::sendto(SOCKET(fd_), reinterpret_cast<const char*>(msgs[i].data), int(msgs[i].len), 0,
+                                   reinterpret_cast<const sockaddr*>(&sa), sizeof(sa));
+            if (n == int(msgs[i].len)) {
+                ++sent;
+                pkt_ok = true;
+                break;
+            }
+            const int err = (n == SOCKET_ERROR) ? WSAGetLastError() : 0;
+            if ((err == WSAEWOULDBLOCK || err == WSAENOBUFS) && attempt < 2 &&
+                batch_backoff_us < kMaxBatchBackoffUs) {
+                const uint64_t wait_us = 150ull * uint64_t(attempt + 1);
+                micro_backoff_us(wait_us);
+                batch_backoff_us += wait_us;
+                continue;
+            }
+            break;
+        }
+        if (!pkt_ok && batch_backoff_us >= kMaxBatchBackoffUs) {
+            break;
+        }
     }
     return sent;
 }

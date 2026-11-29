@@ -26,6 +26,7 @@ enum class PacketType : uint8_t {
     kPong            = 0x5,
     kTallyState      = 0xB,  // Studio <-> Camera Tally (Standby / Preview / Program ON AIR) + REC trigger
     kIntercomAudio   = 0xC,  // Isolated full-duplex Director <-> Camera Operator voice talkback / IFB
+    kIntercomGroupSync = 0xD, // Bidirectional Isolated Intercom Groups directory, assignment & join request
     kCameraControl   = 0xE,  // Studio -> Camera remote control (lens, focus, quality preset)
     kVideoConfigSync = 0xF,  // Bidirectional Video Config Sync + Camera Badge + Smart IDR Keyframe Req
 };
@@ -285,5 +286,42 @@ struct IntercomAudioHeader {
 
 void write_intercom_header(uint8_t* out, const IntercomAudioHeader& ih);
 bool parse_intercom_header(const uint8_t* in, size_t len, IntercomAudioHeader& ih);
+
+// ---------------------------------------------------------------------------------------------
+// Isolated Intercom Groups Sync (PacketType::kIntercomGroupSync = 0xD, 208-byte payload).
+// Synchronizes up to 8 isolated groups from Director Desk -> Beltpacks/Phones and carries
+// Client -> Director group-join requests when permitted.
+// ---------------------------------------------------------------------------------------------
+constexpr size_t kMaxIntercomGroups = 8;
+constexpr size_t kIntercomGroupEntrySize = 24;
+constexpr size_t kIntercomGroupSyncSize = 16 + kMaxIntercomGroups * kIntercomGroupEntrySize;  // 208 bytes
+
+enum IntercomGroupSyncFlags : uint8_t {
+    kGroupSyncFlagAllowSwitch = 0x01,  // Director allows clients/phones to switch groups
+    kGroupSyncFlagPartyline   = 0x02,  // Assigned group has in-group mix-minus partyline enabled
+    kGroupSyncFlagFromClient  = 0x04,  // Client -> Director group join request
+};
+
+struct IntercomGroupEntry {
+    uint8_t id = 0;               // 1..8 (0 = unused)
+    uint8_t color_idx = 0;        // 0..7 Studio accent palette index
+    uint8_t member_count = 0;     // Members assigned to this group
+    uint8_t speaking_count = 0;   // Currently speaking members in this group
+    char name[20] = {};           // UTF-8 null-terminated group name
+};
+
+struct IntercomGroupSyncPayload {
+    uint32_t revision = 0;
+    uint32_t target_camera_id = 0;  // 0 = broadcast, else specific client camera_id
+    uint8_t assigned_group_id = 0;  // 0 = Ungrouped/Director-only, 1..8 = isolated group ID
+    uint8_t group_count = 0;        // 0..8
+    uint8_t flags = 0;              // IntercomGroupSyncFlags
+    uint8_t reserved0 = 0;
+    uint32_t reserved1 = 0;
+    IntercomGroupEntry groups[kMaxIntercomGroups] = {};
+};
+
+void write_intercom_group_sync(uint8_t* out, const IntercomGroupSyncPayload& gs);
+bool parse_intercom_group_sync(const uint8_t* in, size_t len, IntercomGroupSyncPayload& gs);
 
 }  // namespace lv

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "codec/video_codec_common.hpp"
+#include "common/clock.hpp"
 
 namespace lv {
 
@@ -110,26 +111,45 @@ public:
         if (width_ < 64 || height_ < 64) return false;
         fps_ = std::clamp(int(cfg.fps + 0.5), 1, 120);
         bitrate_kbps_ = std::clamp<uint32_t>(cfg.bitrate_kbps, 250u, 100000u);
+        keyint_ = cfg.keyframe_interval > 0 ? cfg.keyframe_interval : uint32_t(fps_ * 2);
 
         codec_obj_ = AMediaCodec_createEncoderByType(android_mime(codec_));
         if (!codec_obj_) return false;
 
-        AMediaFormat* fmt = AMediaFormat_new();
-        AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, android_mime(codec_));
-        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, width_);
-        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, height_);
-        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, 21);  // COLOR_FormatYUV420SemiPlanar (NV12)
-        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_BIT_RATE, int32_t(bitrate_kbps_ * 1000u));
-        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_FRAME_RATE, fps_);
-        const int i_sec = std::max(1, int(cfg.keyframe_interval / uint32_t(fps_)));
-        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, i_sec);
-        AMediaFormat_setInt32(fmt, "low-latency", 1);
-        AMediaFormat_setInt32(fmt, "max-bframes", 0);
-        AMediaFormat_setInt32(fmt, "priority", 0);  // real-time
+        auto make_fmt = [&](bool use_cbr) -> AMediaFormat* {
+            AMediaFormat* f = AMediaFormat_new();
+            AMediaFormat_setString(f, AMEDIAFORMAT_KEY_MIME, android_mime(codec_));
+            AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_WIDTH, width_);
+            AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_HEIGHT, height_);
+            AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_COLOR_FORMAT, 21);  // COLOR_FormatYUV420SemiPlanar (NV12)
+            AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_BIT_RATE, int32_t(bitrate_kbps_ * 1000u));
+            AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_FRAME_RATE, fps_);
+            const int i_sec = std::max(1, int((keyint_ + uint32_t(fps_) / 2) / uint32_t(fps_)));
+            AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, i_sec);
+            // CBR bounds Wi-Fi IDR burst spikes (fallback if OEM rejects bitrate-mode=2).
+            if (use_cbr) AMediaFormat_setInt32(f, "bitrate-mode", 2);  // BITRATE_MODE_CBR
+            AMediaFormat_setInt32(f, "operating-rate", fps_);
+            // Camera2 YUV_420_888 outputs full-range BT.709; tag VUI so OBS/VideoToolbox do not
+            // crush shadows/highlights by assuming limited range!
+            AMediaFormat_setInt32(f, "color-range", 1);     // COLOR_RANGE_FULL
+            AMediaFormat_setInt32(f, "color-standard", 1);  // COLOR_STANDARD_BT709
+            AMediaFormat_setInt32(f, "color-transfer", 3);  // COLOR_TRANSFER_SDR_VIDEO
+            AMediaFormat_setInt32(f, "low-latency", 1);
+            AMediaFormat_setInt32(f, "max-bframes", 0);
+            AMediaFormat_setInt32(f, "priority", 0);  // real-time
+            return f;
+        };
 
+        AMediaFormat* fmt = make_fmt(true);
         media_status_t st = AMediaCodec_configure(codec_obj_, fmt, nullptr, nullptr,
                                                   AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
         AMediaFormat_delete(fmt);
+        if (st != AMEDIA_OK) {
+            AMediaFormat* fallback = make_fmt(false);
+            st = AMediaCodec_configure(codec_obj_, fallback, nullptr, nullptr,
+                                       AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
+            AMediaFormat_delete(fallback);
+        }
         if (st != AMEDIA_OK) {
             shutdown();
             return false;
@@ -168,6 +188,8 @@ public:
         backend_name_ = std::string("Android MediaCodec ") +
                         (codec_ == VideoCodecId::kH265 ? "HEVC" : "H264") + " (HW)";
         frame_index_ = 0;
+        start_time_us_ = 0;
+        last_pts_us_ = -1;
         force_idr_.store(true, std::memory_order_relaxed);
         return true;
     }
@@ -262,7 +284,8 @@ private:
         out.has_codec_config = false;
 
 #if __ANDROID_API__ >= 26
-        if (force_idr_.exchange(false, std::memory_order_acq_rel)) {
+        const bool periodic_idr = (keyint_ > 0 && frame_index_ > 0 && (frame_index_ % keyint_) == 0);
+        if (force_idr_.exchange(false, std::memory_order_acq_rel) || periodic_idr) {
             AMediaFormat* p = AMediaFormat_new();
             AMediaFormat_setInt32(p, "request-sync", 0);
             AMediaCodec_setParameters(codec_obj_, p);
@@ -280,7 +303,14 @@ private:
         }
         const size_t copy_sz = (in_cap >= full_sz) ? full_sz : min_sz;
         std::memcpy(in_buf, nv12, copy_sz);
-        const int64_t pts_us = int64_t(frame_index_++) * (1000000LL / int64_t(fps_));
+        // Real monotonic PTS so MediaCodec's CBR/rate-controller tracks actual capture FPS instead of
+        // synthetic fixed intervals when camera frame pacing drifts slightly.
+        const uint64_t now = lv::now_us();
+        if (start_time_us_ == 0) start_time_us_ = now;
+        int64_t pts_us = int64_t(now - start_time_us_);
+        if (pts_us <= last_pts_us_) pts_us = last_pts_us_ + 1000;
+        last_pts_us_ = pts_us;
+        ++frame_index_;
         AMediaCodec_queueInputBuffer(codec_obj_, size_t(in_idx), 0, copy_sz, uint64_t(pts_us), 0);
 
         for (int tries = 0; tries < 8; ++tries) {
@@ -334,7 +364,10 @@ private:
     int in_color_format_ = 21;
     int fps_ = 60;
     uint32_t bitrate_kbps_ = 8000;
+    uint32_t keyint_ = 120;
     uint64_t frame_index_ = 0;
+    uint64_t start_time_us_ = 0;
+    int64_t last_pts_us_ = -1;
     std::atomic<bool> force_idr_{true};
     std::string backend_name_;
     std::vector<uint8_t> nv12_;

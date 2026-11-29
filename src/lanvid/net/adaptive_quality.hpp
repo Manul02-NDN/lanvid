@@ -13,10 +13,10 @@ struct AdaptiveQualityConfig {
     int q_min = 35;
     int q_max = 85;
     int initial_q = 75;
-    uint32_t bitrate_min_kbps = 1500;
+    uint32_t bitrate_min_kbps = 2500;
     uint32_t bitrate_max_kbps = 50000;
     uint32_t initial_bitrate_kbps = 8000;
-    uint32_t bitrate_increase_step_kbps = 500;
+    uint32_t bitrate_increase_step_kbps = 1000;
     uint16_t loss_threshold_permille = 5;    // > 0.5% packet loss triggers multiplicative decrease
     uint16_t fec_threshold_permille = 50;    // > 5.0% FEC recovery also indicates channel stress
     double decrease_factor = 0.82;

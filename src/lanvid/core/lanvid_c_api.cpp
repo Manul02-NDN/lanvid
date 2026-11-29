@@ -433,7 +433,7 @@ struct LvReceiverHandle {
 };
 
 struct LvTallyIntercomHandle {
-    std::unique_ptr<lv::TallyIntercomEngine> eng;
+    std::shared_ptr<lv::TallyIntercomEngine> eng;
 };
 
 struct LvMultiCamHandle {
@@ -443,7 +443,7 @@ struct LvMultiCamHandle {
 
 namespace {
 std::mutex g_studio_ti_mu;
-lv::TallyIntercomEngine* g_active_studio_ti = nullptr;
+std::weak_ptr<lv::TallyIntercomEngine> g_active_studio_ti;
 }  // namespace
 
 extern "C" {
@@ -1211,14 +1211,14 @@ int lv_net_list_interfaces(LvNetInterfaceInfo* out_list, int max_count) {
 LvTallyIntercomHandle* lv_tally_intercom_create_studio(uint16_t bind_port) {
     auto* h = new (std::nothrow) LvTallyIntercomHandle();
     if (!h) return nullptr;
-    h->eng = std::make_unique<lv::TallyIntercomEngine>();
+    h->eng = std::make_shared<lv::TallyIntercomEngine>();
     if (!h->eng->start_studio(bind_port)) {
         delete h;
         return nullptr;
     }
     {
         std::lock_guard<std::mutex> lk(g_studio_ti_mu);
-        g_active_studio_ti = h->eng.get();
+        g_active_studio_ti = h->eng;
     }
     return h;
 }
@@ -1228,7 +1228,7 @@ LvTallyIntercomHandle* lv_tally_intercom_create_camera(const char* studio_ip, ui
     if (!studio_ip) return nullptr;
     auto* h = new (std::nothrow) LvTallyIntercomHandle();
     if (!h) return nullptr;
-    h->eng = std::make_unique<lv::TallyIntercomEngine>();
+    h->eng = std::make_shared<lv::TallyIntercomEngine>();
     if (!h->eng->start_camera(studio_ip, studio_port, camera_id, camera_label ? camera_label : "CAM 1")) {
         delete h;
         return nullptr;
@@ -1240,7 +1240,9 @@ void lv_tally_intercom_destroy(LvTallyIntercomHandle* handle) {
     if (!handle) return;
     {
         std::lock_guard<std::mutex> lk(g_studio_ti_mu);
-        if (g_active_studio_ti == handle->eng.get()) g_active_studio_ti = nullptr;
+        if (auto cur = g_active_studio_ti.lock(); cur && cur.get() == handle->eng.get()) {
+            g_active_studio_ti.reset();
+        }
     }
     if (handle->eng) handle->eng->stop();
     delete handle;
@@ -1265,10 +1267,14 @@ int lv_tally_intercom_set_camera_tally(LvTallyIntercomHandle* studio, uint32_t s
 
 int lv_studio_set_camera_tally(uint32_t stream_id, uint8_t tally_state, const char* camera_label,
                                int rec_trigger) {
-    std::lock_guard<std::mutex> lk(g_studio_ti_mu);
-    if (!g_active_studio_ti) return LV_ERR_NOT_RUNNING;
-    return g_active_studio_ti->studio_set_camera_tally(stream_id, tally_state, camera_label ? camera_label : "",
-                                                       rec_trigger != 0)
+    std::shared_ptr<lv::TallyIntercomEngine> eng;
+    {
+        std::lock_guard<std::mutex> lk(g_studio_ti_mu);
+        eng = g_active_studio_ti.lock();
+    }
+    if (!eng) return LV_ERR_NOT_RUNNING;
+    return eng->studio_set_camera_tally(stream_id, tally_state, camera_label ? camera_label : "",
+                                        rec_trigger != 0)
                ? LV_OK
                : LV_ERR_INVALID_ARG;
 }
@@ -1421,10 +1427,14 @@ int lv_tally_intercom_set_camera_intercom(LvTallyIntercomHandle* studio, uint32_
 }
 
 int lv_studio_set_camera_intercom(uint32_t camera_id, int talk_to_cam, int listen_from_cam, int all_call) {
-    std::lock_guard<std::mutex> lk(g_studio_ti_mu);
-    if (!g_active_studio_ti) return LV_ERR_NOT_RUNNING;
-    g_active_studio_ti->studio_set_camera_intercom(camera_id, talk_to_cam != 0, listen_from_cam != 0,
-                                                   all_call != 0);
+    std::shared_ptr<lv::TallyIntercomEngine> eng;
+    {
+        std::lock_guard<std::mutex> lk(g_studio_ti_mu);
+        eng = g_active_studio_ti.lock();
+    }
+    if (!eng) return LV_ERR_NOT_RUNNING;
+    eng->studio_set_camera_intercom(camera_id, talk_to_cam != 0, listen_from_cam != 0,
+                                    all_call != 0);
     return LV_OK;
 }
 
@@ -1488,6 +1498,109 @@ void lv_tally_intercom_set_wifi_redundancy(LvTallyIntercomHandle* handle, int en
     if (handle && handle->eng) {
         handle->eng->set_wifi_redundancy(enabled != 0, stagger_us > 0 ? stagger_us : 1500u);
     }
+}
+
+namespace {
+
+void copy_group_sync_to_c(const lv::IntercomGroupSyncPayload& src, LV_IntercomGroupSync& dst) {
+    std::memset(&dst, 0, sizeof(dst));
+    dst.revision = src.revision;
+    dst.target_camera_id = src.target_camera_id;
+    dst.assigned_group_id = src.assigned_group_id;
+    dst.group_count = src.group_count;
+    dst.flags = src.flags;
+    dst.reserved0 = src.reserved0;
+    dst.reserved1 = src.reserved1;
+    for (int i = 0; i < LV_MAX_INTERCOM_GROUPS; ++i) {
+        dst.groups[i].id = src.groups[i].id;
+        dst.groups[i].color_idx = src.groups[i].color_idx;
+        dst.groups[i].member_count = src.groups[i].member_count;
+        dst.groups[i].speaking_count = src.groups[i].speaking_count;
+        std::memcpy(dst.groups[i].name, src.groups[i].name, sizeof(dst.groups[i].name));
+        dst.groups[i].name[sizeof(dst.groups[i].name) - 1] = '\0';
+    }
+}
+
+void copy_group_sync_from_c(const LV_IntercomGroupSync& src, lv::IntercomGroupSyncPayload& dst) {
+    dst = lv::IntercomGroupSyncPayload{};
+    dst.revision = src.revision;
+    dst.target_camera_id = src.target_camera_id;
+    dst.assigned_group_id = src.assigned_group_id;
+    dst.group_count = src.group_count;
+    dst.flags = src.flags;
+    dst.reserved0 = src.reserved0;
+    dst.reserved1 = src.reserved1;
+    for (int i = 0; i < LV_MAX_INTERCOM_GROUPS; ++i) {
+        dst.groups[i].id = src.groups[i].id;
+        dst.groups[i].color_idx = src.groups[i].color_idx;
+        dst.groups[i].member_count = src.groups[i].member_count;
+        dst.groups[i].speaking_count = src.groups[i].speaking_count;
+        std::memcpy(dst.groups[i].name, src.groups[i].name, sizeof(dst.groups[i].name));
+        dst.groups[i].name[sizeof(dst.groups[i].name) - 1] = '\0';
+    }
+}
+
+}  // namespace
+
+void lv_intercom_set_voice_profile(LvTallyIntercomHandle* handle, int bitrate_bps, int frame_ms,
+                                   int inband_fec, int dtx) {
+    if (handle && handle->eng) {
+        handle->eng->set_voice_profile(bitrate_bps, frame_ms, inband_fec != 0, dtx != 0);
+    }
+}
+
+int lv_intercom_send_camera_pcm(LvTallyIntercomHandle* studio, uint32_t camera_id,
+                                const float* samples, int frames, int director_speaking, int all_call) {
+    if (!studio || !studio->eng || !samples || frames <= 0 || camera_id == 0) return LV_ERR_INVALID_ARG;
+    return studio->eng->studio_send_camera_pcm(camera_id, samples, frames, director_speaking != 0,
+                                               all_call != 0)
+               ? LV_OK
+               : LV_ERR_NOT_RUNNING;
+}
+
+int lv_intercom_set_group_sync(LvTallyIntercomHandle* studio, uint32_t camera_id,
+                               const LV_IntercomGroupSync* gs) {
+    if (!studio || !studio->eng || !gs) return LV_ERR_INVALID_ARG;
+    lv::IntercomGroupSyncPayload p{};
+    copy_group_sync_from_c(*gs, p);
+    return studio->eng->studio_set_group_sync(camera_id, p) ? LV_OK : LV_ERR_SOCKET;
+}
+
+int lv_intercom_request_group_join(LvTallyIntercomHandle* client, uint8_t group_id) {
+    if (!client || !client->eng) return LV_ERR_INVALID_ARG;
+    return client->eng->client_request_group_join(group_id) ? LV_OK : LV_ERR_SOCKET;
+}
+
+int lv_intercom_get_group_sync(LvTallyIntercomHandle* handle, LV_IntercomGroupSync* out) {
+    if (!handle || !handle->eng || !out) return LV_ERR_INVALID_ARG;
+    copy_group_sync_to_c(handle->eng->last_group_sync(), *out);
+    return LV_OK;
+}
+
+void lv_intercom_set_group_sync_callback(LvTallyIntercomHandle* handle, LV_IntercomGroupSyncCallback cb,
+                                         void* user_data) {
+    if (!handle || !handle->eng) return;
+    if (!cb) {
+        handle->eng->set_group_sync_callback(nullptr);
+        return;
+    }
+    handle->eng->set_group_sync_callback([cb, user_data](const lv::IntercomGroupSyncPayload& gs) {
+        LV_IntercomGroupSync out{};
+        copy_group_sync_to_c(gs, out);
+        cb(&out, user_data);
+    });
+}
+
+int lv_intercom_get_voice_metrics(LvTallyIntercomHandle* handle, LV_IntercomVoiceMetrics* out) {
+    if (!handle || !handle->eng || !out) return LV_ERR_INVALID_ARG;
+    std::memset(out, 0, sizeof(*out));
+    out->tx_bytes = handle->eng->intercom_tx_bytes();
+    out->rx_bytes = handle->eng->intercom_rx_bytes();
+    out->fec_recovered = handle->eng->intercom_fec_recovered();
+    out->plc_concealed = handle->eng->intercom_plc_concealed();
+    out->bitrate_bps = handle->eng->voice_bitrate_bps();
+    out->frame_ms = handle->eng->voice_frame_ms();
+    return LV_OK;
 }
 
 /* ---- LAN Video Auto-Discovery ---- */
@@ -1706,8 +1819,10 @@ int lv_multicam_sync_tally_telemetry(LvMultiCamHandle* mc, LvTallyIntercomHandle
     mc->mgr.update_camera_telemetry(studio->eng->studio_cameras());
     lv::TallyIntercomEngine* eng = studio->eng.get();
     if (mc->bound_tally_eng.load(std::memory_order_acquire) != eng) {
-        mc->mgr.set_idr_callback([eng](uint32_t /*slot*/, uint32_t camera_id) {
-            if (eng && camera_id != 0) eng->studio_request_keyframe(camera_id);
+        std::weak_ptr<lv::TallyIntercomEngine> weak_eng = studio->eng;
+        mc->mgr.set_idr_callback([weak_eng](uint32_t /*slot*/, uint32_t camera_id) {
+            if (camera_id == 0) return;
+            if (auto e = weak_eng.lock()) e->studio_request_keyframe(camera_id);
         });
         mc->bound_tally_eng.store(eng, std::memory_order_release);
     }

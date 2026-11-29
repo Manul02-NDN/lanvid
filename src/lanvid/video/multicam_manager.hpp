@@ -226,6 +226,7 @@ private:
 
     std::atomic<int> program_slot_{0};
     std::atomic<int> preview_slot_{-1};
+    std::atomic<uint32_t> vcam_count_atomic_{8};
 
     // session
     mutable std::mutex rec_mu_;

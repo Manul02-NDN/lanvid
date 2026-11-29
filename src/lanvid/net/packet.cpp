@@ -18,6 +18,7 @@ bool is_valid_lanvid_packet_type(PacketType t) {
         case PacketType::kPong:
         case PacketType::kTallyState:
         case PacketType::kIntercomAudio:
+        case PacketType::kIntercomGroupSync:
         case PacketType::kCameraControl:
         case PacketType::kVideoConfigSync:
             return true;
@@ -298,6 +299,49 @@ bool parse_intercom_header(const uint8_t* in, size_t len, IntercomAudioHeader& i
     ih.sample_rate = load_le32(in + 12);
     if (ih.num_samples == 0 || ih.num_samples > 1920) return false;
     if (ih.sample_rate < 8000 || ih.sample_rate > 96000) return false;
+    return true;
+}
+
+void write_intercom_group_sync(uint8_t* out, const IntercomGroupSyncPayload& gs) {
+    std::memset(out, 0, kIntercomGroupSyncSize);
+    store_le32(out + 0, gs.revision);
+    store_le32(out + 4, gs.target_camera_id);
+    out[8] = gs.assigned_group_id <= kMaxIntercomGroups ? gs.assigned_group_id : 0;
+    const uint8_t gc = gs.group_count <= kMaxIntercomGroups ? gs.group_count : uint8_t(kMaxIntercomGroups);
+    out[9] = gc;
+    out[10] = gs.flags;
+    out[11] = gs.reserved0;
+    store_le32(out + 12, gs.reserved1);
+    for (size_t i = 0; i < kMaxIntercomGroups; ++i) {
+        uint8_t* dst = out + 16 + i * kIntercomGroupEntrySize;
+        dst[0] = gs.groups[i].id;
+        dst[1] = gs.groups[i].color_idx;
+        dst[2] = gs.groups[i].member_count;
+        dst[3] = gs.groups[i].speaking_count;
+        std::memcpy(dst + 4, gs.groups[i].name, 20);
+        dst[23] = '\0';
+    }
+}
+
+bool parse_intercom_group_sync(const uint8_t* in, size_t len, IntercomGroupSyncPayload& gs) {
+    if (!in || len < kIntercomGroupSyncSize) return false;
+    gs = IntercomGroupSyncPayload{};
+    gs.revision = load_le32(in + 0);
+    gs.target_camera_id = load_le32(in + 4);
+    gs.assigned_group_id = in[8] <= kMaxIntercomGroups ? in[8] : 0;
+    gs.group_count = in[9] <= kMaxIntercomGroups ? in[9] : uint8_t(kMaxIntercomGroups);
+    gs.flags = in[10];
+    gs.reserved0 = in[11];
+    gs.reserved1 = load_le32(in + 12);
+    for (size_t i = 0; i < kMaxIntercomGroups; ++i) {
+        const uint8_t* src = in + 16 + i * kIntercomGroupEntrySize;
+        gs.groups[i].id = src[0];
+        gs.groups[i].color_idx = src[1];
+        gs.groups[i].member_count = src[2];
+        gs.groups[i].speaking_count = src[3];
+        std::memcpy(gs.groups[i].name, src + 4, 20);
+        gs.groups[i].name[19] = '\0';
+    }
     return true;
 }
 

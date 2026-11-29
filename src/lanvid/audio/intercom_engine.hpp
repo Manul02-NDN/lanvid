@@ -7,11 +7,15 @@
 //     Camera -> Studio: periodic registration + battery % + device temperature telemetry.
 //
 // - Duplex Intercom (PacketType::kIntercomAudio = 0xC):
-//     48 kHz mono Opus VOIP (~48 kbps, 10 ms = 480 samples, fallback PCM16), completely isolated from
-//     the main program audio bus (AUDIO2):
-//       * Downlink (Studio -> Camera IFB): Direct Call to selected camera(s) or All Call (Partyline),
-//         with automatic smooth program ducking (`ducking_gain()`) when the director speaks.
+//     48 kHz mono Opus VOIP (default 16 kbps Wideband speech, 20 ms = 960 samples, In-Band FEC,
+//     DTX silence suppression, PLC packet-loss concealment; fallback PCM16), completely isolated
+//     from the main program audio bus (AUDIO2):
+//       * Downlink (Studio -> Camera IFB): Direct Call, Isolated Group Mix-Minus Partyline, or
+//         All Call, with automatic smooth program ducking (`ducking_gain()`) when the director speaks.
 //       * Uplink (Camera -> Studio): PTT or Latch hands-free from operator headset to director output.
+//
+// - Isolated Groups Sync (PacketType::kIntercomGroupSync = 0xD):
+//     Up to 8 isolated groups synced from Director Desk -> Beltpacks/Phones + join requests.
 
 #include <array>
 #include <atomic>
@@ -30,7 +34,7 @@ namespace lv {
 
 constexpr int kMaxStudioCameras = 16;
 constexpr uint16_t kDefaultTallyIntercomPort = 5022;
-constexpr int kIntercomFrameSamples = 480;  // 10 ms @ 48 kHz mono
+constexpr int kIntercomFrameSamples = 960;  // default 20 ms @ 48 kHz mono (supports 10 ms = 480 & 20 ms = 960)
 
 struct StudioCameraInfo {
     uint32_t camera_id = 0;
@@ -101,16 +105,35 @@ public:
     void set_video_config_sync_callback(VideoConfigSyncCallback cb);
     VideoConfigSyncPayload last_video_config_sync() const;
 
+    // ---- Isolated Intercom Groups Sync (kIntercomGroupSync = 0xD) ----
+    using GroupSyncCallback = std::function<void(const IntercomGroupSyncPayload&)>;
+    bool studio_set_group_sync(uint32_t camera_id, const IntercomGroupSyncPayload& gs);
+    bool client_request_group_join(uint8_t group_id);
+    void set_group_sync_callback(GroupSyncCallback cb);
+    IntercomGroupSyncPayload last_group_sync() const;
+
+    // ---- Low-Bandwidth High-Intelligibility Speech Profile ----
+    // Configures Opus VOIP bitrate (8000..64000 bps, default 16000), frame duration (10 or 20 ms,
+    // default 20 ms), In-Band FEC (default true), and DTX silence suppression (default true).
+    void set_voice_profile(int bitrate_bps, int frame_ms, bool inband_fec, bool dtx);
+    int voice_bitrate_bps() const { return voice_bitrate_bps_.load(std::memory_order_relaxed); }
+    int voice_frame_ms() const { return voice_frame_ms_.load(std::memory_order_relaxed); }
+
     // ---- Duplex Intercom Voice API ----
     // Pushes 48 kHz mono float32 mic samples (Director mic in Studio, Operator mic in Camera).
-    // Encodes 10 ms (480-sample) Opus VOIP frames and transmits immediately when talk_active is true.
+    // Encodes Opus VOIP frames and transmits immediately when talk_active is true.
     void push_mic_pcm(const float* samples, int frames);
+
+    // Studio side: encodes and sends custom 48 kHz mono float32 mix-minus PCM directly to one
+    // specific camera/beltpack (e.g. isolated group partyline + optional Director voice) in one stream.
+    bool studio_send_camera_pcm(uint32_t camera_id, const float* samples, int frames,
+                                bool director_speaking, bool all_call);
 
     // Pulls 48 kHz mono float32 received intercom voice (Operator IFB or Director headphones).
     int pull_rx_pcm(float* out_samples, int frames);
 
     // Studio side: pulls raw 48 kHz mono float32 voice from a specific connected camera's RX FIFO
-    // (before mixing), enabling independent per-camera DSP such as spectral noise suppression.
+    // (before mixing), enabling independent per-camera DSP and isolated group mix-minus routing.
     int pull_camera_rx_pcm(uint32_t camera_id, float* out_samples, int frames);
 
     // Pulls pending local sidetone samples (48 kHz mono float32) separately when doing external mixing.
@@ -139,6 +162,10 @@ public:
     uint64_t intercom_tx_packets() const { return tx_pkts_.load(std::memory_order_relaxed); }
     uint64_t intercom_rx_packets() const { return rx_pkts_.load(std::memory_order_relaxed); }
     uint64_t intercom_duplicates_dropped() const { return dup_drops_.load(std::memory_order_relaxed); }
+    uint64_t intercom_tx_bytes() const { return tx_bytes_.load(std::memory_order_relaxed); }
+    uint64_t intercom_rx_bytes() const { return rx_bytes_.load(std::memory_order_relaxed); }
+    uint64_t intercom_fec_recovered() const { return fec_recovered_.load(std::memory_order_relaxed); }
+    uint64_t intercom_plc_concealed() const { return plc_concealed_.load(std::memory_order_relaxed); }
 
     // Wi-Fi Redundant Flow (1+1 Duplicate): queues an identical +1.5 ms staggered backup datagram
     // for every kTallyState and kIntercomAudio packet; receiver deduplicates instantly by `seq`.
@@ -159,6 +186,12 @@ private:
     std::atomic<uint64_t> tx_pkts_{0};
     std::atomic<uint64_t> rx_pkts_{0};
     std::atomic<uint64_t> dup_drops_{0};
+    std::atomic<uint64_t> tx_bytes_{0};
+    std::atomic<uint64_t> rx_bytes_{0};
+    std::atomic<uint64_t> fec_recovered_{0};
+    std::atomic<uint64_t> plc_concealed_{0};
+    std::atomic<int> voice_bitrate_bps_{16000};
+    std::atomic<int> voice_frame_ms_{20};
     std::atomic<bool> wifi_redundancy_{false};
     std::atomic<uint32_t> dup_stagger_us_{1500};
     uint32_t origin_id_ = 1;

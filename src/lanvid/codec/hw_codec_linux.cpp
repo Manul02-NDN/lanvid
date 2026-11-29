@@ -5,6 +5,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "codec/video_codec_common.hpp"
@@ -103,6 +104,7 @@ public:
         if (ctx_) {
             ctx_->bit_rate = int64_t(bitrate_kbps_) * 1000LL;
             ctx_->rc_max_rate = ctx_->bit_rate;
+            ctx_->rc_buffer_size = int(std::clamp<int64_t>(ctx_->bit_rate / 4, 250000LL, 25000000LL));
             return true;
         }
         return false;
@@ -132,12 +134,14 @@ private:
             av_opt_set(ctx_->priv_data, "preset", "p1", 0);
             av_opt_set(ctx_->priv_data, "tune", "ull", 0);
             av_opt_set(ctx_->priv_data, "zerolatency", "1", 0);
+            av_opt_set(ctx_->priv_data, "forced-idr", "1", 0);
             av_opt_set(ctx_->priv_data, "rc", "cbr", 0);
         } else if (std::strcmp(name, "libx264") == 0) {
             av_opt_set(ctx_->priv_data, "preset", "ultrafast", 0);
             av_opt_set(ctx_->priv_data, "tune", "zerolatency", 0);
             av_opt_set(ctx_->priv_data, "forced-idr", "1", 0);
-            av_opt_set(ctx_->priv_data, "x264-params", "repeat-headers=1:bframes=0:open-gop=0", 0);
+            av_opt_set(ctx_->priv_data, "x264-params",
+                       "repeat-headers=1:bframes=0:open-gop=0:scenecut=0", 0);
         } else if (std::strcmp(name, "libx265") == 0) {
             av_opt_set(ctx_->priv_data, "preset", "ultrafast", 0);
             av_opt_set(ctx_->priv_data, "tune", "zerolatency", 0);
@@ -183,22 +187,36 @@ private:
 
     bool encode_current_frame(EncodedVideoPacket& out) {
         out.data.clear();
-        frame_->pts = frame_index_++;
-        const bool want_idr = force_idr_.exchange(false, std::memory_order_acq_rel);
+        const int64_t cur_idx = frame_index_++;
+        frame_->pts = cur_idx;
+        const bool want_idr = force_idr_.exchange(false, std::memory_order_acq_rel) ||
+                              (keyint_ > 0 && (cur_idx % int64_t(keyint_)) == 0);
         frame_->pict_type = want_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
 #ifdef AV_FRAME_FLAG_KEY
         if (want_idr) frame_->flags |= AV_FRAME_FLAG_KEY;
         else frame_->flags &= ~AV_FRAME_FLAG_KEY;
 #endif
 
-        if (avcodec_send_frame(ctx_, frame_) < 0) return false;
-        if (avcodec_receive_packet(ctx_, pkt_) < 0) return false;
+        int send_rc = avcodec_send_frame(ctx_, frame_);
+        if (send_rc == AVERROR(EAGAIN)) {
+            while (avcodec_receive_packet(ctx_, pkt_) == 0) {
+                av_packet_unref(pkt_);
+            }
+            send_rc = avcodec_send_frame(ctx_, frame_);
+        }
+        if (send_rc < 0) return false;
 
-        out.data.assign(pkt_->data, pkt_->data + pkt_->size);
-        bool is_kf = (pkt_->flags & AV_PKT_FLAG_KEY) != 0;
+        bool got_pkt = false;
+        bool is_kf = false;
+        while (avcodec_receive_packet(ctx_, pkt_) == 0) {
+            out.data.assign(pkt_->data, pkt_->data + pkt_->size);
+            is_kf = (pkt_->flags & AV_PKT_FLAG_KEY) != 0;
+            av_packet_unref(pkt_);
+            got_pkt = true;
+        }
+        if (!got_pkt || out.data.empty()) return false;
+
         bool has_cfg = false;
-        av_packet_unref(pkt_);
-
         annexb_normalize_access_unit(codec_, out.data, cached_params_, is_kf, has_cfg);
         out.is_keyframe = is_kf;
         out.has_codec_config = has_cfg;
@@ -243,7 +261,10 @@ public:
         if (!ctx_) return false;
         ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
         ctx_->flags2 |= AV_CODEC_FLAG2_FAST;
-        ctx_->thread_count = 1;  // single-frame zero-latency decode
+        // Slice-only threading keeps 0-frame decode latency (explicitly disables FF_THREAD_FRAME lag)
+        // while still utilizing multiple cores for 1080p60/4K60 decoding on Linux.
+        ctx_->thread_type = FF_THREAD_SLICE;
+        ctx_->thread_count = std::clamp<int>(int(std::thread::hardware_concurrency()), 1, 4);
         if (avcodec_open2(ctx_, avc, nullptr) < 0) {
             shutdown();
             return false;
@@ -261,41 +282,24 @@ public:
         av_packet_unref(pkt_);
         if (av_new_packet(pkt_, int(size)) < 0) return false;
         std::memcpy(pkt_->data, data, size);
-        const int send_rc = avcodec_send_packet(ctx_, pkt_);
-        av_packet_unref(pkt_);
-        if (send_rc < 0) return false;
-        if (avcodec_receive_frame(ctx_, frame_) < 0) return false;
-
-        const int w = frame_->width;
-        const int h = frame_->height;
+        int send_rc = avcodec_send_packet(ctx_, pkt_);
         bool ok = false;
-        if (w > 0 && h > 0 && frame_->format == AV_PIX_FMT_NV12 &&
-            frame_->data[0] && frame_->data[1] && frame_->linesize[0] >= w && frame_->linesize[1] >= w) {
-            nv12_to_packed_rgb(frame_->data[0], frame_->linesize[0], frame_->data[1],
-                               frame_->linesize[1], w, h, output_order, out_image);
-            ok = true;
-        } else if (w > 0 && h > 0 &&
-                   (frame_->format == AV_PIX_FMT_YUV420P || frame_->format == AV_PIX_FMT_YUVJ420P) &&
-                   frame_->data[0] && frame_->data[1] && frame_->data[2] &&
-                   frame_->linesize[0] >= w && frame_->linesize[1] >= (w >> 1) && frame_->linesize[2] >= (w >> 1)) {
-            // Interleave I420 U/V into scratch NV12 UV plane and reuse fast studio conversion
-            const size_t uv_sz = size_t(w) * size_t((h + 1) / 2);
-            if (uv_tmp_.size() < uv_sz) uv_tmp_.resize(uv_sz);
-            const int cw = w >> 1, ch = h >> 1;
-            for (int y = 0; y < ch; ++y) {
-                const uint8_t* su = frame_->data[1] + size_t(y) * size_t(frame_->linesize[1]);
-                const uint8_t* sv = frame_->data[2] + size_t(y) * size_t(frame_->linesize[2]);
-                uint8_t* duv = uv_tmp_.data() + size_t(y) * size_t(w);
-                for (int x = 0; x < cw; ++x) {
-                    duv[x * 2 + 0] = su[x];
-                    duv[x * 2 + 1] = sv[x];
-                }
+        if (send_rc == AVERROR(EAGAIN)) {
+            // Drain stale buffered DPB frame(s) before re-submitting packet so decoder never wedges.
+            while (avcodec_receive_frame(ctx_, frame_) == 0) {
+                if (convert_avframe_to_image(frame_, output_order, out_image)) ok = true;
+                av_frame_unref(frame_);
             }
-            nv12_to_packed_rgb(frame_->data[0], frame_->linesize[0], uv_tmp_.data(), w, w, h,
-                               output_order, out_image);
-            ok = true;
+            send_rc = avcodec_send_packet(ctx_, pkt_);
         }
-        av_frame_unref(frame_);
+        av_packet_unref(pkt_);
+        if (send_rc < 0) return ok;
+
+        // Always drain to the latest available decoded frame so hidden DPB lag cannot accumulate.
+        while (avcodec_receive_frame(ctx_, frame_) == 0) {
+            if (convert_avframe_to_image(frame_, output_order, out_image)) ok = true;
+            av_frame_unref(frame_);
+        }
         return ok;
     }
 
@@ -308,6 +312,37 @@ public:
     bool is_hardware() const override { return false; }
 
 private:
+    bool convert_avframe_to_image(const AVFrame* f, PixelOrder output_order, Image& out_image) {
+        const int w = f->width;
+        const int h = f->height;
+        if (w > 0 && h > 0 && f->format == AV_PIX_FMT_NV12 &&
+            f->data[0] && f->data[1] && f->linesize[0] >= w && f->linesize[1] >= w) {
+            nv12_to_packed_rgb(f->data[0], f->linesize[0], f->data[1],
+                               f->linesize[1], w, h, output_order, out_image);
+            return true;
+        }
+        if (w > 0 && h > 0 &&
+            (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) &&
+            f->data[0] && f->data[1] && f->data[2] &&
+            f->linesize[0] >= w && f->linesize[1] >= (w >> 1) && f->linesize[2] >= (w >> 1)) {
+            const size_t uv_sz = size_t(w) * size_t((h + 1) / 2);
+            if (uv_tmp_.size() < uv_sz) uv_tmp_.resize(uv_sz);
+            const int cw = w >> 1, ch = h >> 1;
+            for (int y = 0; y < ch; ++y) {
+                const uint8_t* su = f->data[1] + size_t(y) * size_t(f->linesize[1]);
+                const uint8_t* sv = f->data[2] + size_t(y) * size_t(f->linesize[2]);
+                uint8_t* duv = uv_tmp_.data() + size_t(y) * size_t(w);
+                for (int x = 0; x < cw; ++x) {
+                    duv[x * 2 + 0] = su[x];
+                    duv[x * 2 + 1] = sv[x];
+                }
+            }
+            nv12_to_packed_rgb(f->data[0], f->linesize[0], uv_tmp_.data(), w, w, h,
+                               output_order, out_image);
+            return true;
+        }
+        return false;
+    }
     void shutdown() {
         if (pkt_) av_packet_free(&pkt_);
         if (frame_) av_frame_free(&frame_);
