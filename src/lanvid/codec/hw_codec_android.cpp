@@ -199,7 +199,11 @@ public:
         const int uv_rows_min = (height_ + 1) / 2;
         const int uv_rows_full = (in_slice_h_ + 1) / 2;
         const size_t y_plane_sz = size_t(in_stride_) * size_t(in_slice_h_);
-        const size_t nv12_min_sz = y_plane_sz + size_t(in_stride_) * size_t(uv_rows_min);
+        // Tight minimum: the last chroma row needs only `width_` bytes, not a full stride. Exynos
+        // (Pixel 8 Pro) allocates exactly that (e.g. 3133432 vs 3133440 B for 1080x1920 @ stride
+        // 1088); requiring the padded size dropped every frame.
+        const size_t nv12_min_sz =
+            y_plane_sz + size_t(in_stride_) * size_t(uv_rows_min - 1) + size_t(width_);
         const size_t nv12_full_sz = y_plane_sz + size_t(in_stride_) * size_t(uv_rows_full);
         if (nv12_.size() != nv12_full_sz) nv12_.assign(nv12_full_sz, 128);
         packed_rgb_to_nv12(img, nv12_.data(), in_stride_, nv12_.data() + y_plane_sz, in_stride_);
@@ -217,7 +221,11 @@ public:
         const int uv_rows_min = (height_ + 1) / 2;
         const int uv_rows_full = (in_slice_h_ + 1) / 2;
         const size_t y_plane_sz = size_t(in_stride_) * size_t(in_slice_h_);
-        const size_t nv12_min_sz = y_plane_sz + size_t(in_stride_) * size_t(uv_rows_min);
+        // Tight minimum: the last chroma row needs only `width_` bytes, not a full stride. Exynos
+        // (Pixel 8 Pro) allocates exactly that (e.g. 3133432 vs 3133440 B for 1080x1920 @ stride
+        // 1088); requiring the padded size dropped every frame.
+        const size_t nv12_min_sz =
+            y_plane_sz + size_t(in_stride_) * size_t(uv_rows_min - 1) + size_t(width_);
         const size_t nv12_full_sz = y_plane_sz + size_t(in_stride_) * size_t(uv_rows_full);
         if (nv12_.size() != nv12_full_sz) nv12_.assign(nv12_full_sz, 128);
         yuv420_to_nv12(yuv, width_, height_, nv12_.data(), in_stride_, nv12_.data() + y_plane_sz,
@@ -259,7 +267,7 @@ private:
         const size_t y_sz = size_t(in_stride_) * size_t(in_slice_h_);
         const size_t c_plane_sz = size_t(c_stride) * size_t(c_slice_h);
         const size_t full_sz = y_sz + c_plane_sz * 2;
-        const size_t min_sz = y_sz + c_plane_sz + size_t(c_stride) * size_t(c_h);
+        const size_t min_sz = y_sz + c_plane_sz + size_t(c_stride) * size_t(c_h - 1) + size_t(c_w);
         if (i420_.size() != full_sz) i420_.assign(full_sz, 128);
         std::memcpy(i420_.data(), y_src, y_sz);
         uint8_t* u_dst = i420_.data() + y_sz;
@@ -297,11 +305,17 @@ private:
         size_t in_cap = 0;
         uint8_t* in_buf = AMediaCodec_getInputBuffer(codec_obj_, size_t(in_idx), &in_cap);
         if (!in_buf || in_cap < min_sz) {
+            if (!warned_small_input_) {
+                warned_small_input_ = true;
+                __android_log_print(ANDROID_LOG_ERROR, "LanVidCodec",
+                                    "Encoder input buffer too small: cap=%zu need>=%zu (stride=%d slice_h=%d)",
+                                    in_cap, min_sz, in_stride_, in_slice_h_);
+            }
             // Return buffer index to MediaCodec so we never leak input buffers and freeze the pipeline.
             AMediaCodec_queueInputBuffer(codec_obj_, size_t(in_idx), 0, 0, 0, 0);
             return false;
         }
-        const size_t copy_sz = (in_cap >= full_sz) ? full_sz : min_sz;
+        const size_t copy_sz = std::min(full_sz, in_cap);
         std::memcpy(in_buf, nv12, copy_sz);
         // Real monotonic PTS so MediaCodec's CBR/rate-controller tracks actual capture FPS instead of
         // synthetic fixed intervals when camera frame pacing drifts slightly.
@@ -357,6 +371,7 @@ private:
     VideoCodecId codec_;
     AMediaCodec* codec_obj_ = nullptr;
     bool started_ = false;
+    bool warned_small_input_ = false;
     int width_ = 0;
     int height_ = 0;
     int in_stride_ = 0;
