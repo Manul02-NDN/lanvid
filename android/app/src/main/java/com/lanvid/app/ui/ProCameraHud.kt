@@ -39,6 +39,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanvid.app.StabilizationLevel
@@ -573,6 +575,11 @@ fun ProIntercomStrip(
             }
         }
 
+        // Narrow screens or a large system font (e.g. Galaxy S21 defaults) clipped "IFB Вимк" off the
+        // right edge. Compact mode keeps every control visible: state is shown by the dot/colour.
+        val cfg = LocalConfiguration.current
+        val compact = cfg.screenWidthDp / LocalDensity.current.fontScale < 400f
+        val gap = if (compact) 4.dp else 6.dp
         Surface(
             color = Studio.hudBar,
             shape = RoundedCornerShape(999.dp),
@@ -586,8 +593,8 @@ fun ProIntercomStrip(
             Row(
                 Modifier
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .padding(horizontal = if (compact) 6.dp else 8.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.spacedBy(gap),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 // Dedicated independent Intercom power toggle
@@ -603,7 +610,7 @@ fun ProIntercomStrip(
                     border = BorderStroke(0.75.dp, if (state.intercomActive) dotCol else Studio.border),
                 ) {
                     Row(
-                        Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        Modifier.padding(horizontal = if (compact) 8.dp else 10.dp, vertical = 5.dp),
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -614,7 +621,7 @@ fun ProIntercomStrip(
                                 .background(dotCol)
                         )
                         Text(
-                            if (state.intercomActive) "Інтерком" else "Інтерком Вимк",
+                            if (state.intercomActive || compact) "Інтерком" else "Інтерком Вимк",
                             color = if (state.intercomActive) Studio.green else Studio.text2,
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 11.sp,
@@ -646,10 +653,10 @@ fun ProIntercomStrip(
                                 }
                             )
                         }
-                        .padding(horizontal = 12.dp, vertical = 5.dp)
+                        .padding(horizontal = if (compact) 9.dp else 12.dp, vertical = 5.dp)
                 ) {
                     Text(
-                        if (talking) "Мікрофон ●" else "PTT",
+                        if (talking) (if (compact) "● PTT" else "Мікрофон ●") else "PTT",
                         color = if (talking) Color.White else if (state.intercomActive) Studio.text else Studio.text2,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 11.sp,
@@ -686,7 +693,7 @@ fun ProIntercomStrip(
                 }
 
                 val ifbListening = state.intercomActive && !state.ifbMuted
-                StudioPill(if (ifbListening) "IFB" else "IFB Вимк", ifbListening) {
+                StudioPill(if (ifbListening || compact) "IFB" else "IFB Вимк", ifbListening) {
                     if (!state.intercomActive) {
                         if (onEnsureIntercomActive()) {
                             onStateChange(state.copy(intercomActive = true, ifbMuted = false))
