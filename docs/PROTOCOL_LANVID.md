@@ -1,4 +1,4 @@
-# LanVid Video Protocol — LVSP v1 & LVC Codec (v3.0.0)
+# LanVid Video Protocol — LVSP v1 & LVC Codec (SDK v3.1.0)
 
 Ultra-low-latency LAN video + 2-channel stereo audio streaming protocol, slice-parallel SIMD codec (`LVC`), hardware H.264/H.265 transport, Multi-Cam reception, ISO recording, virtual camera VideoBus, and camera Tally/Intercom.
 

@@ -1,8 +1,9 @@
-# LanVid Video SDK (`v3.0.0`) & CrossLink Audio SDK (`v1.0.0`) — Developer Guide
+# LanVid Video SDK (`v3.1.0`) & CrossLink Audio SDK (`v1.0.0`) — Developer Guide
 
 Два повністю відокремлених, взаємно очищених C++20 / C ABI SDK без спільних глобальних станів і без перехресних залежностей:
 
-1. **LanVid Video SDK (`v3.0.0`)** — відео по LAN (`LVC DCT` AVX2/NEON, HW `H.264`/`H.265`, XOR FEC, AIMD/PLI), **2-канальне стерео аудіо** (48 kHz PCM16/F32), Multi-Cam (до 16 камер), `VideoPlayoutBuffer`, ISO Recorder, Virtual Camera `VideoBus`, Tally та Duplex Intercom.
+1. **LanVid Video SDK (`v3.1.0`)** — відео по LAN (`LVC DCT` AVX2/NEON, HW `H.264`/`H.265`, XOR FEC, AIMD/PLI), **2-канальне стерео аудіо** (48 kHz PCM16/F32), Multi-Cam (до 16 камер), `VideoPlayoutBuffer`, ISO Recorder, Virtual Camera `VideoBus`, Tally та Duplex Intercom.
+   > Обгортки `lanvid::` (C++), `LanVidKit` (Swift), `lanvid_sdk.py` і `com.lanvid.sdk` (Kotlin) покривають Sender / Receiver / Discovery. Multi-Cam, ISO Recorder, VideoBus, Tally та Intercom поки доступні лише через C ABI (`lv_multicam_*` — разом з ISO і VideoBus, `lv_tally_*`, `lv_intercom_*` у `lanvid_sdk.h`).
 2. **CrossLink Audio SDK (`v1.0.0`)** — 64-канальний фазово-когерентний студійний AoIP (48/96 kHz, `MasterClock`, XOR FEC + NACK, 1+1 Wi-Fi redundancy, Dual-NIC failover), Full-Duplex 64×64 DAW SHM Bus (`CrossLinkAudioBus_v1`), `ChannelPatchbay`, MIDI 2.0, `ControlSync`, Personal Monitor Bus та Layer-2 Grid DSP.
 
 ---
@@ -12,8 +13,8 @@
 ### 1. Інтерактивні інсталятори
 - **macOS / Linux:** `./scripts/install_sdk.sh` (або `--mode all|video|audio --prefix /usr/local`)
 - **Windows PowerShell:** `.\scripts\install_sdk.ps1` (або `-Mode all|video|audio -Prefix C:\SDK`)
-- **macOS GUI `.pkg` / `.dmg`:** `./sdk/apple/build_macos_pkg.sh` -> відкрийте `dist/apple/LanVidCrossLinkSDK-v3.0.0-macOS.pkg` та оберіть у меню Customize:
-  - ☑ **LanVid Video SDK v3.0.0** (`/usr/local/LanVidSDK`, команда `lanvid-sdk-info`)
+- **macOS GUI `.pkg` / `.dmg`:** `./sdk/apple/build_macos_pkg.sh` -> відкрийте `dist/apple/LanVidCrossLinkSDK-v3.1.0-macOS.pkg` та оберіть у меню Customize:
+  - ☑ **LanVid Video SDK v3.1.0** (`/usr/local/LanVidSDK`, команда `lanvid-sdk-info`)
   - ☑ **CrossLink Audio SDK v1.0.0** (`/usr/local/CrossLinkSDK`, команда `crosslink-sdk-info`)
 
 ### 2. Збірка пакета SDK через Python
@@ -70,7 +71,7 @@ target_link_libraries(my_studio_app PRIVATE LanVidSDK::Video CrossLinkSDK::Audio
 - Збірка XCFramework: `./sdk/apple/build_xcframework.sh --protocol all|video|audio`.
 
 ### 3. Android Kotlin AAR (`sdk/android/`)
-- `:lanvid-sdk` -> `dist/android/lanvid-video-sdk-3.0.0.aar` (`com.lanvid.sdk.*`, зібрано з `LANVID_SDK_COMPONENTS=VIDEO`)
+- `:lanvid-sdk` -> `dist/android/lanvid-video-sdk-3.1.0.aar` (`com.lanvid.sdk.*`, зібрано з `LANVID_SDK_COMPONENTS=VIDEO`)
 - `:crosslink-sdk` -> `dist/android/crosslink-audio-sdk-1.0.0.aar` (`com.crosslink.sdk.*`, зібрано з `LANVID_SDK_COMPONENTS=AUDIO`)
 ```bash
 cd sdk/android
@@ -79,7 +80,7 @@ gradle --no-daemon :lanvid-sdk:exportAar :crosslink-sdk:exportAar
 
 ### 4. Python (`ctypes` + опціональний `numpy`)
 ```python
-# Відео + 2ch стерео (LanVid v3.0.0)
+# Відео + 2ch стерео (LanVid v3.1.0)
 from lanvid_sdk import LanVidSDK, LanVidSender, LanVidReceiver
 
 # 64-канальний AoIP + MIDI 2.0 + Audio Node Discovery (CrossLink v1.0.0)
