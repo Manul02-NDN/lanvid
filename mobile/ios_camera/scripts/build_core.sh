@@ -8,20 +8,24 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 OUT="$HERE/build"
 DEPLOY="16.0"
+SDK_VER="$(sed -n 's/^project(lanvid VERSION \([0-9.]*\).*/\1/p' "$ROOT/CMakeLists.txt" | head -n 1)"
 GEN="Unix Makefiles"; command -v ninja >/dev/null 2>&1 && GEN="Ninja"
 
 rm -rf "$OUT/LanVidCore.xcframework" "$OUT/fw-ios" "$OUT/fw-sim"
 mkdir -p "$OUT"
 
+OPUS_SRC=""
 slice() {  # name sysroot archs neon
   local b="$OUT/core-$1"
   cmake -S "$ROOT" -B "$b" -G "$GEN" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$2" \
     -DCMAKE_OSX_ARCHITECTURES="$3" -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOY" \
     -DLANVID_SDK_COMPONENTS=VIDEO -DLANVID_SDK_CORE_ONLY=ON -DLANVID_BUILD_SHARED=OFF \
-    -DLANVID_BUILD_TESTS=OFF -DLANVID_ENABLE_AVX2=OFF -DLANVID_ENABLE_NEON="$4" >/dev/null
+    -DLANVID_BUILD_TESTS=OFF ${OPUS_SRC:+"-DFETCHCONTENT_SOURCE_DIR_OPUS=$OPUS_SRC"} -DLANVID_ENABLE_AVX2=OFF -DLANVID_ENABLE_NEON="$4" >/dev/null
   cmake --build "$b" --target lanvid_core --parallel "$(sysctl -n hw.ncpu)"
   merge_opus "$b"
+  # Reuse the first slice's libopus checkout instead of git-cloning it again for every slice.
+  if [ -z "$OPUS_SRC" ] && [ -f "$b/_deps/opus-src/CMakeLists.txt" ]; then OPUS_SRC="$b/_deps/opus-src"; fi
 }
 
 merge_opus() {
@@ -39,7 +43,7 @@ make_ios_fw() {
   cp "$lib_a" "$fw/LanVidCore"
   cp "$ROOT/sdk/include/lanvid/"*.h "$fw/Headers/"
   cp "$ROOT/sdk/apple/installer/module.modulemap" "$fw/Modules/module.modulemap"
-  cat > "$fw/Info.plist" <<'PLIST'
+  cat > "$fw/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -50,8 +54,8 @@ make_ios_fw() {
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>LanVidCore</string>
   <key>CFBundlePackageType</key><string>FMWK</string>
-  <key>CFBundleShortVersionString</key><string>3.1.0</string>
-  <key>CFBundleVersion</key><string>3.1.0</string>
+  <key>CFBundleShortVersionString</key><string>$SDK_VER</string>
+  <key>CFBundleVersion</key><string>$SDK_VER</string>
 </dict>
 </plist>
 PLIST
