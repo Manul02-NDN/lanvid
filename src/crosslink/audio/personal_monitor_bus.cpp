@@ -422,6 +422,7 @@ bool PersonalMonitorServer::start(uint16_t bind_port, const std::string& bind_ip
 
 bool PersonalMonitorServer::set_network_interfaces(const std::string& primary_ip,
                                                    const std::string& secondary_ip) {
+    std::lock_guard<std::mutex> plk(poll_mu_);  // sec_sock_ is reopened below
     std::lock_guard<std::mutex> lk(mu_);
     primary_nic_ip_ = (primary_ip == "auto" || primary_ip == "0.0.0.0") ? std::string() : primary_ip;
     secondary_nic_ip_ = (secondary_ip == "auto" || secondary_ip == "0.0.0.0") ? std::string() : secondary_ip;
@@ -847,6 +848,7 @@ void PersonalMonitorServer::stop() {
     pacer_stop_.store(true, std::memory_order_release);
     if (pacer_.joinable()) pacer_.join();
     running_.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> plk(poll_mu_);  // wait for an in-flight poll_control() on another thread
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& s : slots_) {
         destroy_slot_flow_codecs_locked(s);
@@ -1123,6 +1125,8 @@ void PersonalMonitorServer::handle_control_packet(const PacketHeader&, const uin
 
 void PersonalMonitorServer::poll_control() {
     if (!running_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> plk(poll_mu_);
+    if (!running_.load(std::memory_order_acquire)) return;  // stop() won the race
     uint8_t buf[2048];
     Endpoint src{};
     const uint64_t now = now_us();

@@ -328,6 +328,9 @@ private:
     UdpSocket sock_;
     UdpSocket sec_sock_;
     UdpSocket disc_sock_;
+    // Serialises poll_control() (pacer / host server thread) against stop() and
+    // set_network_interfaces(), which close or reopen the sockets it reads. Lock order: poll_mu_ -> mu_.
+    std::mutex poll_mu_;
     mutable std::mutex mu_;
     std::array<ClientSlot, kMaxMonitorClients> slots_{};
     std::deque<PendingFlowDup> flow_dups_;
