@@ -69,6 +69,7 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
 
     var selectedScene by remember { mutableStateOf("static_tripod") }
     var lockShutter10ms by remember { mutableStateOf(true) }
+    var enableOis by remember { mutableStateOf(false) } // OFF for Scene 1 (tripod), ON for Scenes 2..4
     var includeHevc by remember { mutableStateOf(true) }
     var isCapturing by remember { mutableStateOf(false) }
     var capFrames by remember { mutableIntStateOf(0) }
@@ -78,13 +79,17 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
     var liveIso10ms by remember { mutableIntStateOf(cameraStreamer.labPredictedIso10ms) }
     var liveBoost by remember { mutableIntStateOf(cameraStreamer.labPreviewAeBoost) }
     var livePhysId by remember { mutableStateOf(cameraStreamer.labActivePhysicalId) }
+    val effectiveTag = remember(selectedScene, enableOis) {
+        if (selectedScene == "pan_roll_imu" && !enableOis) "pan_roll_imu_ois_off" else selectedScene
+    }
     var statusLine by remember { mutableStateOf("Готово · папка: ${labDir.absolutePath}") }
-    var lastY4mPath by remember(selectedScene) {
-        val f = File(labDir, "$selectedScene.y4m")
+    var lastY4mPath by remember(effectiveTag) {
+        val f = File(labDir, "$effectiveTag.y4m")
         mutableStateOf(if (f.exists()) f.absolutePath else "")
     }
-    val selectedSceneTitle = remember(selectedScene) {
-        scenes.firstOrNull { it.first == selectedScene }?.second ?: selectedScene
+    val selectedSceneTitle = remember(selectedScene, enableOis) {
+        val base = scenes.firstOrNull { it.first == selectedScene }?.second ?: selectedScene
+        if (selectedScene == "pan_roll_imu" && !enableOis) "$base · OIS OFF" else base
     }
 
     LaunchedEffect(isCapturing, isReplaying) {
@@ -143,8 +148,7 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
                 if (!isCapturing && !isReplaying) {
                     selectedScene = id
                     lockShutter10ms = (id != "low_light")
-                    val f = File(labDir, "$id.y4m")
-                    lastY4mPath = if (f.exists()) f.absolutePath else ""
+                    enableOis = (id != "static_tripod")
                 }
             }
         }
@@ -152,6 +156,9 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
 
     SwitchRow("Ручна витримка 10 мс (1/100с, AE OFF)", lockShutter10ms, enabled = !isCapturing && !isReplaying) {
         lockShutter10ms = it
+    }
+    SwitchRow("Апаратний OIS (OFF=Штатив, ON=З рук)", enableOis, enabled = !isCapturing && !isReplaying) {
+        enableOis = it
     }
     SwitchRow("Включити HEVC у матрицю реплею", includeHevc, enabled = !isCapturing && !isReplaying) {
         includeHevc = it
@@ -174,16 +181,18 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
                         cameraStreamer.stopUllcLabRawCapture()
                     } else {
                         capFrames = 0
+                        val captureTag = effectiveTag
                         val started = cameraStreamer.startUllcLabRawCapture(
                             outDir = labDir.absolutePath,
-                            sceneTag = selectedScene,
+                            sceneTag = captureTag,
                             maxFrames = 360, // 6.0 s @ 60 fps (~1.12 GB, safe on 8 GB S21)
                             lock10msShutter = lockShutter10ms,
+                            enableHardwareOis = enableOis,
                             isoOverride = if (selectedScene == "low_light") 1200 else 400,
                             onProgress = { cur, tot ->
                                 capFrames = cur
                                 capMax = tot
-                                statusLine = "Запис $selectedScene: $cur / $tot кадрів..."
+                                statusLine = "Запис $captureTag: $cur / $tot кадрів..."
                             },
                             onFinished = { jsonStr ->
                                 isCapturing = false
@@ -228,7 +237,7 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
                     if (!canReplay) return@clickableNoRipple
                     isReplaying = true
                     val y4m = lastY4mPath
-                    val tag = selectedScene
+                    val tag = effectiveTag
                     scope.launch {
                         val resJson = withContext(Dispatchers.IO) {
                             LanVidNative.nativeUllcLabRunReplaySuite(

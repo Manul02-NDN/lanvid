@@ -1044,6 +1044,7 @@ class Camera2Streamer(private val context: Context) {
         sceneTag: String,
         maxFrames: Int = 360,
         lock10msShutter: Boolean = true,
+        enableHardwareOis: Boolean = (sceneTag != "static_tripod"),
         isoOverride: Int = 400,
         onProgress: (Int, Int) -> Unit,
         onFinished: (String) -> Unit
@@ -1095,10 +1096,10 @@ class Camera2Streamer(private val context: Context) {
                     req.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
                 }
                 val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
-                if (stabilizationLevel != StabilizationLevel.OFF &&
-                    oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
-                ) {
+                if (enableHardwareOis && oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
                     req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                } else if (oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)) {
+                    req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
                 }
 
                 // Enable hardware OIS shift telemetry if exposed by Camera2 HAL
