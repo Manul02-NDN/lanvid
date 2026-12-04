@@ -395,6 +395,26 @@ struct CameraSettingsView: View {
                                 }
                             }
                             Divider().overlay(s.border)
+                            // Live photometric & AE->10ms exposure invariant chips (prevents under-exposure / maxISO clipping!)
+                            let yOk = (ullcLab.liveMeanY >= 92.0 && ullcLab.liveMeanY <= 132.0)
+                            let isoOk = !ullcLab.lockShutter10ms || (ullcLab.liveIsoAt10ms <= ullcLab.liveMaxIso * 1.02)
+                            HStack(spacing: 6) {
+                                Text(String(format: "Ȳ = %.1f [95..125]", ullcLab.liveMeanY))
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(yOk ? .green : .orange)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(s.surface2))
+                                Text(String(format: "ISO@10мс = %.0f / max %.0f%@",
+                                            ullcLab.liveIsoAt10ms,
+                                            ullcLab.liveMaxIso,
+                                            isoOk ? "" : " (!)" ))
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(isoOk ? .green : .orange)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(s.surface2))
+                            }
                             Toggle(tr("Ручна витримка 10 мс (1/100с, AE Lock)", "10 ms Manual Shutter (1/100s)"),
                                    isOn: $ullcLab.lockShutter10ms)
                                 .font(.system(size: 13))

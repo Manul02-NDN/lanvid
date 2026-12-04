@@ -21,6 +21,7 @@ final class UllcLabFastSink: @unchecked Sendable {
     private var onProgress: (@Sendable (Int32, Int32) -> Void)?
     private var onFull: (@Sendable () -> Void)?
     private var maxFrames: Int32 = 360
+    private var previewSampleTick: UInt32 = 0
 
     func arm(
         maxFrames: Int32,
@@ -49,6 +50,66 @@ final class UllcLabFastSink: @unchecked Sendable {
             self.iso = iso
             self.lensPos = lensPos
             lock.unlock()
+        }
+    }
+
+    /// Lightweight ~4 Hz (every 15th preview frame) 32x18 grid luma + AE exposure invariant meter for iOS ULLC Lab UI.
+    func samplePreviewPhotometry(pb: CVImageBuffer, device: AVCaptureDevice?) {
+        previewSampleTick &+= 1
+        guard (previewSampleTick % 15) == 0 else { return }
+        guard !isActive else { return }
+        guard CVPixelBufferGetPlaneCount(pb) >= 1 else { return }
+
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        let w = CVPixelBufferGetWidthOfPlane(pb, 0)
+        let h = CVPixelBufferGetHeightOfPlane(pb, 0)
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+        var sumY: UInt64 = 0
+        var cntY: UInt64 = 0
+        if w >= 64, h >= 36, let base = CVPixelBufferGetBaseAddressOfPlane(pb, 0)?.assumingMemoryBound(to: UInt8.self) {
+            let stepX = max(1, w / 32)
+            let stepY = max(1, h / 18)
+            var yy = stepY / 2
+            while yy < h {
+                let row = base.advanced(by: yy * stride)
+                var xx = stepX / 2
+                while xx < w {
+                    sumY &+= UInt64(row[xx])
+                    cntY &+= 1
+                    xx += stepX
+                }
+                yy += stepY
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+        guard cntY > 0 else { return }
+
+        // Note: preview runs in 420v (video range 16..235), while ULLC capture runs in 420f (full range 0..255).
+        // Convert 420v mean Y to equivalent 420f full-range luma if buffer is 420v so [95..125] target matches .y4m!
+        let rawMean = Double(sumY) / Double(cntY)
+        let pf = CVPixelBufferGetPixelFormatType(pb)
+        let fullMean: Double
+        if pf == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            fullMean = min(255.0, max(0.0, (rawMean - 16.0) * (255.0 / 219.0)))
+        } else {
+            fullMean = rawMean
+        }
+
+        let curIso = device?.iso ?? 0.0
+        let expSec = device.map { CMTimeGetSeconds($0.exposureDuration) } ?? 0.010
+        let maxIso = device?.activeFormat.maxISO ?? 1536.0
+        let minIso = device?.activeFormat.minISO ?? 25.0
+        let iso10ms = (expSec > 0.00001) ? (curIso * Float(expSec / 0.010)) : curIso
+        let expMs = expSec * 1000.0
+
+        Task { @MainActor in
+            let ctl = UllcLabController.shared
+            ctl.liveMeanY = fullMean
+            ctl.liveIsoAt10ms = iso10ms
+            ctl.liveMaxIso = maxIso
+            ctl.liveMinIso = minIso
+            ctl.liveCurIso = curIso
+            ctl.liveExpMs = expMs
         }
     }
 
@@ -135,6 +196,14 @@ final class UllcLabController: ObservableObject {
     @Published var statusLine: String = "Готово · Files → LanVid Camera → ullc_lab"
     @Published var lastY4mURL: URL?
 
+    // Live photometric & AE->10ms invariant readout (~4 Hz in preview)
+    @Published var liveMeanY: Double = 0.0
+    @Published var liveIsoAt10ms: Float = 0.0
+    @Published var liveMaxIso: Float = 1536.0
+    @Published var liveMinIso: Float = 25.0
+    @Published var liveCurIso: Float = 0.0
+    @Published var liveExpMs: Double = 0.0
+
     private let motionManager = CMMotionManager()
     private let motionQueue: OperationQueue = {
         let q = OperationQueue()
@@ -152,7 +221,8 @@ final class UllcLabController: ObservableObject {
         ("static_tripod", "1. Штатив", "1. Tripod"),
         ("pan_roll_imu", "2. Пан+Крен", "2. Pan+Roll"),
         ("person_track_10ms", "3. Рух 1/100", "3. Track 1/100"),
-        ("low_light", "4. Low-Light", "4. Low-Light")
+        ("low_light", "4. Low-Light", "4. Low-Light"),
+        ("combo_a15", "5. Комбо 4+1+1с", "5. Combo 4+1+1s")
     ]
 
     var labDirectoryURL: URL {
@@ -269,9 +339,17 @@ final class UllcLabController: ObservableObject {
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    (obj["ok"] as? Bool) == true {
                     let fCnt = obj["frames"] as? Int ?? 0
-                    let iCnt = obj["imu_samples"] as? Int ?? 0
                     let drops = obj["ring_drops"] as? Int ?? 0
-                    self.statusLine = "Збережено \(self.selectedScene).y4m (\(fCnt) к., IMU \(iCnt), drops \(drops))"
+                    let meanY = obj["mean_y"] as? Double ?? 0.0
+                    let imuHz = obj["imu_hz"] as? Double ?? 0.0
+                    let fx = obj["fx"] as? Double ?? 0.0
+                    let cx = obj["cx"] as? Double ?? 0.0
+                    let cy = obj["cy"] as? Double ?? 0.0
+                    let isoVal = obj["iso"] as? Double ?? 0.0
+                    self.statusLine = String(
+                        format: "Збережено %@.y4m (%dк, Ȳ=%.1f, ISO=%.0f, fx=%.0f cx=%.0f cy=%.0f, IMU %.1fHz, drops %d)",
+                        self.selectedScene, fCnt, meanY, isoVal, fx, cx, cy, imuHz, drops
+                    )
                 } else {
                     self.statusLine = "Помилка експорту: \(json)"
                 }

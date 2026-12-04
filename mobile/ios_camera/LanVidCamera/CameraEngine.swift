@@ -3107,7 +3107,7 @@ final class CameraEngine: NSObject, ObservableObject {
     func syncCaptureConnectionOrientation() {
         let orient = currentVideoOrientation()
         sessionQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.ullcLabOrientationLocked else { return }
             for out in self.singleSession.outputs {
                 if let conn = out.connection(with: .video), conn.isVideoOrientationSupported, conn.videoOrientation != orient {
                     conn.videoOrientation = orient
@@ -3719,6 +3719,8 @@ final class CameraEngine: NSObject, ObservableObject {
 
     // MARK: - ULLC Lab (Gate M1) 420f Raw Capture & Intrinsic Matrix Configuration
 
+    private nonisolated(unsafe) var ullcLabOrientationLocked: Bool = false
+
     func prepareForUllcLabCapture(
         enable: Bool,
         lock10msShutter: Bool,
@@ -3736,7 +3738,27 @@ final class CameraEngine: NSObject, ObservableObject {
                 return
             }
 
+            self.ullcLabOrientationLocked = enable
+
+            // Read converged AE exposure duration & ISO BEFORE switching format or locking custom 10ms shutter!
+            let preAeSec = CMTimeGetSeconds(cam.exposureDuration)
+            let preAeIso = cam.iso
+
             self.singleSession.beginConfiguration()
+            // Guarantee exact 1920x1080 60fps wide-FOV SDR format even if user had 720p/4K/30fps active in UI
+            let curDims = CMVideoFormatDescriptionGetDimensions(cam.activeFormat.formatDescription)
+            let curSupports60 = cam.activeFormat.videoSupportedFrameRateRanges.contains {
+                $0.minFrameRate <= 60.01 && $0.maxFrameRate >= 59.99
+            }
+            if enable && (curDims.width != 1920 || curDims.height != 1080 || !curSupports60) {
+                if let picked = Self.selectOptimalFormat(for: cam, targetRes: .fhd1080, targetFps: 60, targetStab: .off) {
+                    if self.singleSession.sessionPreset != .inputPriority {
+                        self.singleSession.sessionPreset = .inputPriority
+                    }
+                    Self.applyFormatAndFrameRate(to: cam, format: picked.format, targetFps: 60, hwZoom: 1.0)
+                }
+            }
+
             for out in self.singleSession.outputs {
                 if let vOut = out as? AVCaptureVideoDataOutput {
                     let pf = enable
@@ -3745,6 +3767,11 @@ final class CameraEngine: NSObject, ObservableObject {
                     vOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pf]
                 }
                 if let conn = out.connection(with: .video) {
+                    // Force unrotated native CMOS sensor orientation (.landscapeRight = 1920x1080, cx~960, cy~540)
+                    // so rolling shutter runs strictly along horizontal rows y=0..1079 and fast whips never resize mid-take!
+                    if enable && conn.isVideoOrientationSupported {
+                        conn.videoOrientation = .landscapeRight
+                    }
                     if conn.isVideoStabilizationSupported {
                         conn.preferredVideoStabilizationMode = .off
                     }
@@ -3756,9 +3783,17 @@ final class CameraEngine: NSObject, ObservableObject {
             self.singleSession.commitConfiguration()
 
             if (try? cam.lockForConfiguration()) != nil {
+                if #available(iOS 18.0, *) {
+                    if cam.activeFormat.isAutoVideoFrameRateSupported && cam.isAutoVideoFrameRateEnabled {
+                        cam.isAutoVideoFrameRateEnabled = false
+                    }
+                }
+                if cam.isGeometricDistortionCorrectionSupported && cam.isGeometricDistortionCorrectionEnabled {
+                    cam.isGeometricDistortionCorrectionEnabled = false
+                }
                 let frameDur = CMTimeMake(value: 1, timescale: 60)
                 let supports60 = cam.activeFormat.videoSupportedFrameRateRanges.contains {
-                    $0.minFrameRate <= 60.0 && $0.maxFrameRate >= 60.0
+                    $0.minFrameRate <= 60.01 && $0.maxFrameRate >= 59.99
                 }
                 if supports60 {
                     cam.activeVideoMinFrameDuration = frameDur
@@ -3767,10 +3802,17 @@ final class CameraEngine: NSObject, ObservableObject {
                 if lock10msShutter && cam.isExposureModeSupported(.custom) {
                     let minD = cam.activeFormat.minExposureDuration
                     let maxD = cam.activeFormat.maxExposureDuration
-                    var targetDur = CMTimeMake(value: 1, timescale: 100) // 10 ms
+                    var targetDur = CMTimeMake(value: 1, timescale: 100) // 10.0 ms
                     if CMTimeCompare(targetDur, minD) < 0 { targetDur = minD }
                     if CMTimeCompare(targetDur, maxD) > 0 { targetDur = maxD }
-                    let clampedIso = min(max(isoOverride, cam.activeFormat.minISO), cam.activeFormat.maxISO)
+                    // Photometric exposure invariant: ISO_locked = clamp(AE_ISO * (AE_exp / 10ms), minISO, maxISO)
+                    let targetSec = CMTimeGetSeconds(targetDur)
+                    let curSec = (preAeSec > 0.00001) ? preAeSec : CMTimeGetSeconds(cam.exposureDuration)
+                    let curIso = (preAeIso > 1.0) ? preAeIso : cam.iso
+                    let equivIso = (curSec > 0.0 && targetSec > 0.0)
+                        ? (curIso * Float(curSec / targetSec))
+                        : isoOverride
+                    let clampedIso = min(max(equivIso, cam.activeFormat.minISO), cam.activeFormat.maxISO)
                     cam.setExposureModeCustom(duration: targetDur, iso: clampedIso, completionHandler: nil)
                 } else if cam.isExposureModeSupported(.locked) {
                     // Scene 4 (Low-Light): lock converged AE so brightness neither crushes at 10ms nor drifts mid-take
@@ -3789,7 +3831,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 cam.unlockForConfiguration()
             }
 
-            // Read actual delivered pixel buffer dimensions (portrait vs landscape orientation)
+            // Read actual delivered pixel buffer dimensions (1920x1080 under .landscapeRight)
             var outW = 1920
             var outH = 1080
             let dims = CMVideoFormatDescriptionGetDimensions(cam.activeFormat.formatDescription)
@@ -3803,30 +3845,41 @@ final class CameraEngine: NSObject, ObservableObject {
                 outW = Int(portrait ? dims.height : dims.width)
                 outH = Int(portrait ? dims.width : dims.height)
             }
-            // Hardware OIS on iPhone wide lens is optical and remains physically active even with EIS .off
+            // Hardware Sensor-Shift OIS on iPhone wide lens is optical and remains physically active even with EIS .off
             let hasHwOis = cam.activeFormat.isVideoStabilizationModeSupported(.standard)
             let effFps = (cam.activeVideoMinFrameDuration.timescale > 0 && cam.activeVideoMinFrameDuration.value > 0)
                 ? Int((Double(cam.activeVideoMinFrameDuration.timescale) / Double(cam.activeVideoMinFrameDuration.value)).rounded())
                 : fallbackFps
-            // Allow 180 ms (~11 frames) for AVFoundation 420f switch, custom shutter/AE lock, and VCM spring
-            // to settle completely before frame 0 is pushed into the raw capture ring!
-            self.sessionQueue.asyncAfter(deadline: .now() + 0.18) {
+            // Allow 220 ms (~13 frames) for AVFoundation 420f switch, custom 10ms/ISO_locked sensor integration,
+            // and VCM focus lock to settle completely before frame 0 enters the raw capture ring!
+            self.sessionQueue.asyncAfter(deadline: .now() + 0.22) {
                 let settledExpNs = Int64((CMTimeGetSeconds(cam.exposureDuration) * 1e9).rounded())
-                completion(true, hasHwOis, outW, outH, max(1, effFps), settledExpNs, cam.iso, cam.lensPosition, 4.2)
+                completion(true, hasHwOis, outW, outH, max(1, effFps), settledExpNs, cam.iso, cam.lensPosition, 5.1)
             }
         }
     }
 
     func restoreFromUllcLabCapture() {
         let targetStab = stabilizationLevel
+        let restoreOrient = currentVideoOrientation()
+        let restoreRes = resolution
+        let restoreFps = fps
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            self.ullcLabOrientationLocked = false
             self.singleSession.beginConfiguration()
+            if let cam = self.primaryDevice,
+               let picked = Self.selectOptimalFormat(for: cam, targetRes: restoreRes, targetFps: restoreFps, targetStab: targetStab) {
+                Self.applyFormatAndFrameRate(to: cam, format: picked.format, targetFps: picked.effectiveFps)
+            }
             for out in self.singleSession.outputs {
                 if let vOut = out as? AVCaptureVideoDataOutput {
                     vOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
                 }
                 if let conn = out.connection(with: .video) {
+                    if conn.isVideoOrientationSupported {
+                        conn.videoOrientation = restoreOrient
+                    }
                     if conn.isCameraIntrinsicMatrixDeliverySupported {
                         conn.isCameraIntrinsicMatrixDeliveryEnabled = false
                     }
@@ -3883,6 +3936,8 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
                 )
             }
             UllcLabFastSink.shared.handleSampleBuffer(sampleBuffer, syncClock: syncClk)
+        } else {
+            UllcLabFastSink.shared.samplePreviewPhotometry(pb: pb, device: primaryDevice)
         }
 
         let w = Int32(CVPixelBufferGetWidth(pb))

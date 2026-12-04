@@ -196,6 +196,8 @@ struct AppleCaptureGlobal {
     int fps = 60;
     int max_frames = 360;
     std::atomic<bool> active{false};
+    uint64_t luma_sum = 0;
+    uint64_t luma_samples = 0;
     std::vector<CaptureFrameMeta> frames;
     std::vector<ImuGyroSample> imu;
 };
@@ -254,6 +256,8 @@ int lv_ullc_lab_apple_start_capture(const char* out_dir,
     g_apple_cap.height = height;
     g_apple_cap.fps = std::clamp(fps, 1, 240);
     g_apple_cap.max_frames = max_frames;
+    g_apple_cap.luma_sum = 0;
+    g_apple_cap.luma_samples = 0;
     g_apple_cap.frames.clear();
     g_apple_cap.frames.reserve(static_cast<size_t>(max_frames));
     g_apple_cap.imu.clear();
@@ -308,6 +312,22 @@ int lv_ullc_lab_apple_push_sample_buffer(const void* cm_sample_buffer,
     const auto* uv_ptr = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
     const int y_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(pb, 0));
     const int uv_stride = static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(pb, 1));
+
+    // Lightweight 32x18 grid luma sampling every 15th frame (< 0.02 ms) for photometric audit (Y_bar)
+    if (y_ptr && (g_apple_cap.frames.size() % 15u == 0u)) {
+        const int step_x = std::max(1, w / 32);
+        const int step_y = std::max(1, h / 18);
+        uint64_t f_sum = 0, f_cnt = 0;
+        for (int yy = step_y / 2; yy < h; yy += step_y) {
+            const uint8_t* row = y_ptr + static_cast<size_t>(yy) * static_cast<size_t>(y_stride);
+            for (int xx = step_x / 2; xx < w; xx += step_x) {
+                f_sum += row[xx];
+                ++f_cnt;
+            }
+        }
+        g_apple_cap.luma_sum += f_sum;
+        g_apple_cap.luma_samples += f_cnt;
+    }
 
     const bool ok = g_apple_cap.ring.push_nv12_frame(y_ptr, y_stride, uv_ptr, uv_stride, w, h);
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
@@ -381,10 +401,22 @@ char* lv_ullc_lab_apple_finish_capture(const char* device_model,
         std::remove(paths.raw_nv12_path.c_str());
     }
 
+    double imu_meas_hz = 0.0;
+    if (g_apple_cap.imu.size() >= 2) {
+        const int64_t dt_ns = g_apple_cap.imu.back().ts_ns - g_apple_cap.imu.front().ts_ns;
+        if (dt_ns > 0) {
+            imu_meas_hz = (static_cast<double>(g_apple_cap.imu.size() - 1u) * 1e9) / static_cast<double>(dt_ns);
+        }
+    }
+    const double mean_y = (g_apple_cap.luma_samples > 0u)
+        ? (static_cast<double>(g_apple_cap.luma_sum) / static_cast<double>(g_apple_cap.luma_samples))
+        : 0.0;
+
     CaptureSessionInfo info{};
     info.device_model      = device_model ? device_model : "iPhone";
     info.os_version        = os_version ? os_version : "iOS";
     info.scene_tag         = g_apple_cap.scene_tag;
+    info.physical_camera_id = "builtInWideAngleCamera";
     info.color_range       = "FULL";
     info.pixel_format      = "420f_NV12_to_Y4M";
     info.ts_clock_source   = "HOST_TIME_CLOCK_MACH_CONTINUOUS";
@@ -392,15 +424,20 @@ char* lv_ullc_lab_apple_finish_capture(const char* device_model,
     info.height            = g_apple_cap.height;
     info.fps               = g_apple_cap.fps;
     info.imu_hz            = 100;
+    info.imu_measured_hz   = imu_meas_hz;
+    info.mean_luma_y       = mean_y;
+    info.crop_scale_s      = 1.0f;
     info.eis_enabled       = false;
     info.ois_enabled       = (ois_enabled != 0);
     info.ae_locked         = (ae_locked != 0);
     info.fixed_exposure_ns = fixed_exposure_ns;
+    float final_iso = 0.0f;
     if (!g_apple_cap.frames.empty()) {
         info.fx = g_apple_cap.frames.back().fx;
         info.fy = g_apple_cap.frames.back().fy;
         info.cx = g_apple_cap.frames.back().cx;
         info.cy = g_apple_cap.frames.back().cy;
+        final_iso = g_apple_cap.frames.back().iso;
     }
 
     std::vector<OisShiftSample> empty_ois;
@@ -408,9 +445,18 @@ char* lv_ullc_lab_apple_finish_capture(const char* device_model,
     set_status("ready:" + paths.y4m_path);
 
     std::ostringstream oss;
+    oss.setf(std::ios::fixed);
+    oss.precision(2);
     oss << "{\"ok\":" << ((y4m_ok && meta_ok) ? "true" : "false")
         << ",\"frames\":" << n_frames
         << ",\"imu_samples\":" << g_apple_cap.imu.size()
+        << ",\"imu_hz\":" << imu_meas_hz
+        << ",\"mean_y\":" << mean_y
+        << ",\"iso\":" << final_iso
+        << ",\"fx\":" << info.fx
+        << ",\"fy\":" << info.fy
+        << ",\"cx\":" << info.cx
+        << ",\"cy\":" << info.cy
         << ",\"ring_drops\":" << ring_drops
         << ",\"y4m_path\":\"" << json_esc(paths.y4m_path) << "\"}";
     return dup_cstr(oss.str());
