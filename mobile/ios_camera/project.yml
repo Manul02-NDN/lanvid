@@ -29,6 +29,7 @@ targets:
       - sdk: CoreMedia.framework
       - sdk: CoreVideo.framework
       - sdk: CoreImage.framework
+      - sdk: CoreMotion.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.manul02.lanvid.camera
@@ -60,3 +61,5 @@ targets:
           - CFBundleURLName: com.manul02.lanvid.camera
             CFBundleURLSchemes: [lanvid]
         ITSAppUsesNonExemptEncryption: false
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true

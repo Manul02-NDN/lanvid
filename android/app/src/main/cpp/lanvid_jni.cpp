@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "lanvid/lanvid_sdk.h"
+#include "lanvid/ullc_lab_c_api.h"
 
 #define LV_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "LanVidJNI", __VA_ARGS__)
 #define LV_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "LanVidJNI", __VA_ARGS__)
@@ -884,6 +885,95 @@ JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeIntercomPullRx(
     }
     env->ReleaseFloatArrayElements(out_samples, ptr, 0);
     return got;
+}
+
+// ============================================================================
+// ULLC Lab (Gate M1) JNI Bridge
+// ============================================================================
+
+JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabStartCapture(
+    JNIEnv*, jclass, jint width, jint height, jint max_frames, jint gyro_hz) {
+    return lv_ullc_lab_android_start_capture(width, height, max_frames, gyro_hz);
+}
+
+JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabPushYuv420(
+    JNIEnv* env, jclass,
+    jobject y_buf, jobject u_buf, jobject v_buf,
+    jint y_stride, jint uv_row_stride, jint uv_pixel_stride,
+    jlong sensor_ts_ns, jlong raw_sensor_ts_ns, jlong exposure_ns,
+    jfloat iso, jfloat lens_focus, jfloat focal_mm,
+    jfloat fx, jfloat fy, jfloat cx, jfloat cy) {
+    if (!y_buf || !u_buf || !v_buf) return 0;
+    const auto* yp = static_cast<const uint8_t*>(env->GetDirectBufferAddress(y_buf));
+    const auto* up = static_cast<const uint8_t*>(env->GetDirectBufferAddress(u_buf));
+    const auto* vp = static_cast<const uint8_t*>(env->GetDirectBufferAddress(v_buf));
+    if (!yp || !up || !vp) return 0;
+    return lv_ullc_lab_android_push_yuv420(
+        yp, y_stride, up, vp, uv_row_stride, uv_pixel_stride,
+        int64_t(sensor_ts_ns), int64_t(raw_sensor_ts_ns), int64_t(exposure_ns),
+        iso, lens_focus, focal_mm, fx, fy, cx, cy);
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabPushOis(
+    JNIEnv*, jclass, jlong ts_ns, jfloat x_shift, jfloat y_shift) {
+    lv_ullc_lab_android_push_ois(int64_t(ts_ns), x_shift, y_shift);
+}
+
+JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabFinishCapture(
+    JNIEnv* env, jclass,
+    jstring out_dir, jstring scene_tag, jstring device_model, jstring os_version,
+    jstring ts_clock_source, jboolean ois_enabled, jboolean ae_locked, jlong fixed_exposure_ns) {
+    const char* c_dir = out_dir ? env->GetStringUTFChars(out_dir, nullptr) : "";
+    const char* c_tag = scene_tag ? env->GetStringUTFChars(scene_tag, nullptr) : "take";
+    const char* c_dev = device_model ? env->GetStringUTFChars(device_model, nullptr) : "Android";
+    const char* c_os  = os_version ? env->GetStringUTFChars(os_version, nullptr) : "Android";
+    const char* c_clk = ts_clock_source ? env->GetStringUTFChars(ts_clock_source, nullptr) : "UNKNOWN";
+
+    char* json = lv_ullc_lab_android_finish_capture(
+        c_dir, c_tag, c_dev, c_os, c_clk,
+        ois_enabled ? 1 : 0, ae_locked ? 1 : 0, int64_t(fixed_exposure_ns));
+
+    if (out_dir) env->ReleaseStringUTFChars(out_dir, c_dir);
+    if (scene_tag) env->ReleaseStringUTFChars(scene_tag, c_tag);
+    if (device_model) env->ReleaseStringUTFChars(device_model, c_dev);
+    if (os_version) env->ReleaseStringUTFChars(os_version, c_os);
+    if (ts_clock_source) env->ReleaseStringUTFChars(ts_clock_source, c_clk);
+
+    jstring res = env->NewStringUTF(json ? json : "{\"ok\":false}");
+    lv_ullc_lab_free_string(json);
+    return res;
+}
+
+JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabRunReplaySuite(
+    JNIEnv* env, jclass,
+    jstring y4m_path, jstring out_dir, jstring tag_prefix,
+    jstring h264_hw_name, jstring hevc_hw_name, jboolean include_hevc) {
+    const char* c_y4m  = y4m_path ? env->GetStringUTFChars(y4m_path, nullptr) : "";
+    const char* c_dir  = out_dir ? env->GetStringUTFChars(out_dir, nullptr) : "";
+    const char* c_pref = tag_prefix ? env->GetStringUTFChars(tag_prefix, nullptr) : "run";
+    const char* c_h264 = h264_hw_name ? env->GetStringUTFChars(h264_hw_name, nullptr) : "";
+    const char* c_hevc = hevc_hw_name ? env->GetStringUTFChars(hevc_hw_name, nullptr) : "";
+
+    char* json = lv_ullc_lab_run_replay_suite(
+        c_y4m, c_dir, c_pref, c_h264, c_hevc, include_hevc ? 1 : 0);
+
+    if (y4m_path) env->ReleaseStringUTFChars(y4m_path, c_y4m);
+    if (out_dir) env->ReleaseStringUTFChars(out_dir, c_dir);
+    if (tag_prefix) env->ReleaseStringUTFChars(tag_prefix, c_pref);
+    if (h264_hw_name) env->ReleaseStringUTFChars(h264_hw_name, c_h264);
+    if (hevc_hw_name) env->ReleaseStringUTFChars(hevc_hw_name, c_hevc);
+
+    jstring res = env->NewStringUTF(json ? json : "{\"ok\":false}");
+    lv_ullc_lab_free_string(json);
+    return res;
+}
+
+JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabGetStatus(
+    JNIEnv* env, jclass) {
+    char* s = lv_ullc_lab_get_status();
+    jstring res = env->NewStringUTF(s ? s : "idle");
+    lv_ullc_lab_free_string(s);
+    return res;
 }
 
 }  // extern "C"

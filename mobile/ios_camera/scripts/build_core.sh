@@ -20,19 +20,24 @@ slice() {  # name sysroot archs neon
   cmake -S "$ROOT" -B "$b" -G "$GEN" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$2" \
     -DCMAKE_OSX_ARCHITECTURES="$3" -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOY" \
-    -DLANVID_SDK_COMPONENTS=VIDEO -DLANVID_SDK_CORE_ONLY=ON -DLANVID_BUILD_SHARED=OFF \
+    -DLANVID_SDK_COMPONENTS=VIDEO -DLANVID_SDK_CORE_ONLY=ON -DLANVID_ULLC_LAB=ON -DLANVID_BUILD_SHARED=OFF \
     -DLANVID_BUILD_TESTS=OFF ${OPUS_SRC:+"-DFETCHCONTENT_SOURCE_DIR_OPUS=$OPUS_SRC"} -DLANVID_ENABLE_AVX2=OFF -DLANVID_ENABLE_NEON="$4" >/dev/null
-  cmake --build "$b" --target lanvid_core --parallel "$(sysctl -n hw.ncpu)"
+  cmake --build "$b" --target lanvid_core lanvid_ullc_lab --parallel "$(sysctl -n hw.ncpu)"
   merge_opus "$b"
   # Reuse the first slice's libopus checkout instead of git-cloning it again for every slice.
   if [ -z "$OPUS_SRC" ] && [ -f "$b/_deps/opus-src/CMakeLists.txt" ]; then OPUS_SRC="$b/_deps/opus-src"; fi
 }
 
 merge_opus() {
-  local b="$1" opus
+  local b="$1" opus lab_a
   opus="$(find "$b" -name 'libopus.a' | head -n 1)"
   [ -n "$opus" ] || { echo "libopus.a not found in $b" >&2; exit 1; }
-  libtool -static -o "$b/liblanvid_core_opus.a" "$b/liblanvid_core.a" "$opus"
+  lab_a="$b/liblanvid_ullc_lab.a"
+  if [ -f "$lab_a" ]; then
+    libtool -static -o "$b/liblanvid_core_opus.a" "$b/liblanvid_core.a" "$lab_a" "$opus"
+  else
+    libtool -static -o "$b/liblanvid_core_opus.a" "$b/liblanvid_core.a" "$opus"
+  fi
   mv "$b/liblanvid_core_opus.a" "$b/liblanvid_core.a"
 }
 

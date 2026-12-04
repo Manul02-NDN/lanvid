@@ -10,7 +10,10 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.RggbChannelVector
 import android.media.ImageReader
@@ -18,6 +21,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Range
 import android.util.Size
 import android.view.Surface
@@ -105,6 +109,33 @@ class Camera2Streamer(private val context: Context) {
     @Volatile private var savedManualFocus: Boolean = false
     @Volatile private var savedFocusNorm: Float = 0.5f
     @Volatile private var savedExposureEv: Float = 0.0f
+
+    // ULLC Lab (Gate M1) raw capture state (isolated from live network streaming)
+    private data class LabMetaEntry(
+        var rawTsNs: Long = 0L,
+        var exposureNs: Long = 0L,
+        var iso: Float = 0f,
+        var lensFocus: Float = 0f,
+        var focalMm: Float = 0f,
+        var fx: Float = 0f,
+        var fy: Float = 0f,
+        var cx: Float = 0f,
+        var cy: Float = 0f
+    )
+    private val labMetaLock = Any()
+    private val labMetaRing = Array(24) { LabMetaEntry() }
+    private var labMetaWriteIdx: Int = 0
+    @Volatile private var labCaptureActive: Boolean = false
+    @Volatile private var labTsIsRealtime: Boolean = true
+    @Volatile private var labOisActive: Boolean = false
+    @Volatile private var labAeLocked: Boolean = false
+    @Volatile private var labFixedExpNs: Long = 10_000_000L
+    @Volatile private var labOutDir: String = ""
+    @Volatile private var labSceneTag: String = "static_tripod"
+    private var labProgressCb: ((Int, Int) -> Unit)? = null
+    private var labDoneCb: ((String) -> Unit)? = null
+    @Volatile private var labMaxFrames: Int = 360
+    @Volatile private var lastConvergedFocusDist: Float = -1f
 
     fun setStreamingEnabled(enabled: Boolean) {
         streamFramesEnabled = enabled
@@ -392,26 +423,76 @@ class Camera2Streamer(private val context: Context) {
                 val img = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
                 try {
                     if (gen != sessionGen.get() || isClosing.get()) return@setOnImageAvailableListener
-                    if (streamFramesEnabled && img.planes.size >= 3) {
+                    if (img.planes.size >= 3) {
                         val yPlane = img.planes[0]
                         val uPlane = img.planes[1]
                         val vPlane = img.planes[2]
                         val yBuf = ensureDirectReusable(yPlane.buffer, 0)
                         val uBuf = ensureDirectReusable(uPlane.buffer, 1)
                         val vBuf = ensureDirectReusable(vPlane.buffer, 2)
-                        LanVidNative.nativePushYuv420(
-                            yBuf,
-                            uBuf,
-                            vBuf,
-                            img.width,
-                            img.height,
-                            yPlane.rowStride,
-                            uPlane.rowStride,
-                            vPlane.rowStride,
-                            uPlane.pixelStride,
-                            relRot,
-                            actualFrontFacing
-                        )
+
+                        if (labCaptureActive) {
+                            val rawTs = img.timestamp
+                            val bootTs = if (labTsIsRealtime) {
+                                rawTs
+                            } else {
+                                rawTs + (SystemClock.elapsedRealtimeNanos() - System.nanoTime())
+                            }
+                            var expNs = labFixedExpNs
+                            var isoVal = 0f
+                            var focusVal = 0f
+                            var focalMm = 0f
+                            var fx = 0f
+                            var fy = 0f
+                            var cx = img.width * 0.5f
+                            var cy = img.height * 0.5f
+                            synchronized(labMetaLock) {
+                                val hit = labMetaRing.firstOrNull { it.rawTsNs == rawTs }
+                                    ?: labMetaRing.maxByOrNull { it.rawTsNs }
+                                if (hit != null && hit.rawTsNs > 0L) {
+                                    expNs = hit.exposureNs
+                                    isoVal = hit.iso
+                                    focusVal = hit.lensFocus
+                                    focalMm = hit.focalMm
+                                    fx = hit.fx
+                                    fy = hit.fy
+                                    cx = hit.cx
+                                    cy = hit.cy
+                                }
+                            }
+                            val cnt = LanVidNative.nativeUllcLabPushYuv420(
+                                yBuf, uBuf, vBuf,
+                                yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
+                                bootTs, rawTs, expNs,
+                                isoVal, focusVal, focalMm,
+                                fx, fy, cx, cy
+                            )
+                            if (cnt > 0) {
+                                if (cnt == 1 || cnt % 15 == 0 || cnt >= labMaxFrames) {
+                                    val maxF = labMaxFrames
+                                    mainHandler.post { labProgressCb?.invoke(cnt, maxF) }
+                                }
+                                if (cnt >= labMaxFrames) {
+                                    stopUllcLabRawCapture()
+                                }
+                            }
+                        }
+
+                        if (streamFramesEnabled) {
+                            LanVidNative.nativePushYuv420(
+                                yBuf,
+                                uBuf,
+                                vBuf,
+                                img.width,
+                                img.height,
+                                yPlane.rowStride,
+                                uPlane.rowStride,
+                                vPlane.rowStride,
+                                uPlane.pixelStride,
+                                relRot,
+                                actualFrontFacing
+                            )
+                        }
                     }
                 } finally {
                     try { img.close() } catch (_: Exception) {}
@@ -493,7 +574,7 @@ class Camera2Streamer(private val context: Context) {
                                             activeReqBuilder = reqBuilder
                                         }
                                         try {
-                                            s.setRepeatingRequest(reqBuilder.build(), null, handler)
+                                            s.setRepeatingRequest(reqBuilder.build(), labCaptureCallback, handler)
                                         } catch (_: IllegalStateException) {
                                         } catch (e: CameraAccessException) {
                                             reportError("Помилка запуску камери: ${e.message}")
@@ -788,6 +869,208 @@ class Camera2Streamer(private val context: Context) {
         cached.put(dup)
         cached.flip()
         return cached
+    }
+
+    // MARK: - ULLC Lab (Gate M1) Raw 1080p60 + IMU + OIS Capture
+
+    private val labCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { lastConvergedFocusDist = it }
+            if (!labCaptureActive) return
+            val rawTs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+            val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: labFixedExpNs
+            val iso = (result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0).toFloat()
+            val focus = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
+            val focalMm = result.get(CaptureResult.LENS_FOCAL_LENGTH) ?: 0f
+            val intr = result.get(CaptureResult.LENS_INTRINSIC_CALIBRATION)
+
+            var fx = 0f
+            var fy = 0f
+            var cx = sensorBufferWidth * 0.5f
+            var cy = sensorBufferHeight * 0.5f
+            if (intr != null && intr.size >= 4) {
+                val activeRect = synchronized(cameraLock) { activeChars }
+                    ?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                val sx = if (activeRect != null && activeRect.width() > 0) {
+                    sensorBufferWidth.toFloat() / activeRect.width().toFloat()
+                } else 1f
+                val sy = if (activeRect != null && activeRect.height() > 0) {
+                    sensorBufferHeight.toFloat() / activeRect.height().toFloat()
+                } else 1f
+                fx = intr[0] * sx
+                fy = intr[1] * sy
+                cx = intr[2] * sx
+                cy = intr[3] * sy
+            }
+
+            synchronized(labMetaLock) {
+                val slot = labMetaRing[labMetaWriteIdx]
+                slot.rawTsNs = rawTs
+                slot.exposureNs = expNs
+                slot.iso = iso
+                slot.lensFocus = focus
+                slot.focalMm = focalMm
+                slot.fx = fx
+                slot.fy = fy
+                slot.cx = cx
+                slot.cy = cy
+                labMetaWriteIdx = (labMetaWriteIdx + 1) % labMetaRing.size
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val oisArr = result.get(CaptureResult.STATISTICS_OIS_SAMPLES)
+                if (!oisArr.isNullOrEmpty()) {
+                    val bootOffset = if (labTsIsRealtime) 0L else (SystemClock.elapsedRealtimeNanos() - System.nanoTime())
+                    for (s in oisArr) {
+                        LanVidNative.nativeUllcLabPushOis(s.timestamp + bootOffset, s.xshift, s.yshift)
+                    }
+                }
+            }
+        }
+    }
+
+    fun startUllcLabRawCapture(
+        outDir: String,
+        sceneTag: String,
+        maxFrames: Int = 360,
+        lock10msShutter: Boolean = true,
+        isoOverride: Int = 400,
+        onProgress: (Int, Int) -> Unit,
+        onFinished: (String) -> Unit
+    ): Boolean {
+        if (labCaptureActive) return false
+        val w = sensorBufferWidth
+        val h = sensorBufferHeight
+        if (w <= 0 || h <= 0) return false
+
+        val allocFrames = LanVidNative.nativeUllcLabStartCapture(w, h, maxFrames, 500)
+        if (allocFrames <= 0) return false
+
+        synchronized(labMetaLock) {
+            for (e in labMetaRing) e.rawTsNs = 0L
+            labMetaWriteIdx = 0
+        }
+        labOutDir = outDir
+        labSceneTag = sceneTag
+        labMaxFrames = allocFrames
+        labAeLocked = lock10msShutter
+        labFixedExpNs = if (lock10msShutter) 10_000_000L else 0L
+        labProgressCb = onProgress
+        labDoneCb = onFinished
+
+        val bg = synchronized(cameraLock) { bgHandler }
+        bg?.post {
+            synchronized(cameraLock) {
+                val s = session ?: return@post
+                val req = activeReqBuilder ?: return@post
+                val chars = activeChars ?: return@post
+
+                val tsSrc = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+                labTsIsRealtime = (tsSrc == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
+
+                // Strictly disable EIS during ULLC Lab ground-truth capture so pixels match IMU without warp
+                val videoModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
+                if (videoModes.isNotEmpty()) {
+                    req.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                }
+
+                // Enable hardware OIS shift telemetry if exposed by Camera2 HAL
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val oisDataModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_OIS_DATA_MODES) ?: IntArray(0)
+                    if (oisDataModes.contains(CameraMetadata.STATISTICS_OIS_DATA_MODE_ON)) {
+                        req.set(CaptureRequest.STATISTICS_OIS_DATA_MODE, CameraMetadata.STATISTICS_OIS_DATA_MODE_ON)
+                    }
+                }
+                labOisActive = (req.get(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE) == CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+
+                // Lock AWB & AF at currently converged values so Cb/Cr gains never drift on color changes
+                // and focus breathing never shifts focal length f_t during IMU homography takes!
+                if (chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) {
+                    req.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                }
+                val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                if (minFocusDist > 0f) {
+                    val convergedFocus = lastConvergedFocusDist
+                    req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    if (convergedFocus >= 0f) {
+                        req.set(CaptureRequest.LENS_FOCUS_DISTANCE, convergedFocus.coerceIn(0f, minFocusDist))
+                    }
+                }
+
+                if (lock10msShutter) {
+                    val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                    val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+                    if (isoRange != null && expRange != null) {
+                        req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                        req.set(CaptureRequest.SENSOR_SENSITIVITY, isoOverride.coerceIn(isoRange.lower, isoRange.upper))
+                        req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, 10_000_000L.coerceIn(expRange.lower, expRange.upper))
+                        req.set(CaptureRequest.SENSOR_FRAME_DURATION, 16_666_667L)
+                    }
+                } else if (chars.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true) {
+                    // Scene 4 (Low-Light): lock converged auto-exposure so brightness never drifts mid-take
+                    req.set(CaptureRequest.CONTROL_AE_LOCK, true)
+                }
+
+                try {
+                    s.setRepeatingRequest(req.build(), labCaptureCallback, bg)
+                } catch (_: Exception) {}
+            }
+            // Wait 180 ms (~11 frames) for Camera2 4-frame sensor pipeline & VCM spring ring-down
+            // to settle completely before recording frame 0 into the raw buffer!
+            bg.postDelayed({ labCaptureActive = true }, 180L)
+        } ?: run {
+            labCaptureActive = true
+        }
+        return true
+    }
+
+    fun stopUllcLabRawCapture() {
+        if (!labCaptureActive) return
+        labCaptureActive = false
+
+        val dir = labOutDir
+        val tag = labSceneTag
+        val tsSourceStr = if (labTsIsRealtime) "BOOTTIME_REALTIME" else "MONOTONIC_SHIFTED_TO_BOOTTIME"
+        val oisOn = labOisActive
+        val aeLock = labAeLocked
+        val expNs = labFixedExpNs
+        val done = labDoneCb
+        labProgressCb = null
+        labDoneCb = null
+
+        // Restore normal camera stabilization & AE controls on CameraBackground
+        val bg = synchronized(cameraLock) { bgHandler }
+        bg?.post {
+            synchronized(cameraLock) {
+                val s = session ?: return@post
+                val req = activeReqBuilder ?: return@post
+                val chars = activeChars ?: return@post
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    req.set(CaptureRequest.STATISTICS_OIS_DATA_MODE, CameraMetadata.STATISTICS_OIS_DATA_MODE_OFF)
+                }
+                req.set(CaptureRequest.CONTROL_AWB_LOCK, false)
+                req.set(CaptureRequest.CONTROL_AE_LOCK, false)
+                req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                activeHardwareStabilization = applyStabilizationToBuilder(req, chars, stabilizationLevel)
+                applySavedManualControlsToBuilder(req, chars)
+                try {
+                    s.setRepeatingRequest(req.build(), labCaptureCallback, bg)
+                } catch (_: Exception) {}
+            }
+        }
+
+        Thread {
+            val devModel = "${Build.MANUFACTURER} ${Build.MODEL}"
+            val osVer = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+            val summaryJson = LanVidNative.nativeUllcLabFinishCapture(
+                dir, tag, devModel, osVer, tsSourceStr, oisOn, aeLock, expNs
+            )
+            mainHandler.post { done?.invoke(summaryJson) }
+        }.start()
     }
 
     /** Non-blocking stop: never stalls Android Main UI thread (teardown executes on CameraBackground). */

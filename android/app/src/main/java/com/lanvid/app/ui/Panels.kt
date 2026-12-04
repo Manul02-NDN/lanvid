@@ -382,6 +382,7 @@ fun ToolPanel(
     onSwitchMode: (BroadcastMode) -> Unit,
     onVolumeChange: (Float) -> Unit,
     onAudioLatencyChange: (Int) -> Unit,
+    ullcLabSlot: (@Composable ColumnScope.() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -770,6 +771,7 @@ fun ToolPanel(
                             Chip("Втрати %.2f%%".format(rxStats.lossPct), if (rxStats.lossPct > 0.5) Studio.amber else Studio.text)
                         }
                     }
+                    ullcLabSlot?.invoke(this)
                 }
             }
         }

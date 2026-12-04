@@ -75,6 +75,7 @@ option(LANVID_ENABLE_AVX2   "Enable runtime-dispatched x86_64 AVX2 codec kernels
 option(LANVID_ENABLE_NEON   "Enable ARM64/Apple Silicon NEON codec kernels (LanVid)" ON)
 option(LANVID_BUILD_SHARED  "Build shared C ABI SDK libraries (DLL/.so/.dylib)" ON)
 option(LANVID_BUILD_TESTS   "Build unit test suites for enabled SDK protocols" ON)
+option(LANVID_ULLC_LAB      "Build isolated ULLC lab raw capture & paced HW replay harness" OFF)
 
 # macOS: POSIX shared-memory name for LanVidVideoBus_v1 ("<group>/vbus1", <= 31 chars)
 set(LANVID_MACOS_APP_GROUP "9SN7V4SC2S.lanvid" CACHE STRING
@@ -421,6 +422,60 @@ if(_ENABLE_LANVID)
     target_link_libraries(lanvid_tests PRIVATE lanvid_core)
     lanvid_set_flags(lanvid_tests)
     add_test(NAME lanvid_tests COMMAND lanvid_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  endif()
+
+  # Isolated ULLC Lab target (raw 1080p60 capture + paced HW replay harness, disabled by default)
+  if(LANVID_ULLC_LAB)
+    set(LV_ULLC_LAB_SOURCES
+      sdk/include/lanvid/ullc_lab_c_api.h
+      src/lanvid/lab/ullc_hw_replay.hpp
+      src/lanvid/lab/ullc_capture.hpp
+      src/lanvid/lab/ullc_lab_c_api.cpp
+    )
+    set(LV_ULLC_LAB_LIBS Threads::Threads)
+    if(APPLE)
+      list(APPEND LV_ULLC_LAB_SOURCES
+        src/lanvid/lab/ullc_hw_replay_apple.hpp
+        src/lanvid/lab/ullc_hw_replay_apple.mm
+        src/lanvid/lab/ullc_capture_apple.mm
+      )
+      list(APPEND LV_ULLC_LAB_LIBS
+        "-framework VideoToolbox"
+        "-framework CoreMedia"
+        "-framework CoreVideo"
+        "-framework CoreFoundation"
+        "-framework Foundation"
+      )
+    elseif(ANDROID)
+      list(APPEND LV_ULLC_LAB_SOURCES
+        src/lanvid/lab/ullc_hw_replay_android.hpp
+        src/lanvid/lab/ullc_hw_replay_android.cpp
+        src/lanvid/lab/ullc_capture_android.cpp
+      )
+      list(APPEND LV_ULLC_LAB_LIBS log mediandk android)
+    endif()
+
+    add_library(lanvid_ullc_lab STATIC ${LV_ULLC_LAB_SOURCES})
+    set_target_properties(lanvid_ullc_lab PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(lanvid_ullc_lab PUBLIC
+      ${CMAKE_CURRENT_SOURCE_DIR}/sdk/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/lanvid
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_link_libraries(lanvid_ullc_lab PUBLIC ${LV_ULLC_LAB_LIBS})
+    lanvid_set_flags(lanvid_ullc_lab)
+
+    if(LANVID_BUILD_TESTS AND NOT ANDROID AND NOT IOS
+       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lanvid/test_ullc_hw_replay.cpp")
+      add_executable(ullc_lab_tests tests/lanvid/test_ullc_hw_replay.cpp)
+      target_include_directories(ullc_lab_tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/lanvid
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+      )
+      target_link_libraries(ullc_lab_tests PRIVATE lanvid_ullc_lab)
+      lanvid_set_flags(ullc_lab_tests)
+      add_test(NAME ullc_lab_tests COMMAND ullc_lab_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    endif()
   endif()
 
   # LanVid CMake Install & pkg-config (COMPONENT lanvid)

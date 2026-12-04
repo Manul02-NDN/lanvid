@@ -3716,22 +3716,173 @@ final class CameraEngine: NSObject, ObservableObject {
         // Single atomic SwiftUI @Published update per tick!
         telemetry = next
     }
+
+    // MARK: - ULLC Lab (Gate M1) 420f Raw Capture & Intrinsic Matrix Configuration
+
+    func prepareForUllcLabCapture(
+        enable: Bool,
+        lock10msShutter: Bool,
+        isoOverride: Float,
+        completion: @escaping @Sendable (Bool, Bool, Int, Int, Int, Int64, Float, Float, Float) -> Void
+    ) {
+        let fallbackFps = max(30, fps)
+        sessionQueue.async { [weak self] in
+            guard let self else {
+                completion(false, false, 0, 0, 60, 0, 0, 0, 0)
+                return
+            }
+            guard !self.configuredMultiCam, let cam = self.primaryDevice else {
+                completion(false, false, 0, 0, 60, 0, 0, 0, 0)
+                return
+            }
+
+            self.singleSession.beginConfiguration()
+            for out in self.singleSession.outputs {
+                if let vOut = out as? AVCaptureVideoDataOutput {
+                    let pf = enable
+                        ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                        : kCVPixelBufferPixelFormatTypeKey_Default420v
+                    vOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pf]
+                }
+                if let conn = out.connection(with: .video) {
+                    if conn.isVideoStabilizationSupported {
+                        conn.preferredVideoStabilizationMode = .off
+                    }
+                    if conn.isCameraIntrinsicMatrixDeliverySupported {
+                        conn.isCameraIntrinsicMatrixDeliveryEnabled = enable
+                    }
+                }
+            }
+            self.singleSession.commitConfiguration()
+
+            if (try? cam.lockForConfiguration()) != nil {
+                let frameDur = CMTimeMake(value: 1, timescale: 60)
+                let supports60 = cam.activeFormat.videoSupportedFrameRateRanges.contains {
+                    $0.minFrameRate <= 60.0 && $0.maxFrameRate >= 60.0
+                }
+                if supports60 {
+                    cam.activeVideoMinFrameDuration = frameDur
+                    cam.activeVideoMaxFrameDuration = frameDur
+                }
+                if lock10msShutter && cam.isExposureModeSupported(.custom) {
+                    let minD = cam.activeFormat.minExposureDuration
+                    let maxD = cam.activeFormat.maxExposureDuration
+                    var targetDur = CMTimeMake(value: 1, timescale: 100) // 10 ms
+                    if CMTimeCompare(targetDur, minD) < 0 { targetDur = minD }
+                    if CMTimeCompare(targetDur, maxD) > 0 { targetDur = maxD }
+                    let clampedIso = min(max(isoOverride, cam.activeFormat.minISO), cam.activeFormat.maxISO)
+                    cam.setExposureModeCustom(duration: targetDur, iso: clampedIso, completionHandler: nil)
+                } else if cam.isExposureModeSupported(.locked) {
+                    // Scene 4 (Low-Light): lock converged AE so brightness neither crushes at 10ms nor drifts mid-take
+                    cam.exposureMode = .locked
+                } else if cam.isExposureModeSupported(.continuousAutoExposure) {
+                    cam.exposureMode = .continuousAutoExposure
+                }
+                // Lock AF & AWB at currently converged values to prevent focus breathing (delta f_t)
+                // and Cb/Cr white-balance drift into base layer L0 during 6s field takes.
+                if cam.isFocusModeSupported(.locked) {
+                    cam.setFocusModeLocked(lensPosition: AVCaptureDevice.currentLensPosition, completionHandler: nil)
+                }
+                if cam.isWhiteBalanceModeSupported(.locked) {
+                    cam.whiteBalanceMode = .locked
+                }
+                cam.unlockForConfiguration()
+            }
+
+            // Read actual delivered pixel buffer dimensions (portrait vs landscape orientation)
+            var outW = 1920
+            var outH = 1080
+            let dims = CMVideoFormatDescriptionGetDimensions(cam.activeFormat.formatDescription)
+            if dims.width > 0 && dims.height > 0 {
+                var portrait = false
+                for out in self.singleSession.outputs {
+                    if let conn = out.connection(with: .video) {
+                        portrait = (conn.videoOrientation == .portrait || conn.videoOrientation == .portraitUpsideDown)
+                    }
+                }
+                outW = Int(portrait ? dims.height : dims.width)
+                outH = Int(portrait ? dims.width : dims.height)
+            }
+            // Hardware OIS on iPhone wide lens is optical and remains physically active even with EIS .off
+            let hasHwOis = cam.activeFormat.isVideoStabilizationModeSupported(.standard)
+            let effFps = (cam.activeVideoMinFrameDuration.timescale > 0 && cam.activeVideoMinFrameDuration.value > 0)
+                ? Int((Double(cam.activeVideoMinFrameDuration.timescale) / Double(cam.activeVideoMinFrameDuration.value)).rounded())
+                : fallbackFps
+            // Allow 180 ms (~11 frames) for AVFoundation 420f switch, custom shutter/AE lock, and VCM spring
+            // to settle completely before frame 0 is pushed into the raw capture ring!
+            self.sessionQueue.asyncAfter(deadline: .now() + 0.18) {
+                let settledExpNs = Int64((CMTimeGetSeconds(cam.exposureDuration) * 1e9).rounded())
+                completion(true, hasHwOis, outW, outH, max(1, effFps), settledExpNs, cam.iso, cam.lensPosition, 4.2)
+            }
+        }
+    }
+
+    func restoreFromUllcLabCapture() {
+        let targetStab = stabilizationLevel
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.singleSession.beginConfiguration()
+            for out in self.singleSession.outputs {
+                if let vOut = out as? AVCaptureVideoDataOutput {
+                    vOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+                }
+                if let conn = out.connection(with: .video) {
+                    if conn.isCameraIntrinsicMatrixDeliverySupported {
+                        conn.isCameraIntrinsicMatrixDeliveryEnabled = false
+                    }
+                    if let cam = self.primaryDevice, conn.isVideoStabilizationSupported {
+                        let res = Self.resolveAVStabilizationMode(for: targetStab, format: cam.activeFormat)
+                        conn.preferredVideoStabilizationMode = res.mode
+                    }
+                }
+            }
+            self.singleSession.commitConfiguration()
+
+            if let cam = self.primaryDevice, (try? cam.lockForConfiguration()) != nil {
+                if cam.isExposureModeSupported(.continuousAutoExposure) {
+                    cam.exposureMode = .continuousAutoExposure
+                }
+                if cam.isFocusModeSupported(.continuousAutoFocus) {
+                    cam.focusMode = .continuousAutoFocus
+                }
+                if cam.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                    cam.whiteBalanceMode = .continuousAutoWhiteBalance
+                }
+                cam.unlockForConfiguration()
+            }
+        }
+    }
 }
+
+private let kCVPixelBufferPixelFormatTypeKey_Default420v = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 
 extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
     nonisolated func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         // Measure true AVFoundation capture-to-delegate pipeline delay (exposes Apple EIS lookahead buffer!)
+        let syncClk = configuredMultiCam ? multiCamSession?.synchronizationClock : singleSession.synchronizationClock
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         if CMTIME_IS_NUMERIC(pts) {
-            let clk = (configuredMultiCam ? multiCamSession?.synchronizationClock : singleSession.synchronizationClock)
-                ?? CMClockGetHostTimeClock()
+            let clk = syncClk ?? CMClockGetHostTimeClock()
             let lagMs = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(clk), pts)) * 1000.0
             if lagMs.isFinite && lagMs >= 0.0 && lagMs < 5000.0 && captureLagLock.try() {
                 _smoothedCaptureLagMs = (_smoothedCaptureLagMs <= 0.1) ? lagMs : (_smoothedCaptureLagMs * 0.82 + lagMs * 0.18)
                 captureLagLock.unlock()
             }
+        }
+
+        // ULLC Lab (Gate M1) raw 420f + intrinsic matrix tap (works offline even when not streaming)
+        if UllcLabFastSink.shared.isActive {
+            if let cam = primaryDevice {
+                let expNs = Int64((CMTimeGetSeconds(cam.exposureDuration) * 1e9).rounded())
+                UllcLabFastSink.shared.updateLiveLensTelemetry(
+                    exposureNs: expNs,
+                    iso: cam.iso,
+                    lensPos: cam.lensPosition
+                )
+            }
+            UllcLabFastSink.shared.handleSampleBuffer(sampleBuffer, syncClock: syncClk)
         }
 
         let w = Int32(CVPixelBufferGetWidth(pb))

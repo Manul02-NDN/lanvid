@@ -174,6 +174,57 @@ object LanVidNative {
     @JvmStatic external fun nativeIntercomPushMic(samples: FloatArray, frames: Int)
     @JvmStatic external fun nativeIntercomPullRx(outSamples: FloatArray, frames: Int): Int
 
+    // ULLC Lab (Gate M1) raw 1080p60 capture & paced ASIC replay suite
+    @JvmStatic external fun nativeUllcLabStartCapture(
+        width: Int,
+        height: Int,
+        maxFrames: Int,
+        gyroHz: Int
+    ): Int
+
+    @JvmStatic external fun nativeUllcLabPushYuv420(
+        yBuf: ByteBuffer,
+        uBuf: ByteBuffer,
+        vBuf: ByteBuffer,
+        yStride: Int,
+        uvRowStride: Int,
+        uvPixelStride: Int,
+        sensorTsNs: Long,
+        rawSensorTsNs: Long,
+        exposureNs: Long,
+        iso: Float,
+        lensFocus: Float,
+        focalMm: Float,
+        fx: Float,
+        fy: Float,
+        cx: Float,
+        cy: Float
+    ): Int
+
+    @JvmStatic external fun nativeUllcLabPushOis(tsNs: Long, xShift: Float, yShift: Float)
+
+    @JvmStatic external fun nativeUllcLabFinishCapture(
+        outDir: String,
+        sceneTag: String,
+        deviceModel: String,
+        osVersion: String,
+        tsClockSource: String,
+        oisEnabled: Boolean,
+        aeLocked: Boolean,
+        fixedExposureNs: Long
+    ): String
+
+    @JvmStatic external fun nativeUllcLabRunReplaySuite(
+        y4mPath: String,
+        outDir: String,
+        tagPrefix: String,
+        h264HwName: String,
+        hevcHwName: String,
+        includeHevc: Boolean
+    ): String
+
+    @JvmStatic external fun nativeUllcLabGetStatus(): String
+
     fun scanLanPeers(timeoutMs: Int = 450): List<LanPeer> = parsePeersJson(nativeScanLan(timeoutMs), "")
 
     fun scanLanPeersOnPort(timeoutMs: Int = 350, discoveryPort: Int = 5025, defaultRole: String = ""): List<LanPeer> =

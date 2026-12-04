@@ -1968,6 +1968,7 @@ fun BroadcastScreen(
                                 ui = ui.copy(audioLatencyMs = ms)
                                 if (ui.receiverActive) LanVidNative.nativeSetAudioLatencyMs(ms)
                             },
+                            ullcLabSlot = { UllcLabMonitorSection(cameraStreamer) },
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
