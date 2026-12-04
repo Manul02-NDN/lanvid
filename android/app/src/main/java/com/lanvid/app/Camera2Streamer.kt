@@ -1087,10 +1087,18 @@ class Camera2Streamer(private val context: Context) {
                     applyZoomToBuilder(req, chars, 1.0f)
                 }
 
-                // Strictly disable EIS during ULLC Lab ground-truth capture so pixels match IMU without warp
+                // Strictly disable EIS during ULLC Lab ground-truth capture so pixels match IMU without warp,
+                // and explicitly enable hardware OIS when requested (in CINEMATIC/ACTIVE modes preview had set
+                // LENS_OPTICAL_STABILIZATION_MODE = OFF because Camera2 forbids OIS_ON + EIS_ON simultaneously!).
                 val videoModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
                 if (videoModes.isNotEmpty()) {
                     req.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                }
+                val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
+                if (stabilizationLevel != StabilizationLevel.OFF &&
+                    oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                ) {
+                    req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
                 }
 
                 // Enable hardware OIS shift telemetry if exposed by Camera2 HAL
