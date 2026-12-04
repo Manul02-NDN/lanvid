@@ -136,6 +136,19 @@ class Camera2Streamer(private val context: Context) {
     private var labDoneCb: ((String) -> Unit)? = null
     @Volatile private var labMaxFrames: Int = 360
     @Volatile private var lastConvergedFocusDist: Float = -1f
+    @Volatile private var lastAeExpNs: Long = 10_000_000L
+    @Volatile private var lastAeIso: Int = 400
+    @Volatile private var lastAeBoost: Int = 100
+    @Volatile private var labCropScaleS: Float = 1.0f
+    private var labPreviewLumaCtr: Int = 0
+    @Volatile var labPreviewMeanY: Float = 0f
+        private set
+    @Volatile var labPredictedIso10ms: Int = 400
+        private set
+    @Volatile var labPreviewAeBoost: Int = 100
+        private set
+    @Volatile var labActivePhysicalId: String = ""
+        private set
 
     fun setStreamingEnabled(enabled: Boolean) {
         streamFramesEnabled = enabled
@@ -430,6 +443,32 @@ class Camera2Streamer(private val context: Context) {
                         val yBuf = ensureDirectReusable(yPlane.buffer, 0)
                         val uBuf = ensureDirectReusable(uPlane.buffer, 1)
                         val vBuf = ensureDirectReusable(vPlane.buffer, 2)
+
+                        if (!labCaptureActive && (++labPreviewLumaCtr % 15) == 0) {
+                            val wImg = img.width
+                            val hImg = img.height
+                            val rs = yPlane.rowStride
+                            val cap = yBuf.limit()
+                            var sumY = 0L
+                            var samples = 0
+                            val gx = 32
+                            val gy = 18
+                            for (iy in 0 until gy) {
+                                val ry = (iy * hImg) / gy + (hImg / (2 * gy))
+                                val rowOff = ry * rs
+                                for (ix in 0 until gx) {
+                                    val rx = (ix * wImg) / gx + (wImg / (2 * gx))
+                                    val idx = rowOff + rx
+                                    if (idx in 0 until cap) {
+                                        sumY += (yBuf.get(idx).toInt() and 0xFF)
+                                        samples++
+                                    }
+                                }
+                            }
+                            if (samples > 0) {
+                                labPreviewMeanY = sumY.toFloat() / samples.toFloat()
+                            }
+                        }
 
                         if (labCaptureActive) {
                             val rawTs = img.timestamp
@@ -879,39 +918,100 @@ class Camera2Streamer(private val context: Context) {
             request: CaptureRequest,
             result: TotalCaptureResult
         ) {
-            result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { lastConvergedFocusDist = it }
-            if (!labCaptureActive) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let {
+                    if (it.isNotBlank()) labActivePhysicalId = it
+                }
+            }
+
+            if (!labCaptureActive) {
+                result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { lastConvergedFocusDist = it }
+                val aeMode = result.get(CaptureResult.CONTROL_AE_MODE)
+                if (aeMode != null && aeMode != CameraMetadata.CONTROL_AE_MODE_OFF) {
+                    val eNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                    val sIso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+                    val sBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
+                    } else 100
+                    if (eNs != null && eNs > 0L && sIso != null && sIso > 0) {
+                        lastAeExpNs = eNs
+                        lastAeIso = sIso
+                        lastAeBoost = sBoost
+                        labPreviewAeBoost = sBoost
+                        labPredictedIso10ms = ((sIso.toDouble() * (sBoost.toDouble() / 100.0) * eNs.toDouble()) /
+                            10_000_000.0).roundToInt().coerceAtLeast(50)
+                    }
+                }
+                return
+            }
+
             val rawTs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
             val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: labFixedExpNs
-            val iso = (result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0).toFloat()
+            val sensorIso = (result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0).toFloat()
+            val postBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                (result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100)
+            } else 100
+            val effIso = sensorIso * (postBoost.toFloat() / 100f)
             val focus = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
             val focalMm = result.get(CaptureResult.LENS_FOCAL_LENGTH) ?: 0f
             val intr = result.get(CaptureResult.LENS_INTRINSIC_CALIBRATION)
 
+            // Exact projective crop geometry (x0, y0, wc, hc) & isotropic scale s = W_out / wc = H_out / hc
+            // mapping full-sensor (e.g. 4:3 4080x3072) intrinsics and OIS shifts into 16:9 output pixels.
+            val charsSnap = synchronized(cameraLock) { activeChars }
+            val activeRect = charsSnap?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val cropRect = result.get(CaptureResult.SCALER_CROP_REGION) ?: activeRect
+            val outW = sensorBufferWidth.toFloat().coerceAtLeast(1f)
+            val outH = sensorBufferHeight.toFloat().coerceAtLeast(1f)
+            val outAspect = outW / outH
+
+            var scaleS = 1f
+            var x0 = 0f
+            var y0 = 0f
+            if (cropRect != null && cropRect.width() > 0 && cropRect.height() > 0) {
+                val activeOffX = if (activeRect != null && cropRect.right <= activeRect.width()) {
+                    activeRect.left.toFloat()
+                } else 0f
+                val activeOffY = if (activeRect != null && cropRect.bottom <= activeRect.height()) {
+                    activeRect.top.toFloat()
+                } else 0f
+                val rx = cropRect.left.toFloat() + activeOffX
+                val ry = cropRect.top.toFloat() + activeOffY
+                val rw = cropRect.width().toFloat()
+                val rh = cropRect.height().toFloat()
+                val wc: Float
+                val hc: Float
+                if (rw / rh < outAspect) {
+                    wc = rw
+                    hc = rw / outAspect
+                    x0 = rx
+                    y0 = ry + 0.5f * (rh - hc)
+                } else {
+                    hc = rh
+                    wc = rh * outAspect
+                    x0 = rx + 0.5f * (rw - wc)
+                    y0 = ry
+                }
+                scaleS = outW / wc
+            }
+            labCropScaleS = scaleS
+
             var fx = 0f
             var fy = 0f
-            var cx = sensorBufferWidth * 0.5f
-            var cy = sensorBufferHeight * 0.5f
+            var cx = outW * 0.5f
+            var cy = outH * 0.5f
             if (intr != null && intr.size >= 4) {
-                val activeRect = synchronized(cameraLock) { activeChars }
-                    ?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-                val sx = if (activeRect != null && activeRect.width() > 0) {
-                    sensorBufferWidth.toFloat() / activeRect.width().toFloat()
-                } else 1f
-                val sy = if (activeRect != null && activeRect.height() > 0) {
-                    sensorBufferHeight.toFloat() / activeRect.height().toFloat()
-                } else 1f
-                fx = intr[0] * sx
-                fy = intr[1] * sy
-                cx = intr[2] * sx
-                cy = intr[3] * sy
+                fx = scaleS * intr[0]
+                fy = scaleS * intr[1]
+                cx = scaleS * (intr[2] - x0)
+                cy = scaleS * (intr[3] - y0)
             }
 
             synchronized(labMetaLock) {
                 val slot = labMetaRing[labMetaWriteIdx]
                 slot.rawTsNs = rawTs
                 slot.exposureNs = expNs
-                slot.iso = iso
+                slot.iso = effIso
                 slot.lensFocus = focus
                 slot.focalMm = focalMm
                 slot.fx = fx
@@ -926,7 +1026,13 @@ class Camera2Streamer(private val context: Context) {
                 if (!oisArr.isNullOrEmpty()) {
                     val bootOffset = if (labTsIsRealtime) 0L else (SystemClock.elapsedRealtimeNanos() - System.nanoTime())
                     for (s in oisArr) {
-                        LanVidNative.nativeUllcLabPushOis(s.timestamp + bootOffset, s.xshift, s.yshift)
+                        LanVidNative.nativeUllcLabPushOis(
+                            s.timestamp + bootOffset,
+                            scaleS * s.xshift,
+                            scaleS * s.yshift,
+                            s.xshift,
+                            s.yshift
+                        )
                     }
                 }
             }
@@ -947,6 +1053,10 @@ class Camera2Streamer(private val context: Context) {
         val h = sensorBufferHeight
         if (w <= 0 || h <= 0) return false
 
+        val snapAeExpNs = lastAeExpNs
+        val snapAeIso = lastAeIso
+        val snapAeBoost = lastAeBoost
+
         val allocFrames = LanVidNative.nativeUllcLabStartCapture(w, h, maxFrames, 500)
         if (allocFrames <= 0) return false
 
@@ -957,7 +1067,7 @@ class Camera2Streamer(private val context: Context) {
         labOutDir = outDir
         labSceneTag = sceneTag
         labMaxFrames = allocFrames
-        labAeLocked = lock10msShutter
+        labAeLocked = true
         labFixedExpNs = if (lock10msShutter) 10_000_000L else 0L
         labProgressCb = onProgress
         labDoneCb = onFinished
@@ -971,6 +1081,11 @@ class Camera2Streamer(private val context: Context) {
 
                 val tsSrc = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
                 labTsIsRealtime = (tsSrc == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
+
+                // Pin zoom >= 1.0x so logical multi-camera never switches to ultrawide macro sensor
+                if (currentZoomRatio < 1.0f) {
+                    applyZoomToBuilder(req, chars, 1.0f)
+                }
 
                 // Strictly disable EIS during ULLC Lab ground-truth capture so pixels match IMU without warp
                 val videoModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
@@ -1005,13 +1120,35 @@ class Camera2Streamer(private val context: Context) {
                     val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
                     val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
                     if (isoRange != null && expRange != null) {
+                        val targetExpNs = 10_000_000L.coerceIn(expRange.lower, expRange.upper)
+                        // Full exposure invariant preserving Pixel POST_RAW_SENSITIVITY_BOOST:
+                        // ISO_locked * (Boost_locked / 100) * 10ms == AE_ISO * (AE_Boost / 100) * AE_exp
+                        val aeEquivIso = if (snapAeExpNs > 0L && snapAeIso > 0) {
+                            ((snapAeIso.toDouble() * (snapAeBoost.toDouble() / 100.0) * snapAeExpNs.toDouble()) /
+                                targetExpNs.toDouble()).roundToInt()
+                        } else {
+                            isoOverride
+                        }
+                        val desiredTotalIso = aeEquivIso.coerceIn(isoRange.lower, 3200)
+                        val lockedSensorIso = desiredTotalIso.coerceIn(isoRange.lower, isoRange.upper)
+
                         req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                        req.set(CaptureRequest.SENSOR_SENSITIVITY, isoOverride.coerceIn(isoRange.lower, isoRange.upper))
-                        req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, 10_000_000L.coerceIn(expRange.lower, expRange.upper))
+                        req.set(CaptureRequest.SENSOR_SENSITIVITY, lockedSensorIso)
+                        req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, targetExpNs)
                         req.set(CaptureRequest.SENSOR_FRAME_DURATION, 16_666_667L)
+
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            val boostRange = chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+                            if (boostRange != null) {
+                                val neededBoost = ((desiredTotalIso.toDouble() * 100.0) / lockedSensorIso.toDouble())
+                                    .roundToInt()
+                                    .coerceIn(boostRange.lower, boostRange.upper)
+                                req.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, neededBoost)
+                            }
+                        }
                     }
                 } else if (chars.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true) {
-                    // Scene 4 (Low-Light): lock converged auto-exposure so brightness never drifts mid-take
+                    // Scene 4 (Low-Light): lock converged auto-exposure (including its post-RAW boost)
                     req.set(CaptureRequest.CONTROL_AE_LOCK, true)
                 }
 
@@ -1035,6 +1172,8 @@ class Camera2Streamer(private val context: Context) {
         val dir = labOutDir
         val tag = labSceneTag
         val tsSourceStr = if (labTsIsRealtime) "BOOTTIME_REALTIME" else "MONOTONIC_SHIFTED_TO_BOOTTIME"
+        val physId = labActivePhysicalId
+        val cropS = labCropScaleS
         val oisOn = labOisActive
         val aeLock = labAeLocked
         val expNs = labFixedExpNs
@@ -1052,6 +1191,12 @@ class Camera2Streamer(private val context: Context) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     req.set(CaptureRequest.STATISTICS_OIS_DATA_MODE, CameraMetadata.STATISTICS_OIS_DATA_MODE_OFF)
                 }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    val boostRange = chars.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE)
+                    if (boostRange != null) {
+                        req.set(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, 100.coerceIn(boostRange.lower, boostRange.upper))
+                    }
+                }
                 req.set(CaptureRequest.CONTROL_AWB_LOCK, false)
                 req.set(CaptureRequest.CONTROL_AE_LOCK, false)
                 req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
@@ -1067,7 +1212,7 @@ class Camera2Streamer(private val context: Context) {
             val devModel = "${Build.MANUFACTURER} ${Build.MODEL}"
             val osVer = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
             val summaryJson = LanVidNative.nativeUllcLabFinishCapture(
-                dir, tag, devModel, osVer, tsSourceStr, oisOn, aeLock, expNs
+                dir, tag, devModel, osVer, tsSourceStr, physId, cropS, oisOn, aeLock, expNs
             )
             mainHandler.post { done?.invoke(summaryJson) }
         }.start()

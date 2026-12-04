@@ -74,10 +74,27 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
     var capFrames by remember { mutableIntStateOf(0) }
     var capMax by remember { mutableIntStateOf(360) }
     var isReplaying by remember { mutableStateOf(false) }
+    var liveMeanY by remember { mutableFloatStateOf(cameraStreamer.labPreviewMeanY) }
+    var liveIso10ms by remember { mutableIntStateOf(cameraStreamer.labPredictedIso10ms) }
+    var liveBoost by remember { mutableIntStateOf(cameraStreamer.labPreviewAeBoost) }
+    var livePhysId by remember { mutableStateOf(cameraStreamer.labActivePhysicalId) }
     var statusLine by remember { mutableStateOf("Готово · папка: ${labDir.absolutePath}") }
     var lastY4mPath by remember(selectedScene) {
         val f = File(labDir, "$selectedScene.y4m")
         mutableStateOf(if (f.exists()) f.absolutePath else "")
+    }
+    val selectedSceneTitle = remember(selectedScene) {
+        scenes.firstOrNull { it.first == selectedScene }?.second ?: selectedScene
+    }
+
+    LaunchedEffect(isCapturing, isReplaying) {
+        while (!isCapturing && !isReplaying) {
+            liveMeanY = cameraStreamer.labPreviewMeanY
+            liveIso10ms = cameraStreamer.labPredictedIso10ms
+            liveBoost = cameraStreamer.labPreviewAeBoost
+            livePhysId = cameraStreamer.labActivePhysicalId
+            delay(300L)
+        }
     }
 
     LaunchedEffect(isReplaying) {
@@ -89,7 +106,7 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
 
     HorizontalDivider(color = Studio.border)
     Text(
-        "ULLC Lab (Ворота M1 — 1080p60 Raw + ASIC Replay)",
+        "ULLC Lab (Ворота M1 — 1080p60 Raw + 500 Гц IMU + ASIC Replay)",
         style = Bm.sans(11.5.sp, FontWeight.SemiBold),
         color = Studio.accent,
         modifier = Modifier.padding(top = 4.dp)
@@ -99,6 +116,24 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
         Chip("AVC: ${h264Hw.ifBlank { "не знайдено" }}", if (h264Hw.isNotBlank()) Studio.green else Studio.amber)
         if (hevcHw.isNotBlank()) {
             Chip("HEVC: $hevcHw", Studio.violet)
+        }
+        if (livePhysId.isNotBlank()) {
+            Chip("Lens #$livePhysId", Studio.text2)
+        }
+    }
+
+    // Live photometric meter so Scenes 1..3 hit Y_bar in [90, 145] & ISO_10ms <= 800
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        val yOk = if (selectedScene == "low_light") liveMeanY >= 25f else (liveMeanY in 85f..150f)
+        val isoOk = !lockShutter10ms || liveIso10ms <= 800
+        Chip("Ȳ=%.0f (ціль 90..145)".format(liveMeanY), if (yOk) Studio.green else Studio.amber)
+        if (lockShutter10ms) {
+            Chip(
+                "ISO@10мс=$liveIso10ms (буст %.2f×)".format(liveBoost / 100f),
+                if (isoOk) Studio.green else Studio.amber
+            )
+        } else {
+            Chip("Scene 4: AE Lock", Studio.violet)
         }
     }
 
@@ -157,7 +192,9 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
                                 val y4m = o?.optString("y4m_path", "") ?: ""
                                 if (ok && y4m.isNotBlank()) {
                                     lastY4mPath = y4m
-                                    statusLine = "Збережено (${o.optInt("frames", 0)} к.): ${File(y4m).name}"
+                                    val meanY = o.optDouble("mean_y", 0.0)
+                                    val imuHz = o.optDouble("imu_hz", 0.0)
+                                    statusLine = "Збережено ${File(y4m).name} (${o.optInt("frames", 0)} к. · Ȳ=%.0f · IMU=%.0f Гц)".format(meanY, imuHz)
                                 } else {
                                     statusLine = "Помилка запису: $jsonStr"
                                 }
@@ -165,7 +202,7 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
                         )
                         if (started) {
                             isCapturing = true
-                            statusLine = "Виділено RAM (xorshift pre-fault) · старт запису..."
+                            statusLine = "Виділено RAM · старт запису ($selectedSceneTitle)..."
                         } else {
                             statusLine = "Не вдалося стартувати запис (перевірте 1080p60 та вільну RAM)"
                         }
@@ -174,8 +211,8 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
             contentAlignment = Alignment.Center
         ) {
             Text(
-                if (isCapturing) "Стоп ($capFrames/$capMax)" else "1. Запис 6с Raw + IMU",
-                style = Bm.sans(11.5.sp, FontWeight.SemiBold),
+                if (isCapturing) "Стоп ($capFrames/$capMax)" else "1. Запис [$selectedSceneTitle]",
+                style = Bm.sans(11.sp, FontWeight.SemiBold),
                 color = Color.White
             )
         }
@@ -215,8 +252,8 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
             contentAlignment = Alignment.Center
         ) {
             Text(
-                if (isReplaying) "Прогін ASIC..." else "2. Прогін 20..65M",
-                style = Bm.sans(11.5.sp, FontWeight.SemiBold),
+                if (isReplaying) "Прогін ASIC..." else "2. Прогін [$selectedSceneTitle]",
+                style = Bm.sans(11.sp, FontWeight.SemiBold),
                 color = if (canReplay) Studio.text else Studio.text3
             )
         }

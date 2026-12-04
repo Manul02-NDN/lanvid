@@ -201,7 +201,13 @@ object LanVidNative {
         cy: Float
     ): Int
 
-    @JvmStatic external fun nativeUllcLabPushOis(tsNs: Long, xShift: Float, yShift: Float)
+    @JvmStatic external fun nativeUllcLabPushOis(
+        tsNs: Long,
+        xShift: Float,
+        yShift: Float,
+        rawXShift: Float,
+        rawYShift: Float
+    )
 
     @JvmStatic external fun nativeUllcLabFinishCapture(
         outDir: String,
@@ -209,6 +215,8 @@ object LanVidNative {
         deviceModel: String,
         osVersion: String,
         tsClockSource: String,
+        physicalCameraId: String,
+        cropScaleS: Float,
         oisEnabled: Boolean,
         aeLocked: Boolean,
         fixedExposureNs: Long

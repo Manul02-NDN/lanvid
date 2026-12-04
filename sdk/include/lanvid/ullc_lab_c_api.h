@@ -85,8 +85,12 @@ LV_API int lv_ullc_lab_android_push_yuv420(const uint8_t* y_ptr,
                                            float cx,
                                            float cy);
 
-/* Pushes one Android STATISTICS_OIS_SAMPLES shift entry. */
-LV_API void lv_ullc_lab_android_push_ois(int64_t ts_ns, float x_shift, float y_shift);
+/* Pushes one Android STATISTICS_OIS_SAMPLES shift entry (both crop-scaled output pixels & raw active-array shift). */
+LV_API void lv_ullc_lab_android_push_ois(int64_t ts_ns,
+                                         float x_shift,
+                                         float y_shift,
+                                         float raw_x_shift,
+                                         float raw_y_shift);
 
 /* Stops gyro, dumps Full-Range .y4m + .frames.csv + .imu.csv + .ois.csv + .cam.json into out_dir,
  * and releases the mmap buffer. Returns JSON summary string (free with lv_ullc_lab_free_string). */
@@ -95,6 +99,8 @@ LV_API char* lv_ullc_lab_android_finish_capture(const char* out_dir,
                                                 const char* device_model,
                                                 const char* os_version,
                                                 const char* ts_clock_source,
+                                                const char* physical_camera_id,
+                                                float crop_scale_s,
                                                 int ois_enabled,
                                                 int ae_locked,
                                                 int64_t fixed_exposure_ns);

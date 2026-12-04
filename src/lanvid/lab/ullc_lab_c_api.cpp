@@ -479,9 +479,13 @@ int lv_ullc_lab_android_push_yuv420(const uint8_t* y_ptr,
     return cnt;
 }
 
-void lv_ullc_lab_android_push_ois(int64_t ts_ns, float x_shift, float y_shift) {
+void lv_ullc_lab_android_push_ois(int64_t ts_ns,
+                                  float x_shift,
+                                  float y_shift,
+                                  float raw_x_shift,
+                                  float raw_y_shift) {
     if (!g_android_cap.active.load(std::memory_order_acquire)) return;
-    OisShiftSample s{ts_ns, x_shift, y_shift};
+    OisShiftSample s{ts_ns, x_shift, y_shift, raw_x_shift, raw_y_shift};
     g_android_cap.rec.push_ois_sample(s);
 }
 
@@ -490,6 +494,8 @@ char* lv_ullc_lab_android_finish_capture(const char* out_dir,
                                          const char* device_model,
                                          const char* os_version,
                                          const char* ts_clock_source,
+                                         const char* physical_camera_id,
+                                         float crop_scale_s,
                                          int ois_enabled,
                                          int ae_locked,
                                          int64_t fixed_exposure_ns) {
@@ -514,27 +520,34 @@ char* lv_ullc_lab_android_finish_capture(const char* out_dir,
     paths.cam_json_path   = base + ".cam.json";
 
     CaptureSessionInfo info{};
-    info.device_model      = device_model ? device_model : "Android";
-    info.os_version        = os_version ? os_version : "Android";
-    info.scene_tag         = scene_tag;
-    info.color_range       = "FULL";
-    info.pixel_format      = "YUV_420_888_to_Y4M";
-    info.ts_clock_source   = ts_clock_source ? ts_clock_source : "UNKNOWN";
-    info.fps               = 60;
-    info.imu_hz            = g_android_cap.imu_hz;
-    info.eis_enabled       = false;
-    info.ois_enabled       = (ois_enabled != 0);
-    info.ae_locked         = (ae_locked != 0);
-    info.fixed_exposure_ns = fixed_exposure_ns;
+    info.device_model       = device_model ? device_model : "Android";
+    info.os_version         = os_version ? os_version : "Android";
+    info.scene_tag          = scene_tag;
+    info.physical_camera_id = physical_camera_id ? physical_camera_id : "";
+    info.crop_scale_s       = (crop_scale_s > 0.0f) ? crop_scale_s : 1.0f;
+    info.color_range        = "FULL";
+    info.pixel_format       = "YUV_420_888_to_Y4M";
+    info.ts_clock_source    = ts_clock_source ? ts_clock_source : "UNKNOWN";
+    info.fps                = 60;
+    info.imu_hz             = g_android_cap.imu_hz;
+    info.eis_enabled        = false;
+    info.ois_enabled        = (ois_enabled != 0);
+    info.ae_locked          = (ae_locked != 0);
+    info.fixed_exposure_ns  = fixed_exposure_ns;
 
     const int n_frames = g_android_cap.rec.captured_frames();
     const bool ok = g_android_cap.rec.flush_to_disk(paths, info);
     g_android_cap.rec.release();
 
     set_status(ok ? ("ready:" + paths.y4m_path) : "error:flush_failed");
+    char num_buf[128] = {};
+    std::snprintf(num_buf, sizeof(num_buf),
+                  ",\"mean_y\":%.1f,\"imu_hz\":%.1f",
+                  info.mean_luma_y, info.imu_measured_hz);
     std::ostringstream oss;
     oss << "{\"ok\":" << (ok ? "true" : "false")
         << ",\"frames\":" << n_frames
+        << num_buf
         << ",\"y4m_path\":\"" << json_esc(paths.y4m_path) << "\"}";
     return dup_cstr(oss.str());
 }

@@ -915,22 +915,25 @@ JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabPushYuv420(
 }
 
 JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabPushOis(
-    JNIEnv*, jclass, jlong ts_ns, jfloat x_shift, jfloat y_shift) {
-    lv_ullc_lab_android_push_ois(int64_t(ts_ns), x_shift, y_shift);
+    JNIEnv*, jclass, jlong ts_ns, jfloat x_shift, jfloat y_shift,
+    jfloat raw_x_shift, jfloat raw_y_shift) {
+    lv_ullc_lab_android_push_ois(int64_t(ts_ns), x_shift, y_shift, raw_x_shift, raw_y_shift);
 }
 
 JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabFinishCapture(
     JNIEnv* env, jclass,
     jstring out_dir, jstring scene_tag, jstring device_model, jstring os_version,
-    jstring ts_clock_source, jboolean ois_enabled, jboolean ae_locked, jlong fixed_exposure_ns) {
-    const char* c_dir = out_dir ? env->GetStringUTFChars(out_dir, nullptr) : "";
-    const char* c_tag = scene_tag ? env->GetStringUTFChars(scene_tag, nullptr) : "take";
-    const char* c_dev = device_model ? env->GetStringUTFChars(device_model, nullptr) : "Android";
-    const char* c_os  = os_version ? env->GetStringUTFChars(os_version, nullptr) : "Android";
-    const char* c_clk = ts_clock_source ? env->GetStringUTFChars(ts_clock_source, nullptr) : "UNKNOWN";
+    jstring ts_clock_source, jstring physical_camera_id, jfloat crop_scale_s,
+    jboolean ois_enabled, jboolean ae_locked, jlong fixed_exposure_ns) {
+    const char* c_dir  = out_dir ? env->GetStringUTFChars(out_dir, nullptr) : "";
+    const char* c_tag  = scene_tag ? env->GetStringUTFChars(scene_tag, nullptr) : "take";
+    const char* c_dev  = device_model ? env->GetStringUTFChars(device_model, nullptr) : "Android";
+    const char* c_os   = os_version ? env->GetStringUTFChars(os_version, nullptr) : "Android";
+    const char* c_clk  = ts_clock_source ? env->GetStringUTFChars(ts_clock_source, nullptr) : "UNKNOWN";
+    const char* c_phys = physical_camera_id ? env->GetStringUTFChars(physical_camera_id, nullptr) : "";
 
     char* json = lv_ullc_lab_android_finish_capture(
-        c_dir, c_tag, c_dev, c_os, c_clk,
+        c_dir, c_tag, c_dev, c_os, c_clk, c_phys, crop_scale_s,
         ois_enabled ? 1 : 0, ae_locked ? 1 : 0, int64_t(fixed_exposure_ns));
 
     if (out_dir) env->ReleaseStringUTFChars(out_dir, c_dir);
@@ -938,6 +941,7 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabFinishCa
     if (device_model) env->ReleaseStringUTFChars(device_model, c_dev);
     if (os_version) env->ReleaseStringUTFChars(os_version, c_os);
     if (ts_clock_source) env->ReleaseStringUTFChars(ts_clock_source, c_clk);
+    if (physical_camera_id) env->ReleaseStringUTFChars(physical_camera_id, c_phys);
 
     jstring res = env->NewStringUTF(json ? json : "{\"ok\":false}");
     lv_ullc_lab_free_string(json);
