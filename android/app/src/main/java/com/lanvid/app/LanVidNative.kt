@@ -121,6 +121,35 @@ object LanVidNative {
         channels: Int
     ): Boolean
 
+    // Gate M5.4 ULLC v12.2 Live Android Vulkan + 3T rANS4 + EW-RLC Transmitter
+    @JvmStatic external fun nativeUllcTxStart(
+        dstIp: String,
+        dstPort: Int,
+        streamId: Int,
+        targetMbps: Int,
+        lossInjectPct: Int,
+        auditHash: Boolean
+    ): Boolean
+
+    @JvmStatic external fun nativeUllcTxStop()
+
+    @JvmStatic external fun nativeUllcTxPushYuv420(
+        yBuf: ByteBuffer,
+        uBuf: ByteBuffer,
+        vBuf: ByteBuffer,
+        yStride: Int,
+        uvRowStride: Int,
+        uvPixelStride: Int,
+        width: Int,
+        height: Int,
+        tsNs: Long,
+        expNs: Long
+    ): Boolean
+
+    @JvmStatic external fun nativeUllcTxPushOis(tsNs: Long, dxPx: Float, dyPx: Float)
+
+    @JvmStatic external fun nativeUllcTxGetSummary(): String
+
     @JvmStatic external fun nativeGetSenderStatsJson(): String
 
     @JvmStatic external fun nativeStartReceiver(

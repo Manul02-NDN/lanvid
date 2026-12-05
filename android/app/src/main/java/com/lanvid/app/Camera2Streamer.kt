@@ -126,6 +126,7 @@ class Camera2Streamer(private val context: Context) {
     private val labMetaRing = Array(24) { LabMetaEntry() }
     private var labMetaWriteIdx: Int = 0
     @Volatile private var labCaptureActive: Boolean = false
+    @Volatile var ullcLiveTxActive: Boolean = false
     @Volatile private var labTsIsRealtime: Boolean = true
     @Volatile private var labOisActive: Boolean = false
     @Volatile private var labAeLocked: Boolean = false
@@ -515,6 +516,17 @@ class Camera2Streamer(private val context: Context) {
                                     stopUllcLabRawCapture()
                                 }
                             }
+                        }
+
+                        if (ullcLiveTxActive) {
+                            val rawTs = img.timestamp
+                            val expNs = lastAeExpNs
+                            LanVidNative.nativeUllcTxPushYuv420(
+                                yBuf, uBuf, vBuf,
+                                yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
+                                img.width, img.height,
+                                rawTs, expNs
+                            )
                         }
 
                         if (streamFramesEnabled) {
@@ -924,7 +936,7 @@ class Camera2Streamer(private val context: Context) {
                 }
             }
 
-            if (!labCaptureActive) {
+            if (!labCaptureActive && !ullcLiveTxActive) {
                 result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { lastConvergedFocusDist = it }
                 val aeMode = result.get(CaptureResult.CONTROL_AE_MODE)
                 if (aeMode != null && aeMode != CameraMetadata.CONTROL_AE_MODE_OFF) {
@@ -1026,13 +1038,22 @@ class Camera2Streamer(private val context: Context) {
                 if (!oisArr.isNullOrEmpty()) {
                     val bootOffset = if (labTsIsRealtime) 0L else (SystemClock.elapsedRealtimeNanos() - System.nanoTime())
                     for (s in oisArr) {
-                        LanVidNative.nativeUllcLabPushOis(
-                            s.timestamp + bootOffset,
-                            scaleS * s.xshift,
-                            scaleS * s.yshift,
-                            s.xshift,
-                            s.yshift
-                        )
+                        if (labCaptureActive) {
+                            LanVidNative.nativeUllcLabPushOis(
+                                s.timestamp + bootOffset,
+                                scaleS * s.xshift,
+                                scaleS * s.yshift,
+                                s.xshift,
+                                s.yshift
+                            )
+                        }
+                        if (ullcLiveTxActive) {
+                            LanVidNative.nativeUllcTxPushOis(
+                                s.timestamp + bootOffset,
+                                scaleS * s.xshift,
+                                scaleS * s.yshift
+                            )
+                        }
                     }
                 }
             }

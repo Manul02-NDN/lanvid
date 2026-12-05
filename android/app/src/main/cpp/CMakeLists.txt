@@ -15,6 +15,18 @@ set(LANVID_ULLC_LAB       ON    CACHE BOOL   "" FORCE)
 get_filename_component(LANVID_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
 add_subdirectory("${LANVID_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/lanvid_core_build")
 
+set(ULLC_CODEC_DIR "${LANVID_ROOT}/../ullc-codec")
+set(ULLC_ANDROID_TX_LIB "")
+if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a" AND EXISTS "${ULLC_CODEC_DIR}/CMakeLists.txt")
+  set(ULLC_BUILD_TESTS     OFF CACHE BOOL "" FORCE)
+  set(ULLC_BUILD_LAB       OFF CACHE BOOL "" FORCE)
+  set(ULLC_BUILD_GPU_BENCH OFF CACHE BOOL "" FORCE)
+  add_subdirectory("${ULLC_CODEC_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ullc_codec_build" EXCLUDE_FROM_ALL)
+  if(TARGET ullc_android_tx)
+    set(ULLC_ANDROID_TX_LIB ullc_android_tx)
+  endif()
+endif()
+
 add_library(lanvid_jni SHARED lanvid_jni.cpp)
 target_include_directories(lanvid_jni PRIVATE
   "${LANVID_ROOT}/sdk/include"
@@ -22,9 +34,13 @@ target_include_directories(lanvid_jni PRIVATE
   "${LANVID_ROOT}/src"
 )
 target_compile_definitions(lanvid_jni PRIVATE LANVID_USE_SHARED=1)
+if(ULLC_ANDROID_TX_LIB)
+  target_compile_definitions(lanvid_jni PRIVATE LANVID_HAS_ULLC_ANDROID_TX=1)
+endif()
 target_link_libraries(lanvid_jni PRIVATE
   lanvid_core_shared
   lanvid_ullc_lab
+  ${ULLC_ANDROID_TX_LIB}
   android
   aaudio
   log

@@ -9,6 +9,9 @@
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+#include <ullc/android_live_tx.hpp>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -978,6 +981,85 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabGetStatu
     jstring res = env->NewStringUTF(s ? s : "idle");
     lv_ullc_lab_free_string(s);
     return res;
+}
+
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+static std::mutex g_ullc_tx_mu;
+static std::unique_ptr<ullc::UllcAndroidLiveTransmitter> g_ullc_tx;
+#endif
+
+JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxStart(
+    JNIEnv* env, jclass,
+    jstring dst_ip, jint dst_port, jint stream_id, jint target_mbps,
+    jint loss_inject_pct, jboolean audit_hash) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    const char* c_ip = dst_ip ? env->GetStringUTFChars(dst_ip, nullptr) : "192.168.50.10";
+    ullc::AndroidLiveTxConfig cfg{};
+    cfg.dst_ipv4        = c_ip ? c_ip : "192.168.50.10";
+    cfg.dst_port        = static_cast<uint16_t>(dst_port);
+    cfg.stream_id       = static_cast<uint16_t>(stream_id > 0 ? stream_id : 1);
+    cfg.target_mbps     = static_cast<uint32_t>(target_mbps > 0 ? target_mbps : 35);
+    cfg.loss_inject_pct = static_cast<uint32_t>(loss_inject_pct > 0 ? loss_inject_pct : 0);
+    cfg.audit_slot_hash = (audit_hash != JNI_FALSE);
+    if (dst_ip) env->ReleaseStringUTFChars(dst_ip, c_ip);
+
+    std::lock_guard<std::mutex> lk(g_ullc_tx_mu);
+    if (!g_ullc_tx) g_ullc_tx = std::make_unique<ullc::UllcAndroidLiveTransmitter>();
+    return g_ullc_tx->start(cfg) ? JNI_TRUE : JNI_FALSE;
+#else
+    (void)env; (void)dst_ip; (void)dst_port; (void)stream_id; (void)target_mbps; (void)loss_inject_pct; (void)audit_hash;
+    return JNI_FALSE;
+#endif
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxStop(JNIEnv*, jclass) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    std::lock_guard<std::mutex> lk(g_ullc_tx_mu);
+    if (g_ullc_tx) g_ullc_tx->stop();
+#endif
+}
+
+JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxPushYuv420(
+    JNIEnv* env, jclass,
+    jobject y_buf, jobject u_buf, jobject v_buf,
+    jint y_stride, jint uv_row_stride, jint uv_pixel_stride,
+    jint width, jint height, jlong ts_ns, jlong exp_ns) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    auto* y = static_cast<const uint8_t*>(env->GetDirectBufferAddress(y_buf));
+    auto* u = static_cast<const uint8_t*>(env->GetDirectBufferAddress(u_buf));
+    auto* v = static_cast<const uint8_t*>(env->GetDirectBufferAddress(v_buf));
+    std::lock_guard<std::mutex> lk(g_ullc_tx_mu);
+    if (!g_ullc_tx) return JNI_FALSE;
+    return g_ullc_tx->push_camera_yuv420(y, y_stride, u, v, uv_row_stride, uv_pixel_stride,
+                                         width, height, ts_ns, exp_ns)
+               ? JNI_TRUE
+               : JNI_FALSE;
+#else
+    (void)env; (void)y_buf; (void)u_buf; (void)v_buf; (void)y_stride; (void)uv_row_stride;
+    (void)uv_pixel_stride; (void)width; (void)height; (void)ts_ns; (void)exp_ns;
+    return JNI_FALSE;
+#endif
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxPushOis(
+    JNIEnv*, jclass, jlong ts_ns, jfloat dx_px, jfloat dy_px) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    std::lock_guard<std::mutex> lk(g_ullc_tx_mu);
+    if (g_ullc_tx) g_ullc_tx->push_ois_shift(ts_ns, dx_px, dy_px);
+#else
+    (void)ts_ns; (void)dx_px; (void)dy_px;
+#endif
+}
+
+JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxGetSummary(
+    JNIEnv* env, jclass) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    std::lock_guard<std::mutex> lk(g_ullc_tx_mu);
+    const std::string s = g_ullc_tx ? g_ullc_tx->format_summary() : "idle";
+    return env->NewStringUTF(s.c_str());
+#else
+    return env->NewStringUTF("disabled");
+#endif
 }
 
 }  // extern "C"
