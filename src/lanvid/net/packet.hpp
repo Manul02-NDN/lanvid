@@ -35,6 +35,7 @@ enum class VideoCodecId : uint8_t {
     kLanVidDct = 0,  // Intra-only slice-parallel AVX2/NEON DCT/Huffman
     kH264      = 1,  // H.264 / AVC Annex-B zero-latency (no B-frames)
     kH265      = 2,  // H.265 / HEVC Annex-B zero-latency (no B-frames)
+    kUllc      = 3,  // ULLC v12.2 zero-keyframe sub-frame UDP signaling ID
 };
 
 enum PacketFlags : uint8_t {
@@ -44,12 +45,12 @@ enum PacketFlags : uint8_t {
     kFlagFecParity        = 0x08,
     kFlagKeyFrame         = 0x10,  // IDR / Random Access Point (carries VPS/SPS/PPS)
     kFlagCodecConfig      = 0x20,  // Payload carries parameter sets (SPS/PPS/VPS)
-    kFlagCodecMask        = 0xC0,  // Top 2 bits: VideoCodecId (0=DCT, 1=H264, 2=H265)
+    kFlagCodecMask        = 0xC0,  // Top 2 bits: VideoCodecId (0=DCT, 1=H264, 2=H265, 3=ULLC)
 };
 
 inline VideoCodecId packet_codec_id(uint8_t flags) {
     const uint8_t raw = uint8_t((flags & kFlagCodecMask) >> 6);
-    return raw <= uint8_t(VideoCodecId::kH265) ? VideoCodecId(raw) : VideoCodecId::kLanVidDct;
+    return raw <= uint8_t(VideoCodecId::kUllc) ? VideoCodecId(raw) : VideoCodecId::kLanVidDct;
 }
 
 inline uint8_t encode_codec_flags(VideoCodecId codec) {
@@ -61,6 +62,7 @@ inline const char* video_codec_name(VideoCodecId codec) {
         case VideoCodecId::kLanVidDct: return "DCT";
         case VideoCodecId::kH264:      return "H.264";
         case VideoCodecId::kH265:      return "H.265";
+        case VideoCodecId::kUllc:      return "ULLC";
         default:                       return "Unknown";
     }
 }
@@ -240,6 +242,8 @@ struct VideoConfigSyncPayload {
     uint8_t flags = 0;
     uint8_t badge_accent_rgba[4] = {0, 0, 0, 0};
     char assigned_cam_tag[16] = {};
+    uint16_t ullc_udp_port = 0;         // Optional LVSP signaling port for LV_CODEC_ULLC
+    uint16_t ullc_stream_id = 0;        // Optional LVSP stream_id (1..16) for LV_CODEC_ULLC
 };
 
 inline VideoConfigSyncPayload make_video_keyframe_req(uint32_t camera_id, uint64_t rev, uint32_t origin_id) {

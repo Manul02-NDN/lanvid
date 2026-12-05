@@ -58,7 +58,8 @@ typedef enum LV_StreamState {
 typedef enum LV_CodecType {
     LV_CODEC_LANVID_DCT = 0, /* Intra-only slice-parallel AVX2/NEON DCT (< 2 ms latency) */
     LV_CODEC_H264       = 1, /* Zero-latency hardware/software H.264 (AVC) Annex-B */
-    LV_CODEC_H265       = 2  /* Zero-latency hardware/software H.265 (HEVC) Annex-B */
+    LV_CODEC_H265       = 2, /* Zero-latency hardware/software H.265 (HEVC) Annex-B */
+    LV_CODEC_ULLC       = 3  /* ULLC v12.2 zero-keyframe sub-frame UDP codec (signaling ID) */
 } LV_CodecType;
 #endif
 

@@ -251,6 +251,8 @@ void write_video_config_sync(uint8_t* out, const VideoConfigSyncPayload& p) {
     out[32] = p.badge_accent_rgba[3];
     std::memcpy(out + 36, p.assigned_cam_tag, 16);
     out[51] = '\0';
+    store_le16(out + 52, p.ullc_udp_port);
+    store_le16(out + 54, p.ullc_stream_id);
 }
 
 bool parse_video_config_sync(const uint8_t* in, size_t len, VideoConfigSyncPayload& p) {
@@ -263,7 +265,7 @@ bool parse_video_config_sync(const uint8_t* in, size_t len, VideoConfigSyncPaylo
     if (p.assigned_cam_number > 16) p.assigned_cam_number = 16;
     p.resolution_preset = in[17] <= kQuality4K ? in[17] : uint8_t(kQuality1080p);
     p.target_fps = in[18];
-    p.codec = in[19] <= uint8_t(VideoCodecId::kH265) ? in[19] : uint8_t(VideoCodecId::kH264);
+    p.codec = in[19] <= uint8_t(VideoCodecId::kUllc) ? in[19] : uint8_t(VideoCodecId::kH264);
     p.bitrate_kbps = load_le32(in + 20);
     p.video_delay_ms = load_le16(in + 24);
     if (p.video_delay_ms < 5) p.video_delay_ms = 5;
@@ -277,6 +279,8 @@ bool parse_video_config_sync(const uint8_t* in, size_t len, VideoConfigSyncPaylo
     p.badge_accent_rgba[3] = in[32];
     std::memcpy(p.assigned_cam_tag, in + 36, 16);
     p.assigned_cam_tag[15] = '\0';
+    p.ullc_udp_port = load_le16(in + 52);
+    p.ullc_stream_id = load_le16(in + 54);
     return true;
 }
 

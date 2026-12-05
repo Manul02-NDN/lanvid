@@ -121,6 +121,7 @@ const char* codec_name(int c) {
         case int(VideoCodecId::kH264): return "H.264";
         case int(VideoCodecId::kH265): return "H.265";
         case int(VideoCodecId::kLanVidDct): return "DCT";
+        case int(VideoCodecId::kUllc): return "ULLC";
         default: return "";
     }
 }
