@@ -10,7 +10,6 @@
   li { margin-bottom: 4px; }
   code { font-family: "SF Mono", Menlo, monospace; font-size: 12px; background: rgba(128,128,128,0.14); padding: 1px 4px; border-radius: 4px; }
   .box { background: rgba(10,102,194,0.08); border-left: 3px solid #0a66c2; padding: 8px 12px; border-radius: 4px; margin: 10px 0; }
-  .sep { border-top: 1px solid rgba(128,128,128,0.28); margin: 12px 0; }
   @media (prefers-color-scheme: dark) {
     body { color: #f5f5f7; }
     h1 { color: #38bdf8; }
@@ -19,18 +18,21 @@
 </style>
 </head>
 <body>
-  <h1>LanVid Suite v3.1.0 — Єдиний інсталятор</h1>
+  <h1>LanVid &amp; CrossLink Studio Suite v3.1.0</h1>
   <div class="box">
-    <b>Автоматичний чи ручний режим:</b> натисніть <b>Встановити (Install)</b> для автоматичного встановлення всіх компонентів LanVid разом, або натисніть <b>Налаштувати (Customize)</b> на кроці «Тип інсталяції», щоб вручну обрати потрібні компоненти.
+    <b>Zero-Config встановлення «усе працює одразу»:</b> натисніть <b>Install</b>, щоб встановити повний набір програм, OBS-плагін, 64-канальний віртуальний аудіодрайвер, SDK та автоматично налаштувати UDP-буфери ядра (16 МБ), брандмауер і <code>PATH</code>. Або натисніть <b>Customize / Налаштувати</b> для ручного вибору компонентів.
   </div>
+
+  <h2>Склад пакета</h2>
   <ul>
-    <li><b>LanVid Monitor</b> — нативний студійний відеомонітор (<code>/Applications/LanVid Monitor.app</code> + <code>lanvid-monitor-cli</code>).</li>
-    <li><b>LanVid Intercom</b> — двосторонній студійний інтерком зі спектральним шумозаглушенням (<code>/Applications/LanVid Intercom.app</code> + <code>lanvid-intercom-cli</code>).</li>
-    <li><b>OBS Studio Plugin (<code>obs-lanvid</code>)</b> — Multi-Cam, Control Center, Live Dock і Tally/Intercom для OBS Studio.</li>
-    <li><b>LanVid Video SDK v3.1.0</b> — C/C++20, CMake, Python, <code>LanVidCore.xcframework</code> і <code>LanVidKit</code> (<code>/usr/local/LanVidSDK</code>).</li>
-    <li><b>LanVid Camera (Android APK)</b> — копіює <code>LanVid-Camera-v3.1.0-android.apk</code> у <code>~/Downloads/LanVid-Camera</code>. Для iPhone: App Store / TestFlight (<code>com.manul02.lanvid.camera</code>).</li>
+    <li><b>LanVid Monitor</b> — нативний студійний відеомонітор + CLI (<code>/Applications/LanVid Monitor.app</code>)</li>
+    <li><b>LanVid Intercom</b> — повнодуплексний інтерком зі спектральним шумозаглушенням + CLI (<code>/Applications/LanVid Intercom.app</code>)</li>
+    <li><b>OBS Studio Plugin (<code>obs-lanvid</code>)</b> — джерело Multi-Cam, Control Center, Live Dock та Tally/Intercom</li>
+    <li><b>CrossLink Controller</b> — 64-канальний AoIP, MIDI 2.0, Personal Monitor Bus та Grid L2 (<code>/Applications/CrossLink Controller.app</code>)</li>
+    <li><b>CrossLink Virtual 64ch Audio Driver</b> — CoreAudio HAL драйвер для всіх DAW із миттєвою активацією</li>
+    <li><b>LanVid Video SDK + CrossLink Audio SDK</b> — Universal arm64+x86_64 бібліотеки, CMake, Python та Apple XCFrameworks</li>
+    <li><b>LanVid Camera Android APK</b> + інструкція для iOS App Store</li>
+    <li><b>Zero-Config автоналаштування ОС + <code>lanvid-doctor</code></b> — діагностика й авторемонт усіх залежностей</li>
   </ul>
-  <div class="sep"></div>
-  <p><b>English:</b> Click <b>Install</b> for a 1-click <b>Automatic</b> full suite installation, or click <b>Customize</b> on the Installation Type step for <b>Manual</b> component selection (Monitor, Intercom, OBS Plugin, Video SDK, and optional Android Camera APK).</p>
 </body>
 </html>

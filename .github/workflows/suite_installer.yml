@@ -1,12 +1,14 @@
-name: Build & Release LanVid Suite Unified Installer
+name: Build & Release LanVid & CrossLink Suite Unified Installer
 
-# Builds the unified cross-platform LanVid Suite Installer (macOS .pkg/.dmg, Windows Setup .exe,
-# Linux self-extracting .run/.tar.gz + fresh Android Camera APK) combining:
-#   - LanVid Monitor (Manul02-NDN/LanVid-Monitor)
-#   - LanVid Intercom (Manul02-NDN/LanVid-Intercom)
-#   - obs-lanvid OBS Studio Plugin (Manul02-NDN/obs-lanvid)
-#   - LanVid Video SDK (Manul02-NDN/lanvid)
-#   - LanVid Camera Android APK (Manul02-NDN/lanvid)
+# Builds the unified Zero-Config cross-platform LanVid & CrossLink Studio Suite Installer
+# (macOS .pkg/.dmg, Windows Setup .exe, Linux self-extracting .run/.tar.gz + fresh Android APK):
+#   1. LanVid Monitor (Manul02-NDN/LanVid-Monitor)
+#   2. LanVid Intercom (Manul02-NDN/LanVid-Intercom)
+#   3. obs-lanvid OBS Studio Plugin (Manul02-NDN/obs-lanvid — macOS .plugin, Windows .dll, Linux .so)
+#   4. CrossLink Controller + Virtual 64ch DAW Drivers (Manul02-NDN/CrossLink)
+#   5. LanVid Video SDK + CrossLink Audio SDK (Manul02-NDN/lanvid)
+#   6. LanVid Camera Android APK (Manul02-NDN/lanvid)
+#   7. Zero-Config OS Tuning + lanvid-doctor
 
 on:
   push:
@@ -52,7 +54,7 @@ jobs:
           fi
           echo "v=$V" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "LanVid Suite version: $V | release tag: $TAG"
+          echo "LanVid & CrossLink Suite version: $V | release tag: $TAG"
 
   build-android-apk:
     name: Build Fresh LanVid Camera Android APK
@@ -104,7 +106,7 @@ jobs:
           if-no-files-found: error
 
   suite-macos:
-    name: Build macOS Unified Installer (.pkg + .dmg)
+    name: Build macOS Zero-Config Installer (.pkg + .dmg)
     needs: [version, build-android-apk]
     runs-on: macos-15
     env:
@@ -123,6 +125,10 @@ jobs:
         with:
           repository: Manul02-NDN/obs-lanvid
           path: .suite-repos/obs-lanvid
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/CrossLink
+          path: .suite-repos/CrossLink
       - uses: actions/download-artifact@v4
         with:
           name: suite-android-apk
@@ -138,11 +144,12 @@ jobs:
           hdiutil attach /tmp/obs.dmg -nobrowse -mountpoint /tmp/obs-mnt
       - name: Build Unified macOS Suite Installer (.pkg + .dmg)
         run: |
-          chmod +x installer/macos/build_macos_suite.sh sdk/apple/build_xcframework.sh
+          chmod +x installer/macos/build_macos_suite.sh installer/common/lanvid-doctor.sh sdk/apple/build_xcframework.sh
           ./installer/macos/build_macos_suite.sh \
             --monitor-dir "$PWD/.suite-repos/LanVid-Monitor" \
             --intercom-dir "$PWD/.suite-repos/LanVid-Intercom" \
             --obs-dir "$PWD/.suite-repos/obs-lanvid" \
+            --crosslink-dir "$PWD/.suite-repos/CrossLink" \
             --obs-app /tmp/obs-mnt/OBS.app \
             --android-apk "$PWD/.suite-repos/apk/LanVid-Camera-v${V}-android.apk" \
             --version "$V"
@@ -160,7 +167,7 @@ jobs:
           if-no-files-found: error
 
   suite-windows:
-    name: Build Windows Unified Installer (Setup.exe)
+    name: Build Windows Zero-Config Installer (Setup.exe)
     needs: [version, build-android-apk]
     runs-on: windows-2022
     env:
@@ -179,6 +186,10 @@ jobs:
         with:
           repository: Manul02-NDN/obs-lanvid
           path: .suite-repos/obs-lanvid
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/CrossLink
+          path: .suite-repos/CrossLink
       - uses: actions/download-artifact@v4
         with:
           name: suite-android-apk
@@ -193,6 +204,7 @@ jobs:
             -MonitorDir "$PWD\.suite-repos\LanVid-Monitor" `
             -IntercomDir "$PWD\.suite-repos\LanVid-Intercom" `
             -ObsDir "$PWD\.suite-repos\obs-lanvid" `
+            -CrossLinkDir "$PWD\.suite-repos\CrossLink" `
             -AndroidApk "$PWD\.suite-repos\apk\LanVid-Camera-v$env:V-android.apk" `
             -Version "$env:V"
       - uses: actions/upload-artifact@v4
@@ -202,7 +214,7 @@ jobs:
           if-no-files-found: error
 
   suite-linux:
-    name: Build Linux Unified Installer (.run + .tar.gz)
+    name: Build Linux Zero-Config Installer (.run + .tar.gz)
     needs: [version, build-android-apk]
     runs-on: ubuntu-24.04
     env:
@@ -221,6 +233,10 @@ jobs:
         with:
           repository: Manul02-NDN/obs-lanvid
           path: .suite-repos/obs-lanvid
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/CrossLink
+          path: .suite-repos/CrossLink
       - uses: actions/download-artifact@v4
         with:
           name: suite-android-apk
@@ -228,27 +244,29 @@ jobs:
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build pkg-config \
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config patchelf \
             qt6-base-dev libobs-dev libavcodec-dev libavutil-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
             libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev \
             libgl1-mesa-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev \
-            libdbus-1-dev libudev-dev
+            libdbus-1-dev libudev-dev libvulkan-dev
       - name: Build Unified Linux Suite Installer (.run + .tar.gz)
         run: |
           sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 || true
-          chmod +x installer/linux/build_linux_suite.sh installer/linux/payload_install.sh
+          chmod +x installer/linux/build_linux_suite.sh installer/linux/payload_install.sh installer/common/lanvid-doctor.sh
           ./installer/linux/build_linux_suite.sh \
             --monitor-dir "$PWD/.suite-repos/LanVid-Monitor" \
             --intercom-dir "$PWD/.suite-repos/LanVid-Intercom" \
             --obs-dir "$PWD/.suite-repos/obs-lanvid" \
+            --crosslink-dir "$PWD/.suite-repos/CrossLink" \
             --android-apk "$PWD/.suite-repos/apk/LanVid-Camera-v${V}-android.apk" \
             --version "$V"
-          # Smoke-test self-extracting .run payload
+          # Smoke-test self-extracting .run payload & bash syntax
           "dist/suite/LanVid-Suite-v${V}-Linux-x86_64.run" --help
           "dist/suite/LanVid-Suite-v${V}-Linux-x86_64.run" --extract-only=/tmp/linux-suite-verify
           ls -la /tmp/linux-suite-verify/*
           bash -n /tmp/linux-suite-verify/*/install.sh
+          bash -n /tmp/linux-suite-verify/*/tools/lanvid-doctor
       - uses: actions/upload-artifact@v4
         with:
           name: suite-linux
@@ -258,7 +276,7 @@ jobs:
           if-no-files-found: error
 
   publish-suite-release:
-    name: Publish Unified LanVid Suite GitHub Release
+    name: Publish Unified LanVid & CrossLink Suite GitHub Release
     needs: [version, build-android-apk, suite-macos, suite-windows, suite-linux]
     runs-on: ubuntu-24.04
     env:
@@ -279,21 +297,28 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.version.outputs.tag }}
-          name: LanVid Suite v${{ needs.version.outputs.v }} — Unified Installer (macOS / Windows / Linux)
+          name: LanVid & CrossLink Studio Suite v${{ needs.version.outputs.v }} — Zero-Config Installer
           body: |
-            Єдиний кросплатформний інсталятор **LanVid Suite v${{ needs.version.outputs.v }}** із підтримкою **автоматичного** (усі компоненти одразу) та **ручного** (вибір окремих компонентів) встановлення.
+            Єдиний кросплатформний **Zero-Config інсталятор** **LanVid & CrossLink Studio Suite v${{ needs.version.outputs.v }}** — автоматично встановлює програми, драйвери, OBS-плагін, SDK, перевіряє залежності, налаштовує мережу/брандмауер/UDP-буфери ядра й запускає **`lanvid-doctor`**.
 
-            ### Включені компоненти (обираються разом або окремо)
+            ### Швидке встановлення в 1 команду
+            - **macOS / Linux:** `curl -fsSL https://raw.githubusercontent.com/Manul02-NDN/lanvid/main/installer/install.sh | bash`
+            - **Windows (PowerShell):** `irm https://raw.githubusercontent.com/Manul02-NDN/lanvid/main/installer/install.ps1 | iex`
+
+            ### Включені 8 компонентів (разом або вибірково)
             1. **LanVid Monitor** — нативний студійний відеомонітор + CLI
             2. **LanVid Intercom** — повнодуплексний інтерком зі спектральним шумозаглушенням + CLI
-            3. **OBS Studio Plugin (`obs-lanvid`)** — Multi-Cam Source, Control Center, Live Dock, Tally/Intercom
-            4. **LanVid Video SDK v${{ needs.version.outputs.v }}** — C/C++20, CMake (`LanVidSDK`), pkg-config, Python `lanvid_sdk`, Apple XCFramework
-            5. **LanVid Camera (Mobile)** — `LanVid-Camera-v${{ needs.version.outputs.v }}-android.apk` (+ [iOS App Store](https://apps.apple.com/us/app/lanvid-camera/id6839672027))
+            3. **OBS Studio Plugin (`obs-lanvid`)** — Multi-Cam Source, Control Center, Live Dock, Tally/Intercom (`obs-lanvid.plugin` / `obs-lanvid.dll` / `obs-lanvid.so`)
+            4. **CrossLink Controller** — 64-канальний AoIP (`CLAP v1`), MIDI 2.0, Personal Monitor Bus, Grid L2 256ch
+            5. **CrossLink Virtual 64ch DAW Driver** — CoreAudio HAL (macOS), ASIO (Windows), PipeWire/JACK Bridge (Linux)
+            6. **LanVid Video SDK + CrossLink Audio SDK** — C/C++20, CMake, pkg-config, Python, Apple XCFrameworks
+            7. **LanVid Camera (Mobile)** — `LanVid-Camera-v${{ needs.version.outputs.v }}-android.apk` (+ [iOS App Store](https://apps.apple.com/us/app/lanvid-camera/id6839672027))
+            8. **Zero-Config OS Setup + `lanvid-doctor`** — VC++ Runtime, Linux auto-deps, Firewall, UDP 16 MB `sysctl`, PATH, живий loopback self-test
 
             ### Файли для завантаження
-            - **macOS (Apple Silicon):** `LanVid-Suite-v${{ needs.version.outputs.v }}-macOS-arm64.dmg` (містить `.pkg` + інтерактивний `Install_LanVid_Suite.command` + `Uninstall_LanVid_Suite.command`) та окремий `LanVid-Suite-v${{ needs.version.outputs.v }}-macOS-arm64.pkg`
-            - **Windows (x64):** `LanVid-Suite-v${{ needs.version.outputs.v }}-Windows-x64-Setup.exe` (Inno Setup 6: Automatic Full / Studio Desktop / Manual Selection + silent CLI)
-            - **Linux (x86_64):** `LanVid-Suite-v${{ needs.version.outputs.v }}-Linux-x86_64.run` (саморозпаковний інсталятор: інтерактивне меню, `--auto`, `--manual`, `--components=...`) та `LanVid-Suite-v${{ needs.version.outputs.v }}-Linux-x86_64.tar.gz`
+            - **macOS (Apple Silicon):** `LanVid-Suite-v${{ needs.version.outputs.v }}-macOS-arm64.dmg` та `.pkg`
+            - **Windows (x64):** `LanVid-Suite-v${{ needs.version.outputs.v }}-Windows-x64-Setup.exe`
+            - **Linux (x86_64):** `LanVid-Suite-v${{ needs.version.outputs.v }}-Linux-x86_64.run` та `.tar.gz`
             - **Android:** `LanVid-Camera-v${{ needs.version.outputs.v }}-android.apk`
           fail_on_unmatched_files: true
           files: release-assets/*

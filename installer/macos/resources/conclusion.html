@@ -4,9 +4,9 @@
 <meta charset="utf-8" />
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-size: 13px; line-height: 1.5; margin: 12px 16px; color: #1d1d1f; }
-  h1 { font-size: 17px; margin: 0 0 8px 0; color: #16a34a; }
+  h1 { font-size: 18px; margin: 0 0 8px 0; color: #15803d; }
   h2 { font-size: 13.5px; margin: 12px 0 4px 0; }
-  ul { margin: 4px 0 8px 18px; padding: 0; }
+  ul { margin: 4px 0 10px 18px; padding: 0; }
   li { margin-bottom: 4px; }
   pre { font-family: "SF Mono", Menlo, monospace; font-size: 11.5px; background: rgba(128,128,128,0.14); padding: 8px 10px; border-radius: 6px; overflow-x: auto; margin: 4px 0 8px 0; }
   code { font-family: "SF Mono", Menlo, monospace; font-size: 12px; }
@@ -17,20 +17,20 @@
 </style>
 </head>
 <body>
-  <h1>Встановлення LanVid Suite v3.1.0 завершено!</h1>
+  <h1>LanVid &amp; CrossLink Studio Suite готовий до роботи!</h1>
   <ul>
-    <li><b>LanVid Monitor</b> та <b>LanVid Intercom</b> доступні у папці <code>/Applications</code> та через Spotlight.</li>
-    <li><b>OBS Plugin (<code>obs-lanvid</code>)</b>: перезапустіть OBS Studio — у меню з'явиться <b>Tools → LanVid Control Center</b> та джерело <b>LanVid Video Source</b>.</li>
-    <li><b>LanVid Camera (Android)</b>: файл <code>LanVid-Camera-v3.1.0-android.apk</code> скопійовано у <code>~/Downloads/LanVid-Camera</code>.</li>
-    <li><b>LanVid Camera (iOS)</b>: встановіть через App Store (<code>apps.apple.com/us/app/lanvid-camera/id6839672027</code>) або TestFlight.</li>
+    <li><b>Програми:</b> <b>LanVid Monitor</b>, <b>LanVid Intercom</b> та <b>CrossLink Controller</b> доступні у <code>/Applications</code> та Spotlight.</li>
+    <li><b>OBS Studio (<code>obs-lanvid</code>):</b> якщо OBS був відкритий — перезапустіть його, щоб з'явились <b>Tools → LanVid Control Center</b> та джерело <b>LanVid Video Source</b>.</li>
+    <li><b>DAW 64ch драйвер:</b> пристрій <b>CrossLink Virtual 64ch</b> (64 In / 64 Out) уже активовано в CoreAudio (перезавантаження не потрібне).</li>
+    <li><b>Мережа і 4K:</b> UDP-буфери ядра підвищено, карантин знято, правила macOS Firewall налаштовано автоматично.</li>
+    <li><b>Мобільні камери:</b> Android APK скопійовано у <code>~/Downloads/LanVid-Camera</code>; iOS: App Store (<code>id6839672027</code>).</li>
   </ul>
 
-  <h2>Швидка перевірка у Терміналі</h2>
-  <pre>lanvid-sdk-info          # перевірка LanVid Video SDK v3.1.0
-lanvid-monitor-cli --help
-lanvid-intercom-cli --help</pre>
+  <h2>Миттєва перевірка всієї системи (Doctor)</h2>
+  <pre>lanvid-doctor            # повна перевірка додатків, OBS, HAL-драйвера, UDP, loopback
+sudo lanvid-doctor --fix # автоматично полагодити будь-яке попередження</pre>
 
   <h2>Видалення (Uninstall)</h2>
-  <pre>sudo /usr/local/bin/lanvid-suite-uninstall</pre>
+  <pre>sudo lanvid-suite-uninstall</pre>
 </body>
 </html>

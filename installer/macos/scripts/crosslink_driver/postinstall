@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# CrossLink Virtual 64ch CoreAudio HAL Driver — macOS Suite component postinstall
+set -euo pipefail
+
+DRV="/Library/Audio/Plug-Ins/HAL/CrossLinkAudio.driver"
+if [ -d "$DRV" ]; then
+  chown -R root:wheel "$DRV" 2>/dev/null || true
+  chmod -R a+rX "$DRV" 2>/dev/null || true
+  xattr -dr com.apple.quarantine "$DRV" 2>/dev/null || true
+  codesign --force --deep --sign - "$DRV" >/dev/null 2>&1 || true
+  # Restart CoreAudio daemon so DAWs see "CrossLink Virtual 64ch" immediately without reboot
+  launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || killall -9 coreaudiod >/dev/null 2>&1 || true
+fi
+
+exit 0

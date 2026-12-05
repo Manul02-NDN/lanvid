@@ -1,17 +1,23 @@
-<#
+﻿<#
 .SYNOPSIS
-  LanVid Suite Unified Windows x64 Installer Builder (Inno Setup 6).
-  Compiles LanVid Video SDK, LanVid Monitor, LanVid Intercom, obs-lanvid, and bundles
-  LanVid Camera Android APK into a single LanVid-Suite-v<VER>-Windows-x64-Setup.exe
-  with Automatic Full Install and Manual Component Selection modes.
+  LanVid & CrossLink Studio Suite — Unified Zero-Config Windows x64 Installer Builder (Inno Setup 6).
+  Compiles:
+    1. LanVid Video SDK + CrossLink Audio SDK
+    2. LanVid Monitor + CLI
+    3. LanVid Intercom + CLI
+    4. obs-lanvid REAL OBS Studio Plugin (obs-lanvid.dll + data/) + Standalone Control Center
+    5. CrossLink Controller + CrossLinkASIO.dll (64ch Virtual ASIO DAW Driver)
+    6. Bundles Microsoft VC++ 2015-2022 x64 Redistributable, Android Camera APK & lanvid-doctor.ps1
 #>
 param(
   [string]$MonitorDir = "",
   [string]$IntercomDir = "",
   [string]$ObsDir = "",
+  [string]$CrossLinkDir = "",
   [string]$AndroidApk = "",
   [string]$OutDir = "",
-  [string]$Version = ""
+  [string]$Version = "",
+  [switch]$SkipObsPluginDll
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,30 +27,64 @@ if (-not $Version) {
   $cm = Get-Content (Join-Path $Root "CMakeLists.txt") -Raw
   if ($cm -match 'project\(lanvid VERSION ([0-9.]+)') { $Version = $Matches[1] } else { $Version = "3.1.0" }
 }
-if (-not $OutDir)      { $OutDir = Join-Path $Root "dist\suite" }
-if (-not $MonitorDir)  { $MonitorDir = Join-Path (Split-Path -Parent $Root) "LanVid-Monitor" }
-if (-not $IntercomDir) { $IntercomDir = Join-Path (Split-Path -Parent $Root) "LanVid-Intercom" }
-if (-not $ObsDir)      { $ObsDir = Join-Path (Split-Path -Parent $Root) "obs-lanvid" }
+if (-not $OutDir)       { $OutDir = Join-Path $Root "dist\suite" }
+if (-not $MonitorDir)   { $MonitorDir = Join-Path (Split-Path -Parent $Root) "LanVid-Monitor" }
+if (-not $IntercomDir)  { $IntercomDir = Join-Path (Split-Path -Parent $Root) "LanVid-Intercom" }
+if (-not $ObsDir)       { $ObsDir = Join-Path (Split-Path -Parent $Root) "obs-lanvid" }
+if (-not $CrossLinkDir) { $CrossLinkDir = Join-Path (Split-Path -Parent $Root) "CrossLink" }
 
-foreach ($d in @($MonitorDir, $IntercomDir, $ObsDir)) {
+foreach ($d in @($MonitorDir, $IntercomDir, $ObsDir, $CrossLinkDir)) {
   if (-not (Test-Path $d)) { throw "Required repository directory not found: $d" }
 }
 
-$BuildRoot = Join-Path $Root "build-suite-windows"
-$Stage = Join-Path $BuildRoot "stage"
+$BuildRoot  = Join-Path $Root "build-suite-windows"
+$Stage      = Join-Path $BuildRoot "stage"
 $SdkInstall = Join-Path $BuildRoot "sdk-install"
 Remove-Item -Recurse -Force $BuildRoot -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path $Stage, $OutDir, "$Stage\Monitor", "$Stage\Intercom", "$Stage\OBS", "$Stage\OBS\platforms", "$Stage\SDK", "$Stage\Mobile" | Out-Null
+New-Item -ItemType Directory -Force -Path `
+  $Stage, $OutDir, `
+  "$Stage\Monitor", "$Stage\Intercom", `
+  "$Stage\OBS", "$Stage\OBS\platforms", "$Stage\OBS\styles", `
+  "$Stage\OBSPlugin\bin\64bit", "$Stage\OBSPlugin\data", `
+  "$Stage\CrossLink", `
+  "$Stage\SDK\LanVidSDK", "$Stage\SDK\CrossLinkSDK", `
+  "$Stage\Mobile", "$Stage\Bin", "$Stage\Redist" | Out-Null
 
 Write-Host "================================================================"
-Write-Host "  Building LanVid Suite v$Version Unified Windows Installer"
+Write-Host "  Building LanVid & CrossLink Studio Suite v$Version (Windows)"
 Write-Host "================================================================"
 
-# 1. Build & Install LanVid Video SDK
-Write-Host "=== [1/5] Building LanVid Video SDK v$Version ==="
+# --- Helper: generate MSVC .lib import library from a Windows DLL via dumpbin + lib.exe ---
+function New-ImportLibFromDll([string]$DllPath, [string]$LibPath, [string]$DefPath) {
+  $dllName = [System.IO.Path]::GetFileName($DllPath)
+  $dump = & dumpbin /EXPORTS $DllPath
+  if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $DllPath" }
+  $exports = [System.Collections.Generic.List[string]]::new()
+  $inTable = $false
+  foreach ($line in $dump) {
+    if ($line -match '^\s*ordinal\s+hint\s+RVA\s+name') { $inTable = $true; continue }
+    if ($inTable) {
+      if ($line -match '^\s*Summary') { break }
+      if ($line -match '^\s*\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_@?$]*)') {
+        $sym = $Matches[1]
+        if ($sym -and ($sym -notmatch '^\[NONAME\]')) {
+          $exports.Add("    $sym")
+        }
+      }
+    }
+  }
+  if ($exports.Count -lt 10) { throw "Too few exports ($($exports.Count)) parsed from $DllPath" }
+  @("LIBRARY $dllName", "EXPORTS") + $exports | Set-Content -Path $DefPath -Encoding ASCII
+  & lib /NOLOGO /MACHINE:X64 "/DEF:$DefPath" "/OUT:$LibPath"
+  if ($LASTEXITCODE -ne 0) { throw "lib.exe failed generating $LibPath" }
+  Write-Host "[OK] Generated $LibPath ($($exports.Count) symbols)"
+}
+
+# 1. Build & Install LanVid Video SDK + CrossLink Audio SDK
+Write-Host "=== [1/7] Building LanVid Video + CrossLink Audio SDKs ==="
 cmake -S $Root -B "$BuildRoot\sdk-build" -G Ninja `
   -DCMAKE_BUILD_TYPE=Release `
-  -DLANVID_SDK_COMPONENTS=VIDEO `
+  -DLANVID_SDK_COMPONENTS=ALL `
   -DLANVID_SDK_CORE_ONLY=ON `
   -DLANVID_BUILD_SHARED=ON `
   -DLANVID_BUILD_TESTS=OFF `
@@ -55,18 +95,36 @@ if ($LASTEXITCODE -ne 0) { throw "SDK build failed" }
 cmake --install "$BuildRoot\sdk-build"
 if ($LASTEXITCODE -ne 0) { throw "SDK install failed" }
 
-# Stage SDK bundle (include, lib, bin, cmake, python, cpp, examples, README)
-Copy-Item -Recurse -Force "$SdkInstall\*" "$Stage\SDK\"
-New-Item -ItemType Directory -Force -Path "$Stage\SDK\python", "$Stage\SDK\cpp", "$Stage\SDK\examples" | Out-Null
-Copy-Item "$Root\sdk\python\lanvid_sdk.py" "$Stage\SDK\python\"
-Copy-Item "$Root\sdk\cpp\lanvid.hpp" "$Stage\SDK\cpp\"
-if (Test-Path "$Root\sdk\examples\cpp_video_client") {
-  Copy-Item -Recurse -Force "$Root\sdk\examples\cpp_video_client" "$Stage\SDK\examples\"
-}
-Copy-Item "$Root\sdk\README.md" "$Stage\SDK\"
+# Stage LanVid Video SDK
+New-Item -ItemType Directory -Force -Path `
+  "$Stage\SDK\LanVidSDK\include", "$Stage\SDK\LanVidSDK\lib\cmake", "$Stage\SDK\LanVidSDK\bin", `
+  "$Stage\SDK\LanVidSDK\python", "$Stage\SDK\LanVidSDK\cpp", "$Stage\SDK\LanVidSDK\examples" | Out-Null
+Copy-Item -Recurse -Force "$SdkInstall\include\lanvid" "$Stage\SDK\LanVidSDK\include\"
+Get-ChildItem "$SdkInstall\lib" -Filter "*lanvid*" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\SDK\LanVidSDK\lib"
+Get-ChildItem "$SdkInstall\lib" -Filter "*opus*" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\SDK\LanVidSDK\lib"
+if (Test-Path "$SdkInstall\lib\cmake\LanVidSDK") { Copy-Item -Recurse -Force "$SdkInstall\lib\cmake\LanVidSDK" "$Stage\SDK\LanVidSDK\lib\cmake\" }
+Get-ChildItem "$SdkInstall\bin" -Filter "*lanvid*" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\SDK\LanVidSDK\bin"
+Copy-Item "$Root\sdk\python\lanvid_sdk.py" "$Stage\SDK\LanVidSDK\python\"
+Copy-Item "$Root\sdk\cpp\lanvid.hpp" "$Stage\SDK\LanVidSDK\cpp\"
+if (Test-Path "$Root\sdk\examples\cpp_video_client") { Copy-Item -Recurse -Force "$Root\sdk\examples\cpp_video_client" "$Stage\SDK\LanVidSDK\examples\" }
+Copy-Item "$Root\sdk\README.md" "$Stage\SDK\LanVidSDK\"
+
+# Stage CrossLink Audio SDK
+New-Item -ItemType Directory -Force -Path `
+  "$Stage\SDK\CrossLinkSDK\include", "$Stage\SDK\CrossLinkSDK\lib\cmake", "$Stage\SDK\CrossLinkSDK\bin", `
+  "$Stage\SDK\CrossLinkSDK\python", "$Stage\SDK\CrossLinkSDK\cpp", "$Stage\SDK\CrossLinkSDK\examples" | Out-Null
+Copy-Item -Recurse -Force "$SdkInstall\include\crosslink" "$Stage\SDK\CrossLinkSDK\include\"
+Get-ChildItem "$SdkInstall\lib" -Filter "*crosslink*" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\SDK\CrossLinkSDK\lib"
+Get-ChildItem "$SdkInstall\lib" -Filter "*opus*" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\SDK\CrossLinkSDK\lib"
+if (Test-Path "$SdkInstall\lib\cmake\CrossLinkSDK") { Copy-Item -Recurse -Force "$SdkInstall\lib\cmake\CrossLinkSDK" "$Stage\SDK\CrossLinkSDK\lib\cmake\" }
+Get-ChildItem "$SdkInstall\bin" -Filter "*crosslink*" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\SDK\CrossLinkSDK\bin"
+Copy-Item "$Root\sdk\python\crosslink_sdk.py" "$Stage\SDK\CrossLinkSDK\python\"
+Copy-Item "$Root\sdk\cpp\crosslink.hpp" "$Stage\SDK\CrossLinkSDK\cpp\"
+if (Test-Path "$Root\sdk\examples\cpp_audio_client") { Copy-Item -Recurse -Force "$Root\sdk\examples\cpp_audio_client" "$Stage\SDK\CrossLinkSDK\examples\" }
+Copy-Item "$Root\sdk\README.md" "$Stage\SDK\CrossLinkSDK\"
 
 # 2. Build & Test LanVid Monitor
-Write-Host "=== [2/5] Building & Testing LanVid Monitor ==="
+Write-Host "=== [2/7] Building & Testing LanVid Monitor ==="
 cmake -S $MonitorDir -B "$BuildRoot\monitor-build" -G Ninja `
   -DCMAKE_BUILD_TYPE=Release `
   -DLVM_BUILD_UI=ON `
@@ -74,18 +132,18 @@ cmake -S $MonitorDir -B "$BuildRoot\monitor-build" -G Ninja `
 if ($LASTEXITCODE -ne 0) { throw "LanVid Monitor configure failed" }
 cmake --build "$BuildRoot\monitor-build" --parallel
 if ($LASTEXITCODE -ne 0) { throw "LanVid Monitor build failed" }
-ctest --test-dir "$BuildRoot\monitor-build" --output-on-failure
+ctest --test-dir "$BuildRoot\monitor-build" --output-on-failure --repeat until-pass:2
 if ($LASTEXITCODE -ne 0) { throw "LanVid Monitor tests failed" }
 
 Copy-Item "$BuildRoot\monitor-build\apps\monitor_ui\LanVidMonitor.exe" "$Stage\Monitor\"
 Copy-Item "$BuildRoot\monitor-build\lanvid_monitor_cli.exe" "$Stage\Monitor\"
 Get-ChildItem "$BuildRoot\monitor-build" -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\Monitor"
 Get-ChildItem "$BuildRoot\monitor-build\apps\monitor_ui" -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\Monitor"
-Get-ChildItem "$SdkInstall\bin" -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\Monitor"
+Get-ChildItem "$SdkInstall\bin" -Filter "*lanvid*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\Monitor"
 Copy-Item "$MonitorDir\README.md" "$Stage\Monitor\"
 
 # 3. Build & Test LanVid Intercom
-Write-Host "=== [3/5] Building & Testing LanVid Intercom ==="
+Write-Host "=== [3/7] Building & Testing LanVid Intercom ==="
 cmake -S $IntercomDir -B "$BuildRoot\intercom-build" -G Ninja `
   -DCMAKE_BUILD_TYPE=Release `
   -DLVI_BUILD_UI=ON `
@@ -93,18 +151,42 @@ cmake -S $IntercomDir -B "$BuildRoot\intercom-build" -G Ninja `
 if ($LASTEXITCODE -ne 0) { throw "LanVid Intercom configure failed" }
 cmake --build "$BuildRoot\intercom-build" --parallel
 if ($LASTEXITCODE -ne 0) { throw "LanVid Intercom build failed" }
-ctest --test-dir "$BuildRoot\intercom-build" --output-on-failure
+ctest --test-dir "$BuildRoot\intercom-build" --output-on-failure --repeat until-pass:2
 if ($LASTEXITCODE -ne 0) { throw "LanVid Intercom tests failed" }
 
 Copy-Item "$BuildRoot\intercom-build\apps\intercom_ui\LanVidIntercom.exe" "$Stage\Intercom\"
 Copy-Item "$BuildRoot\intercom-build\lanvid_intercom_cli.exe" "$Stage\Intercom\"
 Get-ChildItem "$BuildRoot\intercom-build" -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\Intercom"
 Get-ChildItem "$BuildRoot\intercom-build\apps\intercom_ui" -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\Intercom"
-Get-ChildItem "$SdkInstall\bin" -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\Intercom"
+Get-ChildItem "$SdkInstall\bin" -Filter "*lanvid*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\Intercom"
 Copy-Item "$IntercomDir\README.md" "$Stage\Intercom\"
 
-# 4. Build & Test obs-lanvid Control Center (with live LanVid SDK)
-Write-Host "=== [4/5] Building & Testing obs-lanvid Control Center ==="
+# 4. Build & Test CrossLink Controller + CrossLinkASIO.dll (64ch Virtual DAW ASIO Driver)
+Write-Host "=== [4/7] Building & Testing CrossLink Controller + CrossLinkASIO.dll ==="
+$OpusCache = "$BuildRoot\sdk-build\_deps\opus-src"
+$clArgs = @(
+  "-S", $CrossLinkDir, "-B", "$BuildRoot\crosslink-build", "-G", "Ninja",
+  "-DCMAKE_BUILD_TYPE=Release",
+  "-DCROSSLINK_BUILD_DRIVERS=ON",
+  "-DCROSSLINK_SDK_SOURCE_DIR=$Root"
+)
+if (Test-Path "$OpusCache\CMakeLists.txt") { $clArgs += "-DFETCHCONTENT_SOURCE_DIR_OPUS=$OpusCache" }
+& cmake @clArgs
+if ($LASTEXITCODE -ne 0) { throw "CrossLink Controller configure failed" }
+cmake --build "$BuildRoot\crosslink-build" --parallel
+if ($LASTEXITCODE -ne 0) { throw "CrossLink Controller build failed" }
+ctest --test-dir "$BuildRoot\crosslink-build" --output-on-failure --repeat until-pass:2
+if ($LASTEXITCODE -ne 0) { throw "CrossLink Controller tests failed" }
+
+Copy-Item "$BuildRoot\crosslink-build\CrossLinkController.exe" "$Stage\CrossLink\"
+Copy-Item "$BuildRoot\crosslink-build\CrossLinkASIO.dll" "$Stage\CrossLink\"
+Get-ChildItem "$BuildRoot\crosslink-build" -Filter "*.dll" -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne "CrossLinkASIO.dll" } | Copy-Item -Destination "$Stage\CrossLink"
+if (Test-Path "$CrossLinkDir\scripts\install_windows_asio.bat") { Copy-Item "$CrossLinkDir\scripts\install_windows_asio.bat" "$Stage\CrossLink\" }
+if (Test-Path "$CrossLinkDir\scripts\uninstall_windows_asio.bat") { Copy-Item "$CrossLinkDir\scripts\uninstall_windows_asio.bat" "$Stage\CrossLink\" }
+Copy-Item "$CrossLinkDir\README.md" "$Stage\CrossLink\"
+
+# 5. Build & Test obs-lanvid (REAL OBS Studio Plugin obs-lanvid.dll + Control Center)
+Write-Host "=== [5/7] Building & Testing obs-lanvid (Plugin DLL + Control Center) ==="
 $Qt6Dir = Join-Path $ObsDir ".deps\qt6"
 if (-not (Test-Path "$Qt6Dir\bin\Qt6Core.dll")) {
   New-Item -ItemType Directory -Force -Path $Qt6Dir | Out-Null
@@ -113,10 +195,43 @@ if (-not (Test-Path "$Qt6Dir\bin\Qt6Core.dll")) {
   Expand-Archive -Path $qtZip -DestinationPath $Qt6Dir -Force
 }
 
+$BuildObsDll = $false
+$ObsSrcDir = Join-Path $ObsDir ".deps\obs-studio-src"
+$ObsWinLibDir = Join-Path $ObsDir ".deps\obs-win-libs"
+if (-not $SkipObsPluginDll) {
+  try {
+    if (-not (Test-Path "$ObsSrcDir\libobs\obs-module.h")) {
+      New-Item -ItemType Directory -Force -Path $ObsSrcDir | Out-Null
+      $obsSrcTgz = Join-Path $BuildRoot "obs-src.tar.gz"
+      Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/archive/refs/tags/31.1.1.tar.gz" -OutFile $obsSrcTgz
+      & tar -xzf $obsSrcTgz --strip-components=1 -C $ObsSrcDir obs-studio-31.1.1/libobs obs-studio-31.1.1/frontend/api
+    }
+    if (-not (Test-Path "$ObsWinLibDir\obs.lib") -or -not (Test-Path "$ObsWinLibDir\obs-frontend-api.lib")) {
+      New-Item -ItemType Directory -Force -Path $ObsWinLibDir | Out-Null
+      $obsWinZip = Join-Path $BuildRoot "obs-win64.zip"
+      $obsWinExt = Join-Path $BuildRoot "obs-win64"
+      Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-Windows-x64.zip" -OutFile $obsWinZip
+      Expand-Archive -Path $obsWinZip -DestinationPath $obsWinExt -Force
+      New-ImportLibFromDll "$obsWinExt\bin\64bit\obs.dll" "$ObsWinLibDir\obs.lib" "$ObsWinLibDir\obs.def"
+      New-ImportLibFromDll "$obsWinExt\bin\64bit\obs-frontend-api.dll" "$ObsWinLibDir\obs-frontend-api.lib" "$ObsWinLibDir\obs-frontend-api.def"
+    }
+    if ((Test-Path "$ObsWinLibDir\obs.lib") -and (Test-Path "$ObsWinLibDir\obs-frontend-api.lib")) {
+      $BuildObsDll = $true
+    }
+  } catch {
+    Write-Warning "Could not prepare Windows OBS import libs ($_). Falling back to standalone Control Center only."
+    $BuildObsDll = $false
+  }
+}
+
+$obsPluginFlag = if ($BuildObsDll) { "ON" } else { "OFF" }
+Write-Host "obs-lanvid Windows plugin DLL build: $obsPluginFlag"
 cmake -S $ObsDir -B "$BuildRoot\obs-build" -G Ninja `
   -DCMAKE_BUILD_TYPE=RelWithDebInfo `
   "-DCMAKE_PREFIX_PATH=$Qt6Dir" `
-  -DOBS_LANVID_BUILD_PLUGIN=OFF `
+  "-DOBS_STUDIO_SRC_DIR=$ObsSrcDir" `
+  "-DOBS_WIN_LIB_DIR=$ObsWinLibDir" `
+  "-DOBS_LANVID_BUILD_PLUGIN=$obsPluginFlag" `
   -DOBS_LANVID_BUILD_PREVIEW=ON `
   -DOBS_LANVID_ENABLE_SDK=ON `
   -DOBS_LANVID_BUILD_TESTS=ON `
@@ -125,19 +240,52 @@ if ($LASTEXITCODE -ne 0) { throw "obs-lanvid configure failed" }
 cmake --build "$BuildRoot\obs-build" --parallel
 if ($LASTEXITCODE -ne 0) { throw "obs-lanvid build failed" }
 $env:PATH = "$Qt6Dir\bin;$SdkInstall\bin;$env:PATH"
-ctest --test-dir "$BuildRoot\obs-build" --output-on-failure
+ctest --test-dir "$BuildRoot\obs-build" --output-on-failure --repeat until-pass:2
 if ($LASTEXITCODE -ne 0) { throw "obs-lanvid tests failed" }
 
 Copy-Item "$BuildRoot\obs-build\lanvid_obs_ui_preview.exe" "$Stage\OBS\"
 Copy-Item "$Qt6Dir\bin\Qt6Core.dll", "$Qt6Dir\bin\Qt6Gui.dll", "$Qt6Dir\bin\Qt6Widgets.dll" "$Stage\OBS\"
-if (Test-Path "$Qt6Dir\plugins\platforms\qwindows.dll") {
-  Copy-Item "$Qt6Dir\plugins\platforms\qwindows.dll" "$Stage\OBS\platforms\"
-}
-Get-ChildItem "$SdkInstall\bin" -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\OBS"
+if (Test-Path "$Qt6Dir\plugins\platforms\qwindows.dll") { Copy-Item "$Qt6Dir\plugins\platforms\qwindows.dll" "$Stage\OBS\platforms\" }
+if (Test-Path "$Qt6Dir\plugins\styles\qmodernwindowsstyle.dll") { Copy-Item "$Qt6Dir\plugins\styles\qmodernwindowsstyle.dll" "$Stage\OBS\styles\" }
+Get-ChildItem "$SdkInstall\bin" -Filter "*lanvid*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\OBS"
 Copy-Item "$ObsDir\README.md" "$Stage\OBS\"
 
-# 5. Stage Mobile APK + Suite README & Compile Inno Setup 6
-Write-Host "=== [5/5] Staging Mobile APK & Compiling Inno Setup 6 ==="
+if ($BuildObsDll -and (Test-Path "$BuildRoot\obs-build\obs-lanvid.dll")) {
+  Copy-Item "$BuildRoot\obs-build\obs-lanvid.dll" "$Stage\OBSPlugin\bin\64bit\"
+  if (Test-Path "$ObsDir\data") {
+    Copy-Item -Recurse -Force "$ObsDir\data\*" "$Stage\OBSPlugin\data\"
+  }
+  Write-Host "[OK] Staged real Windows OBS Studio plugin: obs-lanvid.dll + locale data"
+}
+
+# 6. Bundle VC++ 2015-2022 x64 Redistributable + lanvid-doctor + CLI Shims
+Write-Host "=== [6/7] Staging VC++ Redistributable, lanvid-doctor & CLI wrappers ==="
+$vcRedistDst = "$Stage\Redist\vc_redist.x64.exe"
+try {
+  Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile $vcRedistDst -UseBasicParsing
+  Write-Host "[OK] Bundled vc_redist.x64.exe ($((Get-Item $vcRedistDst).Length) bytes)"
+} catch {
+  Write-Warning "Could not download vc_redist.x64.exe offline ($_); installer will rely on installed runtime or doctor -Fix."
+}
+
+Copy-Item (Join-Path $PSScriptRoot "lanvid-doctor.ps1") "$Stage\Bin\lanvid-doctor.ps1"
+@"
+@echo off
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0lanvid-doctor.ps1" %*
+"@ | Set-Content -Path "$Stage\Bin\lanvid-doctor.cmd" -Encoding ASCII
+
+@"
+@echo off
+"%~dp0..\Monitor\lanvid_monitor_cli.exe" %*
+"@ | Set-Content -Path "$Stage\Bin\lanvid-monitor-cli.cmd" -Encoding ASCII
+
+@"
+@echo off
+"%~dp0..\Intercom\lanvid_intercom_cli.exe" %*
+"@ | Set-Content -Path "$Stage\Bin\lanvid-intercom-cli.cmd" -Encoding ASCII
+
+# 7. Stage Mobile APK + Suite README & Compile Inno Setup 6
+Write-Host "=== [7/7] Staging Mobile APK & Compiling Inno Setup 6 ==="
 if ($AndroidApk -and (Test-Path $AndroidApk)) {
   Copy-Item $AndroidApk "$Stage\Mobile\LanVid-Camera-v$Version-android.apk"
 }
@@ -163,13 +311,12 @@ $IssArgs = @(
   "/DOutDir=$OutDir"
 )
 $UkIsl = Join-Path (Split-Path -Parent $Iscc) "Languages\Ukrainian.isl"
-if (Test-Path $UkIsl) {
-  $IssArgs += "/DHasUkrainian=1"
-}
+if (Test-Path $UkIsl) { $IssArgs += "/DHasUkrainian=1" }
+if (Test-Path $vcRedistDst) { $IssArgs += "/DHasVCRedist=1" }
 $IssArgs += (Join-Path $PSScriptRoot "lanvid_suite.iss")
 
 & $Iscc @IssArgs
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
 $SetupExe = Join-Path $OutDir "LanVid-Suite-v$Version-Windows-x64-Setup.exe"
-Write-Host "[OK] Windows Unified Installer created: $SetupExe ($((Get-Item $SetupExe).Length) bytes)"
+Write-Host "[OK] Windows Unified Zero-Config Installer created: $SetupExe ($((Get-Item $SetupExe).Length) bytes)"

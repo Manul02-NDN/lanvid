@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# LanVid & CrossLink Studio Suite — Zero-Config macOS System Tuning & Doctor Postinstall
+# Tunes kernel UDP socket buffers (16 MB + LaunchDaemon), configures PATH & Firewall,
+# prepares non-destructive user config directories, and logs diagnostic verification.
+set -euo pipefail
+
+# 1. Ensure /usr/local/bin is in system PATH for every new Terminal session
+mkdir -p /etc/paths.d /usr/local/bin
+printf '/usr/local/bin\n' > /etc/paths.d/lanvid-suite
+chmod 0644 /etc/paths.d/lanvid-suite
+
+# 2. Tune macOS kernel UDP socket buffers for drop-free 4K Video + 64ch AoIP
+sysctl -w kern.ipc.maxsockbuf=16777216 >/dev/null 2>&1 || sysctl -w kern.ipc.maxsockbuf=8388608 >/dev/null 2>&1 || true
+sysctl -w net.inet.udp.recvspace=4194304 >/dev/null 2>&1 || sysctl -w net.inet.udp.recvspace=2097152 >/dev/null 2>&1 || true
+
+# Persist across reboots via LaunchDaemon
+PLIST="/Library/LaunchDaemons/com.lanvid.sysctl.plist"
+cat > "$PLIST" <<'PEOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lanvid.sysctl</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>/usr/sbin/sysctl -w kern.ipc.maxsockbuf=16777216 || /usr/sbin/sysctl -w kern.ipc.maxsockbuf=8388608; /usr/sbin/sysctl -w net.inet.udp.recvspace=4194304 || /usr/sbin/sysctl -w net.inet.udp.recvspace=2097152</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+PEOF
+chown root:wheel "$PLIST"
+chmod 0644 "$PLIST"
+launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
+launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || launchctl load -w "$PLIST" >/dev/null 2>&1 || true
+
+# 3. Allow all installed LanVid / CrossLink / OBS binaries through macOS Application Firewall
+FW="/usr/libexec/ApplicationFirewall/socketfilterfw"
+if [ -x "$FW" ]; then
+  for target in \
+    "/Applications/LanVid Monitor.app" \
+    "/Applications/LanVid Intercom.app" \
+    "/Applications/CrossLink Controller.app" \
+    "/Applications/OBS.app" \
+    "/usr/local/bin/lanvid-monitor-cli" \
+    "/usr/local/bin/lanvid-intercom-cli" \
+    "/usr/local/lib/liblanvid_core.dylib" \
+    "/usr/local/lib/libcrosslink_core.dylib"; do
+    if [ -e "$target" ]; then
+      "$FW" --add "$target" >/dev/null 2>&1 || true
+      "$FW" --unblockapp "$target" >/dev/null 2>&1 || true
+    fi
+  done
+fi
+
+# 4. Prepare non-destructive Application Support config directories for console user
+CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || true)"
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+  USER_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || echo "/Users/$CONSOLE_USER")"
+  for d in "LanVid Monitor" "LanVid Intercom" "CrossLinkController"; do
+    mkdir -p "$USER_HOME/Library/Application Support/$d" 2>/dev/null || true
+    chown -R "$CONSOLE_USER":staff "$USER_HOME/Library/Application Support/$d" 2>/dev/null || true
+  done
+fi
+
+# 5. Clear quarantine on CLI helpers
+xattr -dr com.apple.quarantine /usr/local/bin/lanvid-doctor /usr/local/bin/lanvid-suite-uninstall 2>/dev/null || true
+
+# 6. Run non-fatal post-install diagnostic log
+if [ -x /usr/local/bin/lanvid-doctor ]; then
+  /usr/local/bin/lanvid-doctor --quiet > /tmp/lanvid-suite-doctor.log 2>&1 || true
+fi
+
+exit 0

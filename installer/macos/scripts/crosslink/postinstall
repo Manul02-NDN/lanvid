@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# CrossLink Controller — macOS Suite component postinstall
+set -euo pipefail
+
+APP="/Applications/CrossLink Controller.app"
+FW="/usr/libexec/ApplicationFirewall/socketfilterfw"
+if [ -x "$FW" ] && [ -d "$APP" ]; then
+  "$FW" --add "$APP" >/dev/null 2>&1 || true
+  "$FW" --unblockapp "$APP" >/dev/null 2>&1 || true
+fi
+
+xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+
+CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || true)"
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+  USER_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || echo "/Users/$CONSOLE_USER")"
+  CFG_DIR="$USER_HOME/Library/Application Support/CrossLinkController"
+  mkdir -p "$CFG_DIR" 2>/dev/null || true
+  chown -R "$CONSOLE_USER":staff "$CFG_DIR" 2>/dev/null || true
+fi
+
+exit 0

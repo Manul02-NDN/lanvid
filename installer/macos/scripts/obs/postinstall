@@ -5,6 +5,13 @@ set -euo pipefail
 SYS_PLUGIN="/Library/Application Support/obs-studio/plugins/obs-lanvid.plugin"
 xattr -dr com.apple.quarantine "$SYS_PLUGIN" 2>/dev/null || true
 
+# Allow OBS.app through macOS Application Firewall so obs-lanvid UDP sockets are never blocked
+FW="/usr/libexec/ApplicationFirewall/socketfilterfw"
+if [ -x "$FW" ] && [ -d "/Applications/OBS.app" ]; then
+  "$FW" --add "/Applications/OBS.app" >/dev/null 2>&1 || true
+  "$FW" --unblockapp "/Applications/OBS.app" >/dev/null 2>&1 || true
+fi
+
 # Remove any stale per-user copy so OBS Studio doesn't load duplicate plugins
 CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || true)"
 if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then

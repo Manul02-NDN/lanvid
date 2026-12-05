@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>LanVid Suite v3.1.0</title>
+    <title>LanVid &amp; CrossLink Studio Suite v3.1.0</title>
     <organization>com.lanvid</organization>
     <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false" />
-    <!-- customize="allow": Standard Install = Automatic (all components in 1 click);
+    <!-- customize="allow": Standard Install = Automatic (all 8 components + zero-config OS setup in 1 click);
          Customize button = Manual component selection (individual checkboxes). -->
     <options customize="allow" require-scripts="true" rootVolumeOnly="true" hostArchitectures="arm64" />
 
@@ -20,8 +20,11 @@
         <line choice="choice_monitor" />
         <line choice="choice_intercom" />
         <line choice="choice_obs" />
+        <line choice="choice_crosslink" />
+        <line choice="choice_crosslink_driver" />
         <line choice="choice_sdk" />
         <line choice="choice_android_apk" />
+        <line choice="choice_system" />
     </choices-outline>
 
     <choice id="choice_monitor"
@@ -42,15 +45,31 @@
 
     <choice id="choice_obs"
             title="OBS Studio Plugin — obs-lanvid v3.1.0"
-            description="Плагін obs-lanvid.plugin для OBS Studio (Multi-Cam Source, Control Center, Live Dock, Dedicated Output Filter та Tally/Intercom). Встановлюється у /Library/Application Support/obs-studio/plugins."
+            description="Плагін obs-lanvid.plugin для OBS Studio (Multi-Cam Source, Control Center, Live Dock, Dedicated Output Filter та Tally/Intercom). Встановлюється у /Library/Application Support/obs-studio/plugins з автоматичним очищенням дублікатів."
             start_selected="true"
             enabled="true">
         <pkg-ref id="com.lanvid.suite.obs" />
     </choice>
 
+    <choice id="choice_crosslink"
+            title="CrossLink Controller v3.1.1 (64ch AoIP + MIDI 2.0 + Grid L2)"
+            description="Кросплатформений контролер мережевої аудіо- та MIDI-комутації (CrossLink Controller.app у /Applications): 64-канальний CLAP v1 AoIP, Personal Monitor Bus, MIDI 2.0 та Grid L2 256ch."
+            start_selected="true"
+            enabled="true">
+        <pkg-ref id="com.lanvid.suite.crosslink" />
+    </choice>
+
+    <choice id="choice_crosslink_driver"
+            title="CrossLink Virtual 64ch Audio Driver (CoreAudio HAL для DAW)"
+            description="Універсальний (arm64+x86_64) віртуальний 64-канальний аудіодрайвер (/Library/Audio/Plug-Ins/HAL/CrossLinkAudio.driver) для Ableton, Logic Pro, Reaper, Cubase, Pro Tools. Автоматично перезапускає CoreAudio для миттєвої роботи."
+            start_selected="true"
+            enabled="true">
+        <pkg-ref id="com.lanvid.suite.crosslink-driver" />
+    </choice>
+
     <choice id="choice_sdk"
-            title="LanVid Video SDK v3.1.0 (C/C++20, CMake, Python, XCFramework)"
-            description="Універсальний SDK протоколу LanVid (/usr/local/LanVidSDK): liblanvid_core (arm64+x86_64), CMake (LanVidSDK), pkg-config, Python lanvid_sdk, LanVidCore.xcframework, Swift LanVidKit та утиліта lanvid-sdk-info."
+            title="LanVid Video SDK + CrossLink Audio SDK (C/C++20, CMake, Python, XCFrameworks)"
+            description="Універсальні SDK (/usr/local/LanVidSDK та /usr/local/CrossLinkSDK): liblanvid_core + libcrosslink_core (arm64+x86_64), CMake, pkg-config, Python lanvid_sdk + crosslink_sdk, Apple XCFrameworks, SwiftPM і утиліти перевірки."
             start_selected="true"
             enabled="true">
         <pkg-ref id="com.lanvid.suite.sdk" />
@@ -58,15 +77,26 @@
 
     <choice id="choice_android_apk"
             title="LanVid Camera — Android APK v3.1.0 (опційно)"
-            description="Копіює підписаний LanVid-Camera-v3.1.0-android.apk у папку ~/Downloads/LanVid-Camera та /usr/local/share/lanvid для швидкого встановлення на Android-смартфон."
+            description="Копіює підписаний LanVid-Camera-v3.1.0-android.apk у ~/Downloads/LanVid-Camera та /usr/local/share/lanvid для швидкого встановлення на Android-смартфон."
             start_selected="true"
             enabled="true">
         <pkg-ref id="com.lanvid.suite.android-apk" />
     </choice>
 
+    <choice id="choice_system"
+            title="Zero-Config автоналаштування ОС + lanvid-doctor"
+            description="Автоматично налаштовує UDP-буфери ядра (16 МБ + LaunchDaemon), додає правила macOS Firewall для всіх програм і OBS, знімає карантин, додає CLI до PATH та встановлює утиліту перевірки lanvid-doctor."
+            start_selected="true"
+            enabled="true">
+        <pkg-ref id="com.lanvid.suite.system" />
+    </choice>
+
     <pkg-ref id="com.lanvid.suite.monitor" version="3.1.0" onConclusion="none">lanvid-monitor.pkg</pkg-ref>
     <pkg-ref id="com.lanvid.suite.intercom" version="3.1.0" onConclusion="none">lanvid-intercom.pkg</pkg-ref>
     <pkg-ref id="com.lanvid.suite.obs" version="3.1.0" onConclusion="none">obs-lanvid.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.suite.crosslink" version="3.1.0" onConclusion="none">crosslink-controller.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.suite.crosslink-driver" version="3.1.0" onConclusion="none">crosslink-driver.pkg</pkg-ref>
     <pkg-ref id="com.lanvid.suite.sdk" version="3.1.0" onConclusion="none">lanvid-sdk.pkg</pkg-ref>
     <pkg-ref id="com.lanvid.suite.android-apk" version="3.1.0" onConclusion="none">lanvid-android-apk.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.suite.system" version="3.1.0" onConclusion="none">lanvid-system.pkg</pkg-ref>
 </installer-gui-script>
