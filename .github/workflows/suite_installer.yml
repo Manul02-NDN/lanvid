@@ -144,6 +144,7 @@ jobs:
           hdiutil attach /tmp/obs.dmg -nobrowse -mountpoint /tmp/obs-mnt
       - name: Build Unified macOS Suite Installer (.pkg + .dmg)
         run: |
+          sudo sysctl -w kern.ipc.maxsockbuf=16777216 net.inet.udp.recvspace=4194304 || true
           chmod +x installer/macos/build_macos_suite.sh installer/common/lanvid-doctor.sh sdk/apple/build_xcframework.sh
           ./installer/macos/build_macos_suite.sh \
             --monitor-dir "$PWD/.suite-repos/LanVid-Monitor" \
