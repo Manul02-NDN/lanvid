@@ -62,6 +62,14 @@ class MainActivity : ComponentActivity() {
         }
 
         ullcStopRunnable?.let { ullcHandler.removeCallbacks(it) }
+        cameraStreamer.start(
+            width = 1920,
+            height = 1080,
+            frontFacing = false,
+            targetFps = 60,
+            streamEnabled = false,
+            onError = { err -> Log.e("UllcLiveTx", "Camera2 start error: $err") }
+        )
         val ok = LanVidNative.nativeUllcTxStart(dst, port, sid, mbps, lossPct, auditHash)
         cameraStreamer.ullcLiveTxActive = ok
         Log.i("UllcLiveTx", "Started ULLC Live TX -> $dst:$port sid=$sid mbps=$mbps dur=${durSec}s loss=${lossPct}% audit=$auditHash ok=$ok")
