@@ -47,8 +47,10 @@ jobs:
           [ -n "$V" ] || { echo "Cannot read version from CMakeLists.txt" >&2; exit 1; }
           if [[ "$GITHUB_REF" == refs/tags/suite-v* ]]; then
             TAG="$GITHUB_REF_NAME"
+            V="${TAG#suite-v}"
           elif [ -n "${{ inputs.release_tag }}" ]; then
             TAG="${{ inputs.release_tag }}"
+            [[ "$TAG" == suite-v* ]] && V="${TAG#suite-v}"
           else
             TAG="suite-v${V}"
           fi

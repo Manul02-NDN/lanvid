@@ -516,6 +516,12 @@ build_comp_pkg "lanvid-system"        "$ROOT_SYS" "com.lanvid.suite.system"     
 DIST_XML="$STAGE/distribution.xml"
 sed -e "s/3\.1\.0/${VERSION}/g" -e "s/3\.1\.1/${CL_VERSION}/g" "$INST_DIR/distribution.xml" > "$DIST_XML"
 
+RES_STAGE="$STAGE/resources"
+mkdir -p "$RES_STAGE"
+for rf in "$INST_DIR/resources"/*.html; do
+  [ -f "$rf" ] && sed -e "s/3\.1\.0/${VERSION}/g" "$rf" > "$RES_STAGE/$(basename "$rf")"
+done
+
 SIGN_ID="${LANVID_INSTALLER_SIGN_ID:-}"
 if [ -z "$SIGN_ID" ] && command -v security >/dev/null 2>&1; then
   SIGN_ID="$(security find-identity -v -p basic 2>/dev/null | grep 'Developer ID Installer:' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
@@ -523,7 +529,7 @@ fi
 
 PROD_ARGS=(
   --distribution "$DIST_XML"
-  --resources "$INST_DIR/resources"
+  --resources "$RES_STAGE"
   --package-path "$COMP_DIR"
   --version "$VERSION"
 )
