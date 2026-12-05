@@ -150,6 +150,8 @@ object LanVidNative {
 
     @JvmStatic external fun nativeUllcTxGetSummary(): String
 
+    @JvmStatic external fun nativeBindHardwareBufferOes(hardwareBuffer: Any?, oesTexId: Int): Boolean
+
     @JvmStatic external fun nativeGetSenderStatsJson(): String
 
     @JvmStatic external fun nativeStartReceiver(

@@ -22,12 +22,18 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a" AND EXISTS "${ULLC_CODEC_DIR}/CMa
   set(ULLC_BUILD_LAB       OFF CACHE BOOL "" FORCE)
   set(ULLC_BUILD_GPU_BENCH OFF CACHE BOOL "" FORCE)
   add_subdirectory("${ULLC_CODEC_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ullc_codec_build" EXCLUDE_FROM_ALL)
+  foreach(_ullc_tgt ullc_normative ullc ullc_android_tx)
+    if(TARGET ${_ullc_tgt})
+      target_compile_options(${_ullc_tgt} PRIVATE -O3 -DNDEBUG)
+    endif()
+  endforeach()
   if(TARGET ullc_android_tx)
     set(ULLC_ANDROID_TX_LIB ullc_android_tx)
   endif()
 endif()
 
 add_library(lanvid_jni SHARED lanvid_jni.cpp)
+target_compile_options(lanvid_jni PRIVATE -O3 -DNDEBUG)
 target_include_directories(lanvid_jni PRIVATE
   "${LANVID_ROOT}/sdk/include"
   "${LANVID_ROOT}/src/lanvid"
@@ -42,6 +48,8 @@ target_link_libraries(lanvid_jni PRIVATE
   lanvid_ullc_lab
   ${ULLC_ANDROID_TX_LIB}
   android
+  EGL
+  GLESv2
   aaudio
   log
 )

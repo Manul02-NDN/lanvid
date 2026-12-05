@@ -62,21 +62,34 @@ class MainActivity : ComponentActivity() {
         }
 
         ullcStopRunnable?.let { ullcHandler.removeCallbacks(it) }
+        val ok = LanVidNative.nativeUllcTxStart(dst, port, sid, mbps, lossPct, auditHash)
+        cameraStreamer.ullcLiveTxActive = ok
+        cameraStreamer.stabilizationLevel
+        cameraStreamer.applyManualControls(
+            manualExposure = true,
+            iso = 800,
+            shutterAngleDeg = 144,
+            fps = 60,
+            manualWb = false,
+            wbKelvin = 5600,
+            manualFocus = false,
+            focusNormalized = 0.5f
+        )
         cameraStreamer.start(
             width = 1920,
             height = 1080,
             frontFacing = false,
             targetFps = 60,
+            previewSurface = cameraStreamer.lastPreviewSurface,
             streamEnabled = false,
             onError = { err -> Log.e("UllcLiveTx", "Camera2 start error: $err") }
         )
-        val ok = LanVidNative.nativeUllcTxStart(dst, port, sid, mbps, lossPct, auditHash)
-        cameraStreamer.ullcLiveTxActive = ok
         Log.i("UllcLiveTx", "Started ULLC Live TX -> $dst:$port sid=$sid mbps=$mbps dur=${durSec}s loss=${lossPct}% audit=$auditHash ok=$ok")
 
         if (ok && durSec > 0) {
             val stopRun = Runnable {
                 cameraStreamer.ullcLiveTxActive = false
+                cameraStreamer.stop()
                 val summary = LanVidNative.nativeUllcTxGetSummary()
                 LanVidNative.nativeUllcTxStop()
                 try {
@@ -112,7 +125,10 @@ class MainActivity : ComponentActivity() {
 
         LanVidNative.nativeInit()
         cameraStreamer = Camera2Streamer(this)
-        ullcHandler.postDelayed({ handleUllcTxIntent(intent) }, 1200L)
+        if (intent?.hasExtra("ullc_dst") == true) {
+            cameraStreamer.ullcLiveTxActive = true
+            ullcHandler.postDelayed({ handleUllcTxIntent(intent) }, 400L)
+        }
 
         setContent {
             LanVidBroadcastTheme {
@@ -128,11 +144,13 @@ class MainActivity : ComponentActivity() {
                         checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
                 }
                 LaunchedEffect(Unit) {
-                    val perms = mutableListOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        perms += Manifest.permission.POST_NOTIFICATIONS
+                    if (!hasCamPerm) {
+                        val perms = mutableListOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            perms += Manifest.permission.POST_NOTIFICATIONS
+                        }
+                        permLauncher.launch(perms.toTypedArray())
                     }
-                    permLauncher.launch(perms.toTypedArray())
                 }
                 val pairingUri by pendingPairingUri
                 BroadcastScreen(

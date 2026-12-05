@@ -5,9 +5,14 @@
 //  - Low-latency native AAudio playback stream pulling directly from lock-free AudioJitterBuffer
 
 #include <aaudio/AAudio.h>
+#include <android/hardware_buffer_jni.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 #include <jni.h>
 #if defined(LANVID_HAS_ULLC_ANDROID_TX)
 #include <ullc/android_live_tx.hpp>
@@ -1060,6 +1065,48 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxGetSummar
 #else
     return env->NewStringUTF("disabled");
 #endif
+}
+
+JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeBindHardwareBufferOes(
+    JNIEnv* env, jclass, jobject hb_obj, jint oes_tex_id) {
+    static auto pGetClientBuf = reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(
+        eglGetProcAddress("eglGetNativeClientBufferANDROID"));
+    static auto pCreateImg = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(
+        eglGetProcAddress("eglCreateImageKHR"));
+    static auto pDestroyImg = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
+        eglGetProcAddress("eglDestroyImageKHR"));
+    static auto pImgTargetTex = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+        eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+    if (!pGetClientBuf || !pCreateImg || !pDestroyImg || !pImgTargetTex) return JNI_FALSE;
+
+    EGLDisplay dpy = eglGetCurrentDisplay();
+    if (dpy == EGL_NO_DISPLAY) return JNI_FALSE;
+
+    thread_local EGLImageKHR tl_prev_img = EGL_NO_IMAGE_KHR;
+    if (!hb_obj) {
+        if (tl_prev_img != EGL_NO_IMAGE_KHR) {
+            pDestroyImg(dpy, tl_prev_img);
+            tl_prev_img = EGL_NO_IMAGE_KHR;
+        }
+        return JNI_TRUE;
+    }
+    if (oes_tex_id <= 0) return JNI_FALSE;
+    AHardwareBuffer* ahb = AHardwareBuffer_fromHardwareBuffer(env, hb_obj);
+    if (!ahb) return JNI_FALSE;
+    EGLClientBuffer cbuf = pGetClientBuf(ahb);
+    if (!cbuf) return JNI_FALSE;
+
+    const EGLint attrs[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
+    EGLImageKHR img = pCreateImg(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, cbuf, attrs);
+    if (img == EGL_NO_IMAGE_KHR) return JNI_FALSE;
+
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, static_cast<GLuint>(oes_tex_id));
+    pImgTargetTex(GL_TEXTURE_EXTERNAL_OES, static_cast<GLeglImageOES>(img));
+    if (tl_prev_img != EGL_NO_IMAGE_KHR) {
+        pDestroyImg(dpy, tl_prev_img);
+    }
+    tl_prev_img = img;
+    return JNI_TRUE;
 }
 
 }  // extern "C"

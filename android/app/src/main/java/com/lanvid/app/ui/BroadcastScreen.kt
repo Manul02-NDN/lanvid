@@ -242,7 +242,9 @@ fun BroadcastScreen(
                 Lifecycle.Event.ON_PAUSE -> {
                     isAppResumed = false
                     discovery.stop()
-                    cameraStreamer.stop()
+                    if (!cameraStreamer.ullcLiveTxActive) {
+                        cameraStreamer.stop()
+                    }
                 }
                 else -> Unit
             }
@@ -970,6 +972,7 @@ fun BroadcastScreen(
     ) {
         val surface = cameraPreviewSurface
         if (isAppResumed &&
+            !cameraStreamer.ullcLiveTxActive &&
             ui.mode == BroadcastMode.SENDER &&
             ui.source != CaptureSource.SCREEN &&
             hasCameraPermission &&
@@ -1008,7 +1011,7 @@ fun BroadcastScreen(
             ) { err ->
                 ui = ui.copy(statusMessage = err)
             }
-        } else {
+        } else if (!cameraStreamer.ullcLiveTxActive) {
             cameraStreamer.stop()
         }
     }

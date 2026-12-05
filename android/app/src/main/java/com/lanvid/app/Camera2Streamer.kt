@@ -8,6 +8,7 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
@@ -67,8 +68,11 @@ class Camera2Streamer(private val context: Context) {
     private var cameraDevice: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
+    private var hsGlCapturer: UllcHighSpeedGlCapturer? = null
     private var activeChars: CameraCharacteristics? = null
     private var activeReqBuilder: CaptureRequest.Builder? = null
+    @Volatile var lastPreviewSurface: Surface? = null
+        private set
 
     // Reusable direct buffers (accessed exclusively on CameraEncode thread)
     private var reusableY: ByteBuffer? = null
@@ -181,7 +185,6 @@ class Camera2Streamer(private val context: Context) {
         session = null
         if (s != null) {
             try { s.stopRepeating() } catch (_: Exception) {}
-            try { s.abortCaptures() } catch (_: Exception) {}
             try { s.close() } catch (_: Exception) {}
         }
 
@@ -195,6 +198,12 @@ class Camera2Streamer(private val context: Context) {
         reader = null
         if (r != null) {
             try { r.close() } catch (_: Exception) {}
+        }
+
+        val hs = hsGlCapturer
+        hsGlCapturer = null
+        if (hs != null) {
+            try { hs.release() } catch (_: Exception) {}
         }
     }
 
@@ -341,6 +350,10 @@ class Camera2Streamer(private val context: Context) {
         val gen = sessionGen.incrementAndGet()
         isClosing.set(false)
         streamFramesEnabled = streamEnabled
+        if (previewSurface != null && previewSurface.isValid) {
+            lastPreviewSurface = previewSurface
+        }
+        val effectivePreview = previewSurface?.takeIf { it.isValid } ?: lastPreviewSurface?.takeIf { it.isValid }
 
         val reportError: (String) -> Unit = { msg ->
             mainHandler.post {
@@ -424,16 +437,49 @@ class Camera2Streamer(private val context: Context) {
             }
 
             val fpsRange = pickBestFpsRange(chars, targetFps)
+            val hsSizes = streamMap?.highSpeedVideoSizes ?: emptyArray()
+            val hsRanges = if (hsSizes.contains(chosenSize)) {
+                streamMap?.getHighSpeedVideoFpsRangesFor(chosenSize) ?: emptyArray()
+            } else emptyArray()
+            val chosenHsRange: Range<Int>? = null
             if (gen != sessionGen.get() || isClosing.get()) return@post
 
-            val imgReader = try {
-                ImageReader.newInstance(chosenSize.width, chosenSize.height, ImageFormat.YUV_420_888, 3)
-            } catch (e: Exception) {
-                reportError("Помилка ImageReader: ${e.message}")
-                return@post
+            var hsCapLocal: UllcHighSpeedGlCapturer? = null
+            var hsSurfaceLocal: Surface? = null
+            if (chosenHsRange != null) {
+                val cap = UllcHighSpeedGlCapturer(
+                    width = chosenSize.width,
+                    height = chosenSize.height,
+                    sensorFps = chosenHsRange.upper
+                ) { yBuf, uBuf, vBuf, yStride, uvStride, tsNs, expNs ->
+                    if (ullcLiveTxActive && gen == sessionGen.get() && !isClosing.get()) {
+                        LanVidNative.nativeUllcTxPushYuv420(
+                            yBuf, uBuf, vBuf,
+                            yStride, uvStride, 1,
+                            chosenSize.width, chosenSize.height,
+                            tsNs, expNs
+                        )
+                    }
+                }
+                val surf = cap.initSync()
+                if (surf != null && surf.isValid) {
+                    hsCapLocal = cap
+                    hsSurfaceLocal = surf
+                } else {
+                    cap.release()
+                }
             }
 
-            imgReader.setOnImageAvailableListener({ r ->
+            val imgReader = if (hsSurfaceLocal == null) {
+                try {
+                    ImageReader.newInstance(chosenSize.width, chosenSize.height, ImageFormat.YUV_420_888, 4)
+                } catch (e: Exception) {
+                    reportError("Помилка ImageReader: ${e.message}")
+                    return@post
+                }
+            } else null
+
+            imgReader?.setOnImageAvailableListener({ r ->
                 val img = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
                 try {
                     if (gen != sessionGen.get() || isClosing.get()) return@setOnImageAvailableListener
@@ -552,10 +598,12 @@ class Camera2Streamer(private val context: Context) {
 
             synchronized(cameraLock) {
                 if (gen != sessionGen.get() || isClosing.get()) {
-                    try { imgReader.close() } catch (_: Exception) {}
+                    try { imgReader?.close() } catch (_: Exception) {}
+                    try { hsCapLocal?.release() } catch (_: Exception) {}
                     return@post
                 }
                 reader = imgReader
+                hsGlCapturer = hsCapLocal
                 activeChars = chars
             }
 
@@ -566,6 +614,7 @@ class Camera2Streamer(private val context: Context) {
                             try { cam.close() } catch (_: Exception) {}
                             return
                         }
+                        val useHs = (hsSurfaceLocal != null && chosenHsRange != null)
                         val targets = synchronized(cameraLock) {
                             if (gen != sessionGen.get() || isClosing.get()) {
                                 try { cam.close() } catch (_: Exception) {}
@@ -573,8 +622,12 @@ class Camera2Streamer(private val context: Context) {
                             }
                             cameraDevice = cam
                             buildList {
-                                if (imgReader.surface.isValid) add(imgReader.surface)
-                                if (previewSurface != null && previewSurface.isValid) add(previewSurface)
+                                if (useHs && hsSurfaceLocal.isValid) {
+                                    add(hsSurfaceLocal)
+                                } else {
+                                    if (imgReader != null && imgReader.surface.isValid) add(imgReader.surface)
+                                    if (effectivePreview != null && effectivePreview.isValid) add(effectivePreview)
+                                }
                             }
                         }
                         if (targets.isEmpty()) {
@@ -588,16 +641,25 @@ class Camera2Streamer(private val context: Context) {
                         val reqBuilder = try {
                             cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                                 targets.forEach { addTarget(it) }
-                                if (fpsRange != null) {
-                                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                                if (useHs) {
+                                    // Keep TEMPLATE_RECORD minimal for ConstrainedHighSpeed so Samsung Exynos HAL never stalls!
+                                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenHsRange)
+                                } else {
+                                    if (fpsRange != null) {
+                                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                                    }
+                                    set(
+                                        CaptureRequest.CONTROL_AF_MODE,
+                                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                                    )
+                                    activeHardwareStabilization = applyStabilizationToBuilder(
+                                        this,
+                                        chars,
+                                        if (ullcLiveTxActive) StabilizationLevel.STANDARD else stabilizationLevel
+                                    )
+                                    applyZoomToBuilder(this, chars, currentZoomRatio)
+                                    applySavedManualControlsToBuilder(this, chars)
                                 }
-                                set(
-                                    CaptureRequest.CONTROL_AF_MODE,
-                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-                                )
-                                activeHardwareStabilization = applyStabilizationToBuilder(this, chars, stabilizationLevel)
-                                applyZoomToBuilder(this, chars, currentZoomRatio)
-                                applySavedManualControlsToBuilder(this, chars)
                             }
                         } catch (_: IllegalStateException) {
                             return
@@ -607,39 +669,45 @@ class Camera2Streamer(private val context: Context) {
                         }
 
                         try {
-                            @Suppress("DEPRECATION")
-                            cam.createCaptureSession(
-                                targets,
-                                object : CameraCaptureSession.StateCallback() {
-                                    override fun onConfigured(s: CameraCaptureSession) {
+                            val stateCb = object : CameraCaptureSession.StateCallback() {
+                                override fun onConfigured(s: CameraCaptureSession) {
+                                    if (gen != sessionGen.get() || isClosing.get()) {
+                                        try { s.close() } catch (_: Exception) {}
+                                        return
+                                    }
+                                    synchronized(cameraLock) {
                                         if (gen != sessionGen.get() || isClosing.get()) {
                                             try { s.close() } catch (_: Exception) {}
                                             return
                                         }
-                                        synchronized(cameraLock) {
-                                            if (gen != sessionGen.get() || isClosing.get()) {
-                                                try { s.close() } catch (_: Exception) {}
-                                                return
-                                            }
-                                            session = s
-                                            activeReqBuilder = reqBuilder
-                                        }
-                                        try {
+                                        session = s
+                                        activeReqBuilder = reqBuilder
+                                    }
+                                    try {
+                                        if (useHs && s is CameraConstrainedHighSpeedCaptureSession) {
+                                            val burst = s.createHighSpeedRequestList(reqBuilder.build())
+                                            s.setRepeatingBurst(burst, labCaptureCallback, handler)
+                                        } else {
                                             s.setRepeatingRequest(reqBuilder.build(), labCaptureCallback, handler)
-                                        } catch (_: IllegalStateException) {
-                                        } catch (e: CameraAccessException) {
-                                            reportError("Помилка запуску камери: ${e.message}")
-                                        } catch (e: Exception) {
-                                            reportError("Помилка запуску камери: ${e.message}")
                                         }
+                                    } catch (_: IllegalStateException) {
+                                    } catch (e: CameraAccessException) {
+                                        reportError("Помилка запуску камери: ${e.message}")
+                                    } catch (e: Exception) {
+                                        reportError("Помилка запуску камери: ${e.message}")
                                     }
+                                }
 
-                                    override fun onConfigureFailed(s: CameraCaptureSession) {
-                                        reportError("Не вдалося налаштувати Camera2 сесію")
-                                    }
-                                },
-                                handler
-                            )
+                                override fun onConfigureFailed(s: CameraCaptureSession) {
+                                    reportError("Не вдалося налаштувати Camera2 сесію")
+                                }
+                            }
+                            @Suppress("DEPRECATION")
+                            if (useHs) {
+                                cam.createConstrainedHighSpeedCaptureSession(targets, stateCb, handler)
+                            } else {
+                                cam.createCaptureSession(targets, stateCb, handler)
+                            }
                         } catch (_: IllegalStateException) {
                         } catch (e: CameraAccessException) {
                             reportError("Не вдалося створити сесію камери: ${e.message}")
@@ -680,6 +748,7 @@ class Camera2Streamer(private val context: Context) {
         h.post {
             val applied = synchronized(cameraLock) {
                 val s = session ?: return@post
+                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
                 val req = activeReqBuilder ?: return@post
                 val chars = activeChars ?: return@post
                 val resolved = applyStabilizationToBuilder(req, chars, level)
@@ -698,6 +767,7 @@ class Camera2Streamer(private val context: Context) {
         h.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
+                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
                 val req = activeReqBuilder ?: return@post
                 val chars = activeChars ?: return@post
                 applyZoomToBuilder(req, chars, ratio)
@@ -713,6 +783,7 @@ class Camera2Streamer(private val context: Context) {
         h.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
+                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
                 val req = activeReqBuilder ?: return@post
                 val chars = activeChars ?: return@post
                 val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
@@ -756,6 +827,7 @@ class Camera2Streamer(private val context: Context) {
         h.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
+                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
                 val req = activeReqBuilder ?: return@post
                 val chars = activeChars ?: return@post
                 val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: return@post
@@ -778,6 +850,7 @@ class Camera2Streamer(private val context: Context) {
         h.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
+                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
                 val req = activeReqBuilder ?: return@post
                 val chars = activeChars ?: return@post
                 val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
@@ -801,6 +874,7 @@ class Camera2Streamer(private val context: Context) {
         h.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
+                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
                 val req = activeReqBuilder ?: return@post
                 req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 req.set(CaptureRequest.CONTROL_AE_LOCK, false)
@@ -828,6 +902,7 @@ class Camera2Streamer(private val context: Context) {
                 val expNs = (1_000_000_000.0 / denom.coerceAtLeast(15.0)).toLong()
                 req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs.coerceIn(expRange.lower, expRange.upper))
             }
+            req.set(CaptureRequest.SENSOR_FRAME_DURATION, (1_000_000_000L / savedFps.coerceIn(15, 60).toLong()))
         } else {
             req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             if (abs(savedExposureEv) > 0.01f) {
@@ -888,6 +963,7 @@ class Camera2Streamer(private val context: Context) {
         h.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
+                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
                 val req = activeReqBuilder ?: return@post
                 val chars = activeChars ?: return@post
                 applySavedManualControlsToBuilder(req, chars)
@@ -1098,6 +1174,7 @@ class Camera2Streamer(private val context: Context) {
         bg?.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
+                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
                 val req = activeReqBuilder ?: return@post
                 val chars = activeChars ?: return@post
 
@@ -1216,6 +1293,7 @@ class Camera2Streamer(private val context: Context) {
         bg?.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
+                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
                 val req = activeReqBuilder ?: return@post
                 val chars = activeChars ?: return@post
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
