@@ -51,10 +51,16 @@ class MainActivity : ComponentActivity() {
     private val g2gPx3OverlayVisible = mutableStateOf(false)
     private val g2gOverlayPhase = mutableStateOf("IDLE") // IDLE, COUNTDOWN, RECORDING, DONE, ERROR
     private val g2gOverlayText = mutableStateOf("")
+    private val ullcTxHudVisible = mutableStateOf(false)
+    private val ullcTxHudText = mutableStateOf("")
+    private var ullcTxTelemetryRunnable: Runnable? = null
 
     private fun stopUllcTxNow() {
         ullcStopRunnable?.let { ullcHandler.removeCallbacks(it) }
         ullcStopRunnable = null
+        ullcTxTelemetryRunnable?.let { ullcHandler.removeCallbacks(it) }
+        ullcTxTelemetryRunnable = null
+        ullcTxHudVisible.value = false
         cameraStreamer.ullcLiveTxActive = false
         cameraStreamer.stop()
         val summary = LanVidNative.nativeUllcTxGetSummary()
@@ -219,13 +225,13 @@ class MainActivity : ComponentActivity() {
         }
 
         ullcStopRunnable?.let { ullcHandler.removeCallbacks(it) }
+        ullcTxTelemetryRunnable?.let { ullcHandler.removeCallbacks(it) }
         val ok = LanVidNative.nativeUllcTxStart(dst, port, sid, mbps, lossPct, auditHash)
         cameraStreamer.ullcLiveTxActive = ok
-        cameraStreamer.stabilizationLevel
         cameraStreamer.applyManualControls(
             manualExposure = true,
-            iso = 800,
-            shutterAngleDeg = 144,
+            iso = 640,
+            shutterAngleDeg = 144, // 6.67 ms shutter at 60 fps (strictly <= 12 ms so AE/sensor never drops to 30 fps!)
             fps = 60,
             manualWb = false,
             wbKelvin = 5600,
@@ -237,11 +243,29 @@ class MainActivity : ComponentActivity() {
             height = 1080,
             frontFacing = false,
             targetFps = 60,
-            previewSurface = cameraStreamer.lastPreviewSurface,
+            previewSurface = null, // Omit duplicate preview stream during ULLC TX!
             streamEnabled = false,
             onError = { err -> Log.e("UllcLiveTx", "Camera2 start error: $err") }
         )
-        Log.i("UllcLiveTx", "Started ULLC Live TX -> $dst:$port sid=$sid mbps=$mbps dur=${durSec}s loss=${lossPct}% audit=$auditHash ok=$ok")
+        Log.i("UllcLiveTx", "Started ULLC M5.1 Low-Latency TX (TEMPLATE_PREVIEW) -> $dst:$port sid=$sid mbps=$mbps dur=${durSec}s loss=${lossPct}% audit=$auditHash ok=$ok")
+
+        if (ok) {
+            ullcTxHudVisible.value = true
+            ullcTxHudText.value = "📡 ULLC TX LIVE → $dst:$port (TEMPLATE_PREVIEW 1080p60)"
+            val telTick = object : Runnable {
+                override fun run() {
+                    if (!cameraStreamer.ullcLiveTxActive) return
+                    val s = LanVidNative.nativeUllcTxGetSummary()
+                    ullcTxHudText.value = "📡 ULLC TX → $dst:$port\n$s"
+                    try {
+                        File(getExternalFilesDir(null), "ullc_tx_report.txt").writeText(s + "\n")
+                    } catch (_: Throwable) {}
+                    ullcHandler.postDelayed(this, 1500L)
+                }
+            }
+            ullcTxTelemetryRunnable = telTick
+            ullcHandler.postDelayed(telTick, 1500L)
+        }
 
         if (ok && durSec > 0) {
             val stopRun = Runnable { stopUllcTxNow() }
@@ -307,6 +331,8 @@ class MainActivity : ComponentActivity() {
                 val showG2g by g2gPx3OverlayVisible
                 val phase by g2gOverlayPhase
                 val msgText by g2gOverlayText
+                val showTxHud by ullcTxHudVisible
+                val txHudMsg by ullcTxHudText
 
                 Box(Modifier.fillMaxSize()) {
                     BroadcastScreen(
@@ -316,6 +342,24 @@ class MainActivity : ComponentActivity() {
                         pairingUri = pairingUri,
                         onConsumePairingUri = { pendingPairingUri.value = null }
                     )
+
+                    if (showTxHud && !showG2g) {
+                        Box(
+                            Modifier
+                                .align(Alignment.Center)
+                                .padding(20.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xE60B192C))
+                                .padding(horizontal = 20.dp, vertical = 16.dp)
+                        ) {
+                            Text(
+                                text = txHudMsg,
+                                color = Color(0xFF69F0AE),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
 
                     if (showG2g) {
                         val bannerBg = when (phase) {
@@ -377,6 +421,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         ullcStopRunnable?.let { ullcHandler.removeCallbacks(it) }
+        ullcTxTelemetryRunnable?.let { ullcHandler.removeCallbacks(it) }
         hs240StopRunnable?.let { ullcHandler.removeCallbacks(it) }
         hs240TickRunnable?.let { ullcHandler.removeCallbacks(it) }
         hs240Recorder?.stop()

@@ -405,6 +405,9 @@ class Camera2Streamer(private val context: Context) {
                 return@post
             }
 
+            val tsSrc = chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+            labTsIsRealtime = (tsSrc == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
+
             val actualFrontFacing =
                 chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
 
@@ -460,11 +463,17 @@ class Camera2Streamer(private val context: Context) {
                     sensorFps = chosenHsRange.upper
                 ) { yBuf, uBuf, vBuf, yStride, uvStride, tsNs, expNs ->
                     if (ullcLiveTxActive && gen == sessionGen.get() && !isClosing.get()) {
+                        val nowMono = System.nanoTime()
+                        val nowBoot = SystemClock.elapsedRealtimeNanos()
+                        val sNow = if (labTsIsRealtime && abs(nowBoot - tsNs) <= abs(nowMono - tsNs)) nowBoot
+                                   else if (abs(nowMono - tsNs) < abs(nowBoot - tsNs)) nowMono
+                                   else nowBoot
+                        val tHal = (sNow - (tsNs + expNs)).coerceAtLeast(0L)
                         LanVidNative.nativeUllcTxPushYuv420(
                             yBuf, uBuf, vBuf,
                             yStride, uvStride, 1,
                             chosenSize.width, chosenSize.height,
-                            tsNs, expNs
+                            tsNs, expNs, tHal, nowMono
                         )
                     }
                 }
@@ -477,9 +486,11 @@ class Camera2Streamer(private val context: Context) {
                 }
             }
 
+            val ullcFrameWatchdog = AtomicLong(0L)
             val imgReader = if (hsSurfaceLocal == null) {
                 try {
-                    ImageReader.newInstance(chosenSize.width, chosenSize.height, ImageFormat.YUV_420_888, 4)
+                    val maxImgs = if (ullcLiveTxActive) 3 else 4
+                    ImageReader.newInstance(chosenSize.width, chosenSize.height, ImageFormat.YUV_420_888, maxImgs)
                 } catch (e: Exception) {
                     reportError("Помилка ImageReader: ${e.message}")
                     return@post
@@ -487,9 +498,12 @@ class Camera2Streamer(private val context: Context) {
             } else null
 
             imgReader?.setOnImageAvailableListener({ r ->
+                val onAvailMonoNs = System.nanoTime()
+                val onAvailBootNs = SystemClock.elapsedRealtimeNanos()
                 val img = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
                 try {
                     if (gen != sessionGen.get() || isClosing.get()) return@setOnImageAvailableListener
+                    ullcFrameWatchdog.incrementAndGet()
                     if (img.planes.size >= 3) {
                         val yPlane = img.planes[0]
                         val uPlane = img.planes[1]
@@ -498,7 +512,7 @@ class Camera2Streamer(private val context: Context) {
                         val uBuf = ensureDirectReusable(uPlane.buffer, 1)
                         val vBuf = ensureDirectReusable(vPlane.buffer, 2)
 
-                        if (!labCaptureActive && (++labPreviewLumaCtr % 15) == 0) {
+                        if (!labCaptureActive && !ullcLiveTxActive && (++labPreviewLumaCtr % 15) == 0) {
                             val wImg = img.width
                             val hImg = img.height
                             val rs = yPlane.rowStride
@@ -573,12 +587,26 @@ class Camera2Streamer(private val context: Context) {
 
                         if (ullcLiveTxActive) {
                             val rawTs = img.timestamp
-                            val expNs = lastAeExpNs
+                            var expNs = lastAeExpNs
+                            synchronized(labMetaLock) {
+                                val hit = labMetaRing.firstOrNull { it.rawTsNs == rawTs }
+                                if (hit != null && hit.exposureNs > 0L) {
+                                    expNs = hit.exposureNs
+                                }
+                            }
+                            val sensorNowNs = if (labTsIsRealtime && abs(onAvailBootNs - rawTs) <= abs(onAvailMonoNs - rawTs)) {
+                                onAvailBootNs
+                            } else if (abs(onAvailMonoNs - rawTs) < abs(onAvailBootNs - rawTs)) {
+                                onAvailMonoNs
+                            } else {
+                                onAvailBootNs
+                            }
+                            val tHalNs = (sensorNowNs - (rawTs + expNs)).coerceAtLeast(0L)
                             LanVidNative.nativeUllcTxPushYuv420(
                                 yBuf, uBuf, vBuf,
                                 yPlane.rowStride, uPlane.rowStride, uPlane.pixelStride,
                                 img.width, img.height,
-                                rawTs, expNs
+                                rawTs, expNs, tHalNs, onAvailMonoNs
                             )
                         }
 
@@ -633,7 +661,11 @@ class Camera2Streamer(private val context: Context) {
                                     add(hsSurfaceLocal)
                                 } else {
                                     if (imgReader != null && imgReader.surface.isValid) add(imgReader.surface)
-                                    if (effectivePreview != null && effectivePreview.isValid) add(effectivePreview)
+                                    // Gate M5.1: omit duplicate preview Surface during ULLC TX so vendor HAL
+                                    // (e.g. libexynoscamera3.so) never drops 1080p60 to 30 fps!
+                                    if (!ullcLiveTxActive && effectivePreview != null && effectivePreview.isValid) {
+                                        add(effectivePreview)
+                                    }
                                 }
                             }
                         }
@@ -645,12 +677,75 @@ class Camera2Streamer(private val context: Context) {
                             return
                         }
 
+                        val templateType = if (ullcLiveTxActive && !useHs) {
+                            // Gate M5.1: TEMPLATE_PREVIEW bypasses Samsung OneUI TEMPLATE_RECORD 4-frame VDIS + MCTF lookahead (133.3 ms)!
+                            CameraDevice.TEMPLATE_PREVIEW
+                        } else {
+                            CameraDevice.TEMPLATE_RECORD
+                        }
+                        val aeRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+                        val hasExplicit60Range = aeRanges.any { it.upper >= 60 }
+
+                        fun applyUllcLowLatencyIspControls(b: CaptureRequest.Builder, forceStrictRange60: Boolean) {
+                            // 1) Strictly disable electronic VDIS / Preview Stabilization lookahead; keep 0-latency optical OIS if present
+                            val videoStabModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
+                            if (videoStabModes.isNotEmpty()) {
+                                b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                            }
+                            val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
+                            if (oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+                                b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                val oisDataModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_OIS_DATA_MODES) ?: IntArray(0)
+                                if (oisDataModes.contains(CameraMetadata.STATISTICS_OIS_DATA_MODE_ON)) {
+                                    b.set(CaptureRequest.STATISTICS_OIS_DATA_MODE, CameraMetadata.STATISTICS_OIS_DATA_MODE_ON)
+                                }
+                            }
+                            // 2) Force-disable multi-frame temporal denoisers (MCTF), HQ edge, and HQ chromatic aberration buffers
+                            val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
+                            when {
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                                    nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) ->
+                                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
+                                nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
+                                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+                                nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) ->
+                                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+                            }
+                            val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
+                            if (edgeModes.contains(CaptureRequest.EDGE_MODE_FAST)) {
+                                b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+                            } else if (edgeModes.contains(CaptureRequest.EDGE_MODE_OFF)) {
+                                b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                            }
+                            val abModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0)
+                            if (abModes.contains(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST)) {
+                                b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST)
+                            } else if (abModes.contains(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_OFF)) {
+                                b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_OFF)
+                            }
+                            val hpModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
+                            if (hpModes.contains(CaptureRequest.HOT_PIXEL_MODE_FAST)) {
+                                b.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_FAST)
+                            }
+                            // 3) Target 60.00 fps (dt_frame = 16.67 ms) + <= 8.0 ms shutter so AE never drops to 30 fps!
+                            applyZoomToBuilder(b, chars, currentZoomRatio.coerceAtLeast(1.0f))
+                            applySavedManualControlsToBuilder(b, chars)
+                            if (forceStrictRange60) {
+                                b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(60, 60))
+                            } else if (fpsRange != null) {
+                                b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                            }
+                        }
+
                         val reqBuilder = try {
-                            cam.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                            cam.createCaptureRequest(templateType).apply {
                                 targets.forEach { addTarget(it) }
                                 if (useHs) {
-                                    // Keep TEMPLATE_RECORD minimal for ConstrainedHighSpeed so Samsung Exynos HAL never stalls!
                                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenHsRange)
+                                } else if (ullcLiveTxActive) {
+                                    applyUllcLowLatencyIspControls(this, forceStrictRange60 = true)
                                 } else {
                                     if (fpsRange != null) {
                                         set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
@@ -662,7 +757,7 @@ class Camera2Streamer(private val context: Context) {
                                     activeHardwareStabilization = applyStabilizationToBuilder(
                                         this,
                                         chars,
-                                        if (ullcLiveTxActive) StabilizationLevel.STANDARD else stabilizationLevel
+                                        stabilizationLevel
                                     )
                                     applyZoomToBuilder(this, chars, currentZoomRatio)
                                     applySavedManualControlsToBuilder(this, chars)
@@ -694,6 +789,32 @@ class Camera2Streamer(private val context: Context) {
                                         if (useHs && s is CameraConstrainedHighSpeedCaptureSession) {
                                             val burst = s.createHighSpeedRequestList(reqBuilder.build())
                                             s.setRepeatingBurst(burst, labCaptureCallback, handler)
+                                        } else if (ullcLiveTxActive) {
+                                            val startedStrict60 = try {
+                                                s.setRepeatingRequest(reqBuilder.build(), labCaptureCallback, handler)
+                                                true
+                                            } catch (_: IllegalArgumentException) {
+                                                false
+                                            }
+                                            if (!startedStrict60) {
+                                                applyUllcLowLatencyIspControls(reqBuilder, forceStrictRange60 = false)
+                                                s.setRepeatingRequest(reqBuilder.build(), labCaptureCallback, handler)
+                                            } else if (!hasExplicit60Range) {
+                                                // Watchdog: if vendor HAL accepted Range(60,60) at Java level but silently
+                                                // stalled frame delivery for 700 ms, fall back cleanly to HAL range + 16.67ms frameDuration!
+                                                handler.postDelayed({
+                                                    synchronized(cameraLock) {
+                                                        if (gen == sessionGen.get() && !isClosing.get() &&
+                                                            session === s && ullcFrameWatchdog.get() == 0L) {
+                                                            android.util.Log.w("UllcLiveTx", "Range(60,60) stalled on vendor HAL; applying TEMPLATE_PREVIEW + 16.67ms frameDuration fallback")
+                                                            try {
+                                                                applyUllcLowLatencyIspControls(reqBuilder, forceStrictRange60 = false)
+                                                                s.setRepeatingRequest(reqBuilder.build(), labCaptureCallback, handler)
+                                                            } catch (_: Exception) {}
+                                                        }
+                                                    }
+                                                }, 700L)
+                                            }
                                         } else {
                                             s.setRepeatingRequest(reqBuilder.build(), labCaptureCallback, handler)
                                         }
@@ -1042,6 +1163,7 @@ class Camera2Streamer(private val context: Context) {
 
             val rawTs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
             val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: labFixedExpNs
+            if (expNs > 0L) lastAeExpNs = expNs
             val sensorIso = (result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0).toFloat()
             val postBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 (result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100)

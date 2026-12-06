@@ -143,7 +143,9 @@ object LanVidNative {
         width: Int,
         height: Int,
         tsNs: Long,
-        expNs: Long
+        expNs: Long,
+        tHalNs: Long,
+        onAvailMonoNs: Long
     ): Boolean
 
     @JvmStatic external fun nativeUllcTxPushOis(tsNs: Long, dxPx: Float, dyPx: Float)

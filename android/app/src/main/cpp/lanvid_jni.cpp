@@ -1028,7 +1028,8 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxPushYuv4
     JNIEnv* env, jclass,
     jobject y_buf, jobject u_buf, jobject v_buf,
     jint y_stride, jint uv_row_stride, jint uv_pixel_stride,
-    jint width, jint height, jlong ts_ns, jlong exp_ns) {
+    jint width, jint height, jlong ts_ns, jlong exp_ns,
+    jlong t_hal_ns, jlong on_avail_mono_ns) {
 #if defined(LANVID_HAS_ULLC_ANDROID_TX)
     auto* y = static_cast<const uint8_t*>(env->GetDirectBufferAddress(y_buf));
     auto* u = static_cast<const uint8_t*>(env->GetDirectBufferAddress(u_buf));
@@ -1036,12 +1037,13 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxPushYuv4
     std::lock_guard<std::mutex> lk(g_ullc_tx_mu);
     if (!g_ullc_tx) return JNI_FALSE;
     return g_ullc_tx->push_camera_yuv420(y, y_stride, u, v, uv_row_stride, uv_pixel_stride,
-                                         width, height, ts_ns, exp_ns)
+                                         width, height, ts_ns, exp_ns, t_hal_ns, on_avail_mono_ns)
                ? JNI_TRUE
                : JNI_FALSE;
 #else
     (void)env; (void)y_buf; (void)u_buf; (void)v_buf; (void)y_stride; (void)uv_row_stride;
     (void)uv_pixel_stride; (void)width; (void)height; (void)ts_ns; (void)exp_ns;
+    (void)t_hal_ns; (void)on_avail_mono_ns;
     return JNI_FALSE;
 #endif
 }
