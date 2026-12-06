@@ -998,9 +998,9 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxStart(
     jstring dst_ip, jint dst_port, jint stream_id, jint target_mbps,
     jint loss_inject_pct, jboolean audit_hash) {
 #if defined(LANVID_HAS_ULLC_ANDROID_TX)
-    const char* c_ip = dst_ip ? env->GetStringUTFChars(dst_ip, nullptr) : "192.168.50.10";
+    const char* c_ip = dst_ip ? env->GetStringUTFChars(dst_ip, nullptr) : "127.0.0.1";
     ullc::AndroidLiveTxConfig cfg{};
-    cfg.dst_ipv4        = c_ip ? c_ip : "192.168.50.10";
+    cfg.dst_ipv4        = c_ip ? c_ip : "127.0.0.1";
     cfg.dst_port        = static_cast<uint16_t>(dst_port);
     cfg.stream_id       = static_cast<uint16_t>(stream_id > 0 ? stream_id : 1);
     cfg.target_mbps     = static_cast<uint32_t>(target_mbps > 0 ? target_mbps : 35);

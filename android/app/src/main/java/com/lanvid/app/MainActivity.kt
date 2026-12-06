@@ -18,7 +18,19 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -32,9 +44,154 @@ class MainActivity : ComponentActivity() {
     private var ullcWifiLock: WifiManager.WifiLock? = null
     private val ullcHandler = Handler(Looper.getMainLooper())
     private var ullcStopRunnable: Runnable? = null
+    private var hs240Recorder: UllcHighSpeed240Recorder? = null
+    private var hs240StopRunnable: Runnable? = null
+    private var hs240TickRunnable: Runnable? = null
+
+    private val g2gPx3OverlayVisible = mutableStateOf(false)
+    private val g2gOverlayPhase = mutableStateOf("IDLE") // IDLE, COUNTDOWN, RECORDING, DONE, ERROR
+    private val g2gOverlayText = mutableStateOf("")
+
+    private fun stopUllcTxNow() {
+        ullcStopRunnable?.let { ullcHandler.removeCallbacks(it) }
+        ullcStopRunnable = null
+        cameraStreamer.ullcLiveTxActive = false
+        cameraStreamer.stop()
+        val summary = LanVidNative.nativeUllcTxGetSummary()
+        LanVidNative.nativeUllcTxStop()
+        try {
+            val outF = File(getExternalFilesDir(null), "ullc_tx_report.txt")
+            outF.writeText(summary + "\n")
+        } catch (_: Throwable) {}
+        Log.i("UllcLiveTx", "ULLC_TX_DONE: $summary")
+        try { ullcWifiLock?.release() } catch (_: Throwable) {}
+        ullcWifiLock = null
+    }
+
+    private fun startHs240WithCountdown(outName: String, durSec: Int, countdownSec: Int) {
+        hs240StopRunnable?.let { ullcHandler.removeCallbacks(it) }
+        hs240TickRunnable?.let { ullcHandler.removeCallbacks(it) }
+        val statusF = File(getExternalFilesDir(null), "hs240_status.txt")
+        val outFile = File(getExternalFilesDir(null), outName)
+        try { outFile.delete() } catch (_: Throwable) {}
+        try { statusF.writeText("COUNTDOWN $outName\n") } catch (_: Throwable) {}
+
+        if (countdownSec <= 0) {
+            beginHs240Now(outName, durSec)
+            return
+        }
+
+        var rem = countdownSec
+        g2gOverlayPhase.value = "COUNTDOWN"
+        g2gOverlayText.value = "Тримайте нерухомо! Старт через $rem с..."
+        val tick = object : Runnable {
+            override fun run() {
+                rem -= 1
+                if (rem > 0) {
+                    g2gOverlayText.value = "Тримайте нерухомо! Старт через $rem с..."
+                    ullcHandler.postDelayed(this, 1000L)
+                } else {
+                    beginHs240Now(outName, durSec)
+                }
+            }
+        }
+        hs240TickRunnable = tick
+        ullcHandler.postDelayed(tick, 1000L)
+    }
+
+    private fun beginHs240Now(outName: String, durSec: Int) {
+        val statusF = File(getExternalFilesDir(null), "hs240_status.txt")
+        val outFile = File(getExternalFilesDir(null), outName)
+        try { statusF.writeText("STARTING $outName dur=${durSec}s\n") } catch (_: Throwable) {}
+
+        hs240StopRunnable?.let { ullcHandler.removeCallbacks(it) }
+        hs240TickRunnable?.let { ullcHandler.removeCallbacks(it) }
+        hs240Recorder?.stop()
+        cameraStreamer.ullcLiveTxActive = true
+        cameraStreamer.stop()
+
+        g2gOverlayPhase.value = "RECORDING"
+        g2gOverlayText.value = "ЗАПИС 720p @ 240 FPS: ${durSec} с..."
+
+        ullcHandler.postDelayed({
+            try { cameraStreamer.lastPreviewSurfaceTexture?.setDefaultBufferSize(1280, 720) } catch (_: Throwable) {}
+            val rec = hs240Recorder ?: UllcHighSpeed240Recorder(this).also { hs240Recorder = it }
+            rec.start(outFile, cameraStreamer.lastPreviewSurface) { ok, info ->
+                if (!ok) {
+                    cameraStreamer.ullcLiveTxActive = false
+                    g2gOverlayPhase.value = "ERROR"
+                    g2gOverlayText.value = "Помилка 240 fps: $info"
+                    try { statusF.writeText("ERROR $info\n") } catch (_: Throwable) {}
+                    Log.e("UllcHs240", "HS240_ERROR: $info")
+                    return@start
+                }
+                try { statusF.writeText("RECORDING $info\n") } catch (_: Throwable) {}
+
+                var secLeft = durSec
+                val secTicker = object : Runnable {
+                    override fun run() {
+                        secLeft -= 1
+                        if (secLeft > 0 && g2gOverlayPhase.value == "RECORDING") {
+                            g2gOverlayText.value = "🔴 ЗАПИС 720p @ 240 FPS — залишилось $secLeft с"
+                            ullcHandler.postDelayed(this, 1000L)
+                        }
+                    }
+                }
+                hs240TickRunnable = secTicker
+                g2gOverlayText.value = "🔴 ЗАПИС 720p @ 240 FPS — залишилось $durSec с"
+                ullcHandler.postDelayed(secTicker, 1000L)
+
+                val stopRun = Runnable {
+                    hs240TickRunnable?.let { ullcHandler.removeCallbacks(it) }
+                    val cbCount = rec.capturedCallbacks.get()
+                    val expMs = rec.lastExposureNs / 1_000_000.0
+                    val fdMs = rec.lastFrameDurationNs / 1_000_000.0
+                    val iso = rec.lastIso
+                    val rng = rec.activeRangeStr
+                    rec.stop()
+                    cameraStreamer.ullcLiveTxActive = false
+                    val bytes = if (outFile.exists()) outFile.length() else 0L
+                    val msg = "DONE file=${outFile.absolutePath} bytes=$bytes hal_frames=$cbCount range=$rng exp_ms=${"%.3f".format(java.util.Locale.US, expMs)} frame_dur_ms=${"%.3f".format(java.util.Locale.US, fdMs)} iso=$iso"
+                    try { statusF.writeText(msg + "\n") } catch (_: Throwable) {}
+                    g2gOverlayPhase.value = "DONE"
+                    g2gOverlayText.value = "✅ ГОТОВО! ($cbCount кадрів @ 240 fps) — підключіть USB до Mac!"
+                    Log.i("UllcHs240", "HS240_DONE: $msg")
+                }
+                hs240StopRunnable = stopRun
+                ullcHandler.postDelayed(stopRun, durSec * 1000L)
+            }
+        }, 250L)
+    }
+
+    private fun handleHs240Intent(it: Intent?) {
+        if (it == null) return
+        val outName = it.getStringExtra("ullc_hs240_out") ?: return
+        val durSec = it.getIntExtra("ullc_hs240_sec", 18).coerceIn(1, 120)
+        val delaySec = it.getIntExtra("ullc_hs240_delay_sec", 0).coerceIn(0, 60)
+        g2gPx3OverlayVisible.value = true
+        startHs240WithCountdown(outName, durSec, delaySec)
+    }
 
     private fun handleUllcTxIntent(it: Intent?) {
         if (it == null) return
+        if (it.getBooleanExtra("ullc_tx_stop", false)) {
+            stopUllcTxNow()
+            return
+        }
+        if (it.getBooleanExtra("ullc_g2g_px3", false)) {
+            val statusF = File(getExternalFilesDir(null), "hs240_status.txt")
+            val outFile = File(getExternalFilesDir(null), "g2g_240fps.mp4")
+            try { statusF.delete() } catch (_: Throwable) {}
+            try { outFile.delete() } catch (_: Throwable) {}
+            g2gPx3OverlayVisible.value = true
+            g2gOverlayPhase.value = "IDLE"
+            g2gOverlayText.value = "Наведіть на ВСІ 3 вікна в ряд і натисніть [СТАРТ 240 FPS]"
+            return
+        }
+        if (it.hasExtra("ullc_hs240_out")) {
+            handleHs240Intent(it)
+            return
+        }
         val dst = it.getStringExtra("ullc_dst") ?: return
         val port = it.getIntExtra("ullc_port", 51480)
         val sid = it.getIntExtra("ullc_stream_id", 1)
@@ -87,19 +244,7 @@ class MainActivity : ComponentActivity() {
         Log.i("UllcLiveTx", "Started ULLC Live TX -> $dst:$port sid=$sid mbps=$mbps dur=${durSec}s loss=${lossPct}% audit=$auditHash ok=$ok")
 
         if (ok && durSec > 0) {
-            val stopRun = Runnable {
-                cameraStreamer.ullcLiveTxActive = false
-                cameraStreamer.stop()
-                val summary = LanVidNative.nativeUllcTxGetSummary()
-                LanVidNative.nativeUllcTxStop()
-                try {
-                    val outF = File(getExternalFilesDir(null), "ullc_tx_report.txt")
-                    outF.writeText(summary + "\n")
-                } catch (_: Throwable) {}
-                Log.i("UllcLiveTx", "ULLC_TX_DONE: $summary")
-                try { ullcWifiLock?.release() } catch (_: Throwable) {}
-                ullcWifiLock = null
-            }
+            val stopRun = Runnable { stopUllcTxNow() }
             ullcStopRunnable = stopRun
             ullcHandler.postDelayed(stopRun, durSec * 1000L)
         }
@@ -108,6 +253,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
         if (intent?.data?.scheme.equals("lanvid", ignoreCase = true)) {
             pendingPairingUri.value = intent?.data
         }
@@ -125,9 +274,11 @@ class MainActivity : ComponentActivity() {
 
         LanVidNative.nativeInit()
         cameraStreamer = Camera2Streamer(this)
-        if (intent?.hasExtra("ullc_dst") == true) {
+        if (intent?.hasExtra("ullc_dst") == true || intent?.hasExtra("ullc_hs240_out") == true) {
             cameraStreamer.ullcLiveTxActive = true
-            ullcHandler.postDelayed({ handleUllcTxIntent(intent) }, 400L)
+            ullcHandler.postDelayed({ handleUllcTxIntent(intent) }, 450L)
+        } else if (intent?.getBooleanExtra("ullc_g2g_px3", false) == true) {
+            handleUllcTxIntent(intent)
         }
 
         setContent {
@@ -153,13 +304,65 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 val pairingUri by pendingPairingUri
-                BroadcastScreen(
-                    cameraStreamer = cameraStreamer,
-                    micStreamer = micStreamer,
-                    hasCameraPermission = hasCamPerm,
-                    pairingUri = pairingUri,
-                    onConsumePairingUri = { pendingPairingUri.value = null }
-                )
+                val showG2g by g2gPx3OverlayVisible
+                val phase by g2gOverlayPhase
+                val msgText by g2gOverlayText
+
+                Box(Modifier.fillMaxSize()) {
+                    BroadcastScreen(
+                        cameraStreamer = cameraStreamer,
+                        micStreamer = micStreamer,
+                        hasCameraPermission = hasCamPerm,
+                        pairingUri = pairingUri,
+                        onConsumePairingUri = { pendingPairingUri.value = null }
+                    )
+
+                    if (showG2g) {
+                        val bannerBg = when (phase) {
+                            "DONE" -> Color(0xE6009944)
+                            "RECORDING" -> Color(0xE6CC1818)
+                            "COUNTDOWN" -> Color(0xE6CC7A00)
+                            "ERROR" -> Color(0xE6B00020)
+                            else -> Color(0xCC101824)
+                        }
+                        Box(
+                            Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 18.dp, start = 16.dp, end = 16.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(bannerBg)
+                                .padding(horizontal = 18.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                text = msgText,
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        if (phase == "IDLE" || phase == "DONE" || phase == "ERROR") {
+                            Box(
+                                Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 26.dp)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(Color(0xFF00C853))
+                                    .clickable {
+                                        startHs240WithCountdown("g2g_240fps.mp4", 18, 3)
+                                    }
+                                    .padding(horizontal = 28.dp, vertical = 16.dp)
+                            ) {
+                                Text(
+                                    text = if (phase == "DONE") "🎬 ПОВТОРИТИ ЗАПИС 240 FPS (18 с)" else "🎬 СТАРТ 240 FPS (3 с → 18 с)",
+                                    color = Color.Black,
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -174,6 +377,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         ullcStopRunnable?.let { ullcHandler.removeCallbacks(it) }
+        hs240StopRunnable?.let { ullcHandler.removeCallbacks(it) }
+        hs240TickRunnable?.let { ullcHandler.removeCallbacks(it) }
+        hs240Recorder?.stop()
+        hs240Recorder = null
         cameraStreamer.ullcLiveTxActive = false
         LanVidNative.nativeUllcTxStop()
         try { ullcWifiLock?.release() } catch (_: Throwable) {}

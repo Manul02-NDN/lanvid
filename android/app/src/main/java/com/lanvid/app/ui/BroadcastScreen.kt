@@ -1381,7 +1381,9 @@ fun BroadcastScreen(
                                 cameraSurfaceTexture = st
                                 st.setDefaultBufferSize(camBufW, camBufH)
                                 cameraPreviewSurface?.release()
-                                cameraPreviewSurface = Surface(st)
+                                cameraPreviewSurface = Surface(st).also {
+                                    cameraStreamer.attachPreviewSurface(it, st)
+                                }
                             }
 
                             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
@@ -1393,7 +1395,12 @@ fun BroadcastScreen(
                                 val oldSurface = cameraPreviewSurface
                                 cameraPreviewSurface = null
                                 cameraSurfaceTexture = null
-                                cameraStreamer.stop {
+                                cameraStreamer.attachPreviewSurface(null)
+                                if (!cameraStreamer.ullcLiveTxActive) {
+                                    cameraStreamer.stop {
+                                        runCatching { oldSurface?.release() }
+                                    }
+                                } else {
                                     runCatching { oldSurface?.release() }
                                 }
                                 return true

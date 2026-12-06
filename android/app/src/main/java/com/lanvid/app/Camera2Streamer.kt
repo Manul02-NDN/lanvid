@@ -73,6 +73,13 @@ class Camera2Streamer(private val context: Context) {
     private var activeReqBuilder: CaptureRequest.Builder? = null
     @Volatile var lastPreviewSurface: Surface? = null
         private set
+    @Volatile var lastPreviewSurfaceTexture: SurfaceTexture? = null
+        private set
+
+    fun attachPreviewSurface(surface: Surface?, st: SurfaceTexture? = null) {
+        lastPreviewSurface = surface
+        lastPreviewSurfaceTexture = st
+    }
 
     // Reusable direct buffers (accessed exclusively on CameraEncode thread)
     private var reusableY: ByteBuffer? = null
