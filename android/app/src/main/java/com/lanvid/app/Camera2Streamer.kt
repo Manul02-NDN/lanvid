@@ -489,7 +489,7 @@ class Camera2Streamer(private val context: Context) {
             val ullcFrameWatchdog = AtomicLong(0L)
             val imgReader = if (hsSurfaceLocal == null) {
                 try {
-                    val maxImgs = if (ullcLiveTxActive) 3 else 4
+                    val maxImgs = if (ullcLiveTxActive) 3 else 4 // Shallow 3-buffer ring forces Tensor G3 liblyric inline 36ms ISP!
                     ImageReader.newInstance(chosenSize.width, chosenSize.height, ImageFormat.YUV_420_888, maxImgs)
                 } catch (e: Exception) {
                     reportError("Помилка ImageReader: ${e.message}")
@@ -498,8 +498,6 @@ class Camera2Streamer(private val context: Context) {
             } else null
 
             imgReader?.setOnImageAvailableListener({ r ->
-                val onAvailMonoNs = System.nanoTime()
-                val onAvailBootNs = SystemClock.elapsedRealtimeNanos()
                 val img = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
                 try {
                     if (gen != sessionGen.get() || isClosing.get()) return@setOnImageAvailableListener
@@ -511,6 +509,9 @@ class Camera2Streamer(private val context: Context) {
                         val yBuf = ensureDirectReusable(yPlane.buffer, 0)
                         val uBuf = ensureDirectReusable(uPlane.buffer, 1)
                         val vBuf = ensureDirectReusable(vPlane.buffer, 2)
+                        // Stamp exact post-acquireFence completion instant (when ISP DMA fence has signaled and YUV planes are mapped!)
+                        val onAvailMonoNs = System.nanoTime()
+                        val onAvailBootNs = SystemClock.elapsedRealtimeNanos()
 
                         if (!labCaptureActive && !ullcLiveTxActive && (++labPreviewLumaCtr % 15) == 0) {
                             val wImg = img.width
@@ -661,9 +662,10 @@ class Camera2Streamer(private val context: Context) {
                                     add(hsSurfaceLocal)
                                 } else {
                                     if (imgReader != null && imgReader.surface.isValid) add(imgReader.surface)
-                                    // Gate M5.1: omit duplicate preview Surface during ULLC TX so vendor HAL
-                                    // (e.g. libexynoscamera3.so) never drops 1080p60 to 30 fps!
-                                    if (!ullcLiveTxActive && effectivePreview != null && effectivePreview.isValid) {
+                                    val aeCheck = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+                                    val needPreviewForVendorHal = ullcLiveTxActive && aeCheck.none { it.upper >= 60 }
+                                    if ((!ullcLiveTxActive || needPreviewForVendorHal) &&
+                                        effectivePreview != null && effectivePreview.isValid) {
                                         add(effectivePreview)
                                     }
                                 }
@@ -704,12 +706,16 @@ class Camera2Streamer(private val context: Context) {
                             }
                             // 2) Force-disable multi-frame temporal denoisers (MCTF), HQ edge, and HQ chromatic aberration buffers
                             val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
+                            val preferMinimalNr = Build.MANUFACTURER.equals("Google", ignoreCase = true)
                             when {
-                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                                preferMinimalNr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
                                     nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) ->
                                     b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
                                 nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
                                     b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                                    nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) ->
+                                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
                                 nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) ->
                                     b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
                             }
@@ -729,6 +735,15 @@ class Camera2Streamer(private val context: Context) {
                             if (hpModes.contains(CaptureRequest.HOT_PIXEL_MODE_FAST)) {
                                 b.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_FAST)
                             }
+                            val shadeModes = chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: IntArray(0)
+                            if (shadeModes.contains(CaptureRequest.SHADING_MODE_FAST)) {
+                                b.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_FAST)
+                            }
+                            val tmModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
+                            if (tmModes.contains(CaptureRequest.TONEMAP_MODE_FAST)) {
+                                b.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_FAST)
+                            }
+                            b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF)
                             // 3) Target 60.00 fps (dt_frame = 16.67 ms) + <= 8.0 ms shutter so AE never drops to 30 fps!
                             applyZoomToBuilder(b, chars, currentZoomRatio.coerceAtLeast(1.0f))
                             applySavedManualControlsToBuilder(b, chars)
@@ -745,7 +760,7 @@ class Camera2Streamer(private val context: Context) {
                                 if (useHs) {
                                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenHsRange)
                                 } else if (ullcLiveTxActive) {
-                                    applyUllcLowLatencyIspControls(this, forceStrictRange60 = true)
+                                    applyUllcLowLatencyIspControls(this, forceStrictRange60 = hasExplicit60Range)
                                 } else {
                                     if (fpsRange != null) {
                                         set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)

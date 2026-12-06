@@ -191,7 +191,7 @@ class MainActivity : ComponentActivity() {
             try { outFile.delete() } catch (_: Throwable) {}
             g2gPx3OverlayVisible.value = true
             g2gOverlayPhase.value = "IDLE"
-            g2gOverlayText.value = "Наведіть на ВСІ 3 вікна в ряд і натисніть [СТАРТ 240 FPS]"
+            g2gOverlayText.value = "Наведіть на ВСІ 4 панелі в ряд (Стимул | Monitor | PVW | PGM) і тисніть [СТАРТ]"
             return
         }
         if (it.hasExtra("ullc_hs240_out")) {
@@ -229,9 +229,9 @@ class MainActivity : ComponentActivity() {
         val ok = LanVidNative.nativeUllcTxStart(dst, port, sid, mbps, lossPct, auditHash)
         cameraStreamer.ullcLiveTxActive = ok
         cameraStreamer.applyManualControls(
-            manualExposure = true,
+            manualExposure = true, // Lock 6.67ms shutter @ 60fps so black stimulus phases never stretch exposure or drop 60fps->30fps!
             iso = 640,
-            shutterAngleDeg = 144, // 6.67 ms shutter at 60 fps (strictly <= 12 ms so AE/sensor never drops to 30 fps!)
+            shutterAngleDeg = 144,
             fps = 60,
             manualWb = false,
             wbKelvin = 5600,
@@ -243,7 +243,7 @@ class MainActivity : ComponentActivity() {
             height = 1080,
             frontFacing = false,
             targetFps = 60,
-            previewSurface = null, // Omit duplicate preview stream during ULLC TX!
+            previewSurface = cameraStreamer.lastPreviewSurface,
             streamEnabled = false,
             onError = { err -> Log.e("UllcLiveTx", "Camera2 start error: $err") }
         )
