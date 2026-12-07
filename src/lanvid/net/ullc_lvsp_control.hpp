@@ -1,0 +1,111 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "lanvid/lanvid_sdk.h"
+
+namespace lv {
+
+uint16_t fnv1a_16_nonzero_uuid(const char* camera_uuid) noexcept;
+
+class UllcCamServer {
+public:
+    UllcCamServer(const char* uuid, const char* name, const char* codecs_csv, uint16_t preferred_port);
+    ~UllcCamServer();
+
+    UllcCamServer(const UllcCamServer&) = delete;
+    UllcCamServer& operator=(const UllcCamServer&) = delete;
+
+    bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
+    uint16_t bound_port() const noexcept { return bound_port_.load(std::memory_order_acquire); }
+
+    void set_callbacks(LV_UllcOnStartCallback on_start,
+                       LV_UllcOnReconfigCallback on_reconfig,
+                       LV_UllcOnStopCallback on_stop,
+                       void* user_data);
+
+    void update_state(uint8_t tally_state, const LV_UllcEpochInfo* latest_epoch);
+    int broadcast_epoch_info(const LV_UllcEpochInfo& info);
+
+private:
+    void tcp_accept_loop();
+    void handle_client_socket(intptr_t raw_sock);
+    void udp_discovery_loop();
+
+    std::string uuid_;
+    std::string name_;
+    std::string codecs_;
+    uint16_t    stream_id_ = 1u;
+
+    std::atomic<bool>     running_{false};
+    std::atomic<uint16_t> bound_port_{0u};
+    intptr_t              listen_sock_ = -1;
+    intptr_t              disc_sock_   = -1;
+    std::thread           accept_thread_;
+    std::thread           disc_thread_;
+
+    std::mutex                cb_mu_;
+    LV_UllcOnStartCallback    on_start_    = nullptr;
+    LV_UllcOnReconfigCallback on_reconfig_ = nullptr;
+    LV_UllcOnStopCallback     on_stop_     = nullptr;
+    void*                     cb_user_     = nullptr;
+
+    std::mutex              state_mu_;
+    uint8_t                 tally_state_ = 0u;
+    LV_UllcEpochInfo        latest_epoch_{};
+    bool                    has_epoch_   = false;
+
+    std::mutex              clients_mu_;
+    std::vector<intptr_t>   active_clients_;
+};
+
+class UllcPcClient {
+public:
+    UllcPcClient();
+    ~UllcPcClient();
+
+    UllcPcClient(const UllcPcClient&) = delete;
+    UllcPcClient& operator=(const UllcPcClient&) = delete;
+
+    int connect_and_get_routed_ip(const char* camera_ip,
+                                  uint16_t lvsp_port,
+                                  char* out_routed_local_ip,
+                                  size_t cap,
+                                  int timeout_ms);
+
+    int send_start(const LV_UllcStartCmd& cmd, LV_UllcStartAck& out_ack, int timeout_ms);
+    int send_reconfig(const LV_UllcReconfigCmd& cmd);
+    int poll_epoch_info(LV_UllcEpochInfo& out_info);
+    bool is_connected() const noexcept;
+    void disconnect();
+
+    static int send_stop_direct(const char* camera_ip,
+                                uint16_t lvsp_port,
+                                const LV_UllcStopCmd& cmd,
+                                int timeout_ms);
+
+private:
+    mutable std::mutex            mu_;
+    intptr_t                      sock_ = -1;
+    std::string                   routed_local_ip_;
+    std::string                   camera_ip_;
+    uint16_t                      camera_port_ = 0u;
+    std::vector<uint8_t>          rx_accum_;
+    std::deque<LV_UllcEpochInfo>  epoch_queue_;
+};
+
+int discover_lanvid_cameras(int timeout_ms, LV_DiscoveredCamera* out_cams, int max_cams);
+int query_lanvid_camera_ip(const char* camera_ip, uint16_t lvsp_port,
+                           LV_DiscoveredCamera* out_cam, int timeout_ms);
+
+// Exposed for deterministic unit testing of RFC 6762/6763 _lanvid._tcp.local. mDNS packet parser
+bool parse_mdns_lanvid_response(const uint8_t* pkt, size_t len, const char* fallback_src_ip,
+                                LV_DiscoveredCamera& out_cam);
+
+} // namespace lv

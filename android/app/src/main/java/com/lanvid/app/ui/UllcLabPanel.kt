@@ -109,7 +109,32 @@ fun UllcLabMonitorSection(cameraStreamer: Camera2Streamer) {
         }
     }
 
+    var showDevLab by remember { mutableStateOf(false) }
+
     HorizontalDivider(color = Studio.border)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(Studio.surface2, RoundedCornerShape(10.dp))
+            .border(0.75.dp, Studio.border, RoundedCornerShape(10.dp))
+            .clickableNoRipple { showDevLab = !showDevLab }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            "Для розробників (ULLC Lab .y4m)",
+            style = Bm.sans(11.5.sp, FontWeight.Medium),
+            color = Studio.text2
+        )
+        Text(
+            if (showDevLab) "▲ Сховати" else "▼ Відкрити",
+            style = Bm.mono(10.5.sp, FontWeight.SemiBold),
+            color = Studio.accent
+        )
+    }
+    if (!showDevLab) return
+
     Text(
         "ULLC Lab (Ворота M1 — 1080p60 Raw + 500 Гц IMU + ASIC Replay)",
         style = Bm.sans(11.5.sp, FontWeight.SemiBold),

@@ -18,8 +18,12 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
+import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -69,6 +73,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -220,10 +225,86 @@ fun BroadcastScreen(
     var isTogglingLive by remember { mutableStateOf(false) }
 
     val prefs = remember { context.getSharedPreferences("lanvid_camera", Context.MODE_PRIVATE) }
+    val cameraUuid = remember {
+        val storedUuid = prefs.getString("cameraUuid", "")?.trim().orEmpty()
+        if (storedUuid.length >= 16) storedUuid else UUID.randomUUID().toString().also {
+            prefs.edit().putString("cameraUuid", it).apply()
+        }
+    }
+    val ullcStreamId = remember(cameraUuid) {
+        LanVidNative.nativeUllcStreamIdFromUuid(cameraUuid)
+    }
     val cameraId = remember {
         val stored = prefs.getInt("cameraId", 0)
         if (stored > 0) stored else Random.nextInt(1000, 999_999).also {
             prefs.edit().putInt("cameraId", it).apply()
+        }
+    }
+    var ullcLiveState by remember { mutableStateOf(UllcLiveState()) }
+    var ullcControlledByUi by remember { mutableStateOf(false) }
+
+    // Gate M5.2 Section 1.1 & 4.1: Standby LVSP Server + Android NSD `_lanvid._tcp` + Thermal Listener
+    DisposableEffect(cameraUuid) {
+        val nsd = context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val mcastLock = runCatching {
+            wm?.createMulticastLock("LanVidCamMdns")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrNull()
+
+        val camName = Build.MODEL.ifBlank { "LanVid Camera" }
+        val lvspPort = LanVidNative.nativeUllcCamServerStart(
+            cameraUuid,
+            camName,
+            "ullc12.2,hevc,h264",
+            5029
+        )
+        var regListener: NsdManager.RegistrationListener? = null
+        if (nsd != null && lvspPort > 0) {
+            val svc = NsdServiceInfo().apply {
+                serviceName = "$camName (${cameraUuid.take(4)})"
+                serviceType = "_lanvid._tcp."
+                port = lvspPort
+                runCatching {
+                    setAttribute("uuid", cameraUuid)
+                    setAttribute("name", camName)
+                    setAttribute("codecs", "ullc12.2,hevc,h264")
+                    setAttribute("lvsp", lvspPort.toString())
+                }
+            }
+            val rl = object : NsdManager.RegistrationListener {
+                override fun onServiceRegistered(info: NsdServiceInfo) = Unit
+                override fun onRegistrationFailed(info: NsdServiceInfo, err: Int) = Unit
+                override fun onServiceUnregistered(info: NsdServiceInfo) = Unit
+                override fun onUnregistrationFailed(info: NsdServiceInfo, err: Int) = Unit
+            }
+            regListener = rl
+            runCatching { nsd.registerService(svc, NsdManager.PROTOCOL_DNS_SD, rl) }
+        }
+
+        val thermalListener = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pm != null) {
+            PowerManager.OnThermalStatusChangedListener { status ->
+                LanVidNative.nativeUllcTxSetThermalStatus(status)
+            }.also { l ->
+                runCatching {
+                    LanVidNative.nativeUllcTxSetThermalStatus(pm.currentThermalStatus)
+                    pm.addThermalStatusListener(context.mainExecutor, l)
+                }
+            }
+        } else null
+
+        onDispose {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pm != null && thermalListener != null) {
+                runCatching { pm.removeThermalStatusListener(thermalListener) }
+            }
+            if (nsd != null && regListener != null) {
+                runCatching { nsd.unregisterService(regListener) }
+            }
+            LanVidNative.nativeUllcCamServerStop()
+            runCatching { if (mcastLock?.isHeld == true) mcastLock.release() }
         }
     }
     val discovery = remember { LanPeerDiscovery(context) }
@@ -802,9 +883,11 @@ fun BroadcastScreen(
                                     ResolutionPreset.HD_720 -> "720p"
                                 },
                                 codec = when (targetCodec) {
-                                    VideoCodecOption.H265 -> "H.265"
+                                    VideoCodecOption.ULLC -> "ULLC"
+                                    VideoCodecOption.H265 -> "HEVC"
                                     VideoCodecOption.H264 -> "H.264"
-                                    VideoCodecOption.DCT -> "DCT"
+                                    VideoCodecOption.SRT -> "SRT"
+                                    VideoCodecOption.NDI, VideoCodecOption.DCT -> "NDI"
                                 },
                                 bitrateMbps = targetBitrateMbps.toFloat(),
                                 fps = targetFps.toString(),
@@ -959,7 +1042,100 @@ fun BroadcastScreen(
         }
     }
 
-    // Restart live Camera2 viewfinder whenever lens, resolution, fps, surface, orientation, resume state, or mode changes
+    // Gate M5.2 Live ULLC Remote/Local Session Synchronizer & Low-Latency Wi-Fi Lock
+    DisposableEffect(Unit) {
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        var wifiLowLatLock: WifiManager.WifiLock? = null
+        val syncJob = scope.launch {
+            var lastHandledRev = -1L
+            var prevRunning = false
+            while (isActive) {
+                val st = withContext(Dispatchers.IO) { LanVidNative.ullcLiveState() }
+                ullcLiveState = st
+
+                if (st.running && (!prevRunning || st.sessionRev != lastHandledRev)) {
+                    lastHandledRev = st.sessionRev
+                    prevRunning = true
+                    ullcControlledByUi = true
+                    cameraStreamer.ullcLiveTxActive = true
+                    if (wifiLowLatLock == null && wm != null) {
+                        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        } else {
+                            @Suppress("DEPRECATION")
+                            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                        }
+                        wifiLowLatLock = runCatching {
+                            wm.createWifiLock(mode, "LanVidUllcProd").apply {
+                                setReferenceCounted(false)
+                                acquire()
+                            }
+                        }.getOrNull()
+                    }
+                    val targetRes = if (st.height <= 720) ResolutionPreset.HD_720 else ResolutionPreset.FHD_1080
+                    if (st.remoteControlled && st.rxIp.isNotBlank()) {
+                        val nextProf = when {
+                            st.autoTally -> UllcBitrateProfile.AUTO_TALLY
+                            st.onAirKbps <= 28_000 -> UllcBitrateProfile.MBPS_25
+                            st.onAirKbps <= 42_000 -> UllcBitrateProfile.MBPS_35
+                            st.onAirKbps <= 57_000 -> UllcBitrateProfile.MBPS_50
+                            else -> UllcBitrateProfile.MBPS_65
+                        }
+                        ui = ui.copy(
+                            codec = VideoCodecOption.ULLC,
+                            ullcProfile = nextProf,
+                            resolution = targetRes,
+                            bitrateMbps = (st.onAirKbps / 1000.0).coerceIn(10.0, 80.0),
+                            destIp = st.rxIp,
+                            destPort = st.audioPort.takeIf { it > 0 } ?: 5006,
+                            destTallyPort = st.icPort.takeIf { it > 0 } ?: 5022,
+                            senderActive = true
+                        )
+                        proState = proState.copy(
+                            codec = "ULLC",
+                            ullcAutoTally = st.autoTally,
+                            resolution = if (targetRes == ResolutionPreset.HD_720) "720p" else "1080p",
+                            fps = "60",
+                            bitrateMbps = (st.onAirKbps / 1000f).coerceIn(10f, 80f)
+                        )
+                        // Start parallel LVSP 48 kHz camera mic audio stream (video frames disabled on LvSenderHandle!)
+                        cameraStreamer.setStreamingEnabled(false)
+                        val hasMic = context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                        if (hasMic && ui.audioSource == AudioSourceOption.MIC && st.audioPort > 0) {
+                            withContext(Dispatchers.IO) {
+                                val aOk = LanVidNative.nativeStartSender(
+                                    st.rxIp, st.audioPort, st.width, st.height, 60, 80, 0, false, VideoCodecOption.ULLC.id, 128
+                                )
+                                if (aOk) micStreamer.start(null)
+                            }
+                        }
+                    }
+                } else if (!st.running && prevRunning) {
+                    prevRunning = false
+                    lastHandledRev = st.sessionRev
+                    cameraStreamer.ullcLiveTxActive = false
+                    ullcControlledByUi = false
+                    runCatching { if (wifiLowLatLock?.isHeld == true) wifiLowLatLock?.release() }
+                    wifiLowLatLock = null
+                    if (ui.codec == VideoCodecOption.ULLC && ui.senderActive) {
+                        ui = ui.copy(senderActive = false, statusMessage = "Потік ULLC завершено • Режим очікування")
+                        withContext(Dispatchers.IO) {
+                            micStreamer.stop()
+                            LanVidNative.nativeStopSender()
+                        }
+                    }
+                }
+                delay(250L)
+            }
+        }
+        onDispose {
+            syncJob.cancel()
+            runCatching { if (wifiLowLatLock?.isHeld == true) wifiLowLatLock?.release() }
+        }
+    }
+
+    // Restart live Camera2 viewfinder whenever lens, resolution, fps, ULLC mode, surface, orientation, or resume changes
+    val effectiveUllcCamMode = ullcLiveState.running && ullcControlledByUi
     LaunchedEffect(
         isAppResumed,
         hasCameraPermission,
@@ -967,31 +1143,40 @@ fun BroadcastScreen(
         ui.source,
         ui.resolution,
         proState.fps,
+        effectiveUllcCamMode,
         displayRotation,
         cameraPreviewSurface
     ) {
         val surface = cameraPreviewSurface
+        val legacyCliOwned = cameraStreamer.ullcLiveTxActive && !ullcControlledByUi
         if (isAppResumed &&
-            !cameraStreamer.ullcLiveTxActive &&
+            !legacyCliOwned &&
             ui.mode == BroadcastMode.SENDER &&
             ui.source != CaptureSource.SCREEN &&
             hasCameraPermission &&
             surface != null &&
             surface.isValid
         ) {
+            val reqW = if (effectiveUllcCamMode) 1920 else ui.resolution.width
+            val reqH = if (effectiveUllcCamMode) 1080 else ui.resolution.height
+            val reqFps = if (effectiveUllcCamMode || ui.codec == VideoCodecOption.ULLC) 60 else (proState.fps.toIntOrNull() ?: 60)
+            val pushLegacyYuv = ui.senderActive && !effectiveUllcCamMode && ui.codec != VideoCodecOption.ULLC
             cameraStreamer.start(
-                width = ui.resolution.width,
-                height = ui.resolution.height,
+                width = reqW,
+                height = reqH,
                 frontFacing = ui.source == CaptureSource.FRONT_CAM,
-                targetFps = proState.fps.toIntOrNull() ?: 60,
+                targetFps = reqFps,
                 displayRotation = displayRotation,
                 previewSurface = surface,
-                streamEnabled = ui.senderActive,
+                streamEnabled = pushLegacyYuv,
                 onPreviewConfigured = { bW, bH, oW, oH, _ ->
                     camBufW = bW
                     camBufH = bH
                     camOrientedW = oW
                     camOrientedH = oH
+                    if (effectiveUllcCamMode) {
+                        LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
+                    }
                     cameraSurfaceTexture?.setDefaultBufferSize(bW, bH)
                     cameraTextureView?.post {
                         val tv = cameraTextureView ?: return@post
@@ -1011,7 +1196,7 @@ fun BroadcastScreen(
             ) { err ->
                 ui = ui.copy(statusMessage = err)
             }
-        } else if (!cameraStreamer.ullcLiveTxActive) {
+        } else if (!legacyCliOwned) {
             cameraStreamer.stop()
         }
     }
@@ -1108,12 +1293,18 @@ fun BroadcastScreen(
             // Watchdog: "live" but the encoder has produced nothing for 4 s -> tell the operator
             // instead of showing a green ON AIR badge while nothing leaves the phone.
             if (liveNow && ui.mode == BroadcastMode.SENDER && ui.senderActive && !noFramesWarned &&
+                ui.codec != VideoCodecOption.ULLC &&
                 txS.running && txS.framesSent == 0L && System.currentTimeMillis() - liveStartMs > 4000L) {
                 noFramesWarned = true
                 ui = ui.copy(statusMessage = "Кадри не надсилаються: енкодер не видає відео. Спробуйте інший кодек або роздільність")
             }
             if (liveNow) {
-                val instMbps = if (ui.mode == BroadcastMode.SENDER) txStats.mbps else rxStats.mbps
+                val instMbps = when {
+                    ui.mode == BroadcastMode.SENDER && ui.codec == VideoCodecOption.ULLC && ullcLiveState.running ->
+                        ullcLiveState.instMbps
+                    ui.mode == BroadcastMode.SENDER -> txStats.mbps
+                    else -> rxStats.mbps
+                }
                 val hist = (traffic.historyMbps + instMbps.toFloat()).takeLast(30)
                 traffic = traffic.copy(
                     live = true,
@@ -1199,18 +1390,23 @@ fun BroadcastScreen(
 
     fun stopVideoStream() {
         cameraStreamer.setStreamingEnabled(false)
+        cameraStreamer.ullcLiveTxActive = false
+        ullcControlledByUi = false
         ui = ui.copy(senderActive = false)
         scope.launch(Dispatchers.IO) {
             micStreamer.stop()
             if (ScreenCaptureService.isRunning) {
                 context.stopService(Intent(context, ScreenCaptureService::class.java))
             }
+            LanVidNative.nativeUllcTxStop()
             LanVidNative.nativeStopSender()
         }
     }
 
     fun stopAll() {
         cameraStreamer.setStreamingEnabled(false)
+        cameraStreamer.ullcLiveTxActive = false
+        ullcControlledByUi = false
         ui = ui.copy(senderActive = false, receiverActive = false)
         proState = proState.copy(intercomActive = false, pttHeld = false, latchTalk = false)
         scope.launch(Dispatchers.IO) {
@@ -1218,6 +1414,7 @@ fun BroadcastScreen(
             if (ScreenCaptureService.isRunning) {
                 context.stopService(Intent(context, ScreenCaptureService::class.java))
             }
+            LanVidNative.nativeUllcTxStop()
             LanVidNative.nativeStopSender()
             LanVidNative.nativeStopReceiver()
             LanVidNative.nativeTallyDisconnect()
@@ -1259,43 +1456,89 @@ fun BroadcastScreen(
                     projectionLauncher.launch(mpm.createScreenCaptureIntent())
                 } else {
                     isTogglingLive = true
-                    val encW = cameraStreamer.outputWidth.takeIf { it > 0 } ?: ui.resolution.width
-                    val encH = cameraStreamer.outputHeight.takeIf { it > 0 } ?: ui.resolution.height
+                    val encW = if (ui.codec == VideoCodecOption.ULLC) {
+                        if (ui.resolution == ResolutionPreset.HD_720) 1280 else 1920
+                    } else {
+                        cameraStreamer.outputWidth.takeIf { it > 0 } ?: ui.resolution.width
+                    }
+                    val encH = if (ui.codec == VideoCodecOption.ULLC) {
+                        if (ui.resolution == ResolutionPreset.HD_720) 720 else 1080
+                    } else {
+                        cameraStreamer.outputHeight.takeIf { it > 0 } ?: ui.resolution.height
+                    }
                     val snap = ui
                     scope.launch {
-                        val ok = withContext(Dispatchers.IO) {
-                            val started = LanVidNative.nativeStartSender(
-                                targetIp,
-                                targetPort,
-                                encW,
-                                encH,
-                                proState.fps.toIntOrNull() ?: 60,
-                                snap.quality,
-                                snap.fecGroup,
-                                snap.adaptive,
-                                snap.codec.id,
-                                (snap.bitrateMbps * 1000).toInt()
-                            )
-                            if (started) {
-                                applyExtraDestinationsToNative(snap.extraVideoDestinations, targetIp, targetPort)
+                        if (snap.codec == VideoCodecOption.ULLC) {
+                            val ullcPort = if (targetPort in 51220..51235) targetPort else 51220
+                            val ok = withContext(Dispatchers.IO) {
+                                val uOk = LanVidNative.nativeUllcTxStartEx(
+                                    dstIp = targetIp,
+                                    dstPort = ullcPort,
+                                    streamId = ullcStreamId,
+                                    width = encW,
+                                    height = encH,
+                                    onAirKbps = snap.ullcProfile.onAirKbps,
+                                    previewKbps = snap.ullcProfile.previewKbps,
+                                    autoTallyBitrate = snap.ullcProfile.autoTally,
+                                    initialTallyOnAir = true,
+                                    enableWarmStandby = true
+                                )
+                                if (uOk && snap.audioSource == AudioSourceOption.MIC &&
+                                    context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                    val audPort = if (targetPort in 51220..51235) 5006 else targetPort
+                                    if (LanVidNative.nativeStartSender(targetIp, audPort, encW, encH, 60, 80, 0, false, VideoCodecOption.ULLC.id, 128)) {
+                                        micStreamer.start(null)
+                                    }
+                                }
+                                uOk
                             }
-                            started
-                        }
-                        if (ok) {
-                            cameraStreamer.setStreamingEnabled(true)
-                            if (snap.audioSource == AudioSourceOption.MIC) {
-                                withContext(Dispatchers.IO) { micStreamer.start(null) }
+                            if (ok) {
+                                ullcControlledByUi = true
+                                cameraStreamer.ullcLiveTxActive = true
+                                cameraStreamer.setStreamingEnabled(false)
+                                ui = ui.copy(
+                                    senderActive = true,
+                                    statusMessage = "ULLC v12.2 → $targetIp:$ullcPort (${encW}×${encH}@60)"
+                                )
+                            } else {
+                                ui = ui.copy(statusMessage = "Не вдалося запустити ULLC v12.2 на $targetIp:$ullcPort")
                             }
-                            val extraSuffix = if (snap.activeVideoReceiverCount > 1) " (+${snap.activeVideoReceiverCount - 1})" else ""
-                            val lbl = if (targetName.isNotBlank()) "$targetName ($targetIp:$targetPort)$extraSuffix" else "$targetIp:$targetPort$extraSuffix"
-                            ui = ui.copy(
-                                senderActive = true,
-                                statusMessage = "В ЕФІРІ → $lbl · ${encW}×${encH}"
-                            )
+                            isTogglingLive = false
                         } else {
-                            ui = ui.copy(statusMessage = "Не вдалося запустити передачу на $targetIp:$targetPort")
+                            val ok = withContext(Dispatchers.IO) {
+                                val started = LanVidNative.nativeStartSender(
+                                    targetIp,
+                                    targetPort,
+                                    encW,
+                                    encH,
+                                    proState.fps.toIntOrNull() ?: 60,
+                                    snap.quality,
+                                    snap.fecGroup,
+                                    snap.adaptive,
+                                    snap.codec.id,
+                                    (snap.bitrateMbps * 1000).toInt()
+                                )
+                                if (started) {
+                                    applyExtraDestinationsToNative(snap.extraVideoDestinations, targetIp, targetPort)
+                                }
+                                started
+                            }
+                            if (ok) {
+                                cameraStreamer.setStreamingEnabled(true)
+                                if (snap.audioSource == AudioSourceOption.MIC) {
+                                    withContext(Dispatchers.IO) { micStreamer.start(null) }
+                                }
+                                val extraSuffix = if (snap.activeVideoReceiverCount > 1) " (+${snap.activeVideoReceiverCount - 1})" else ""
+                                val lbl = if (targetName.isNotBlank()) "$targetName ($targetIp:$targetPort)$extraSuffix" else "$targetIp:$targetPort$extraSuffix"
+                                ui = ui.copy(
+                                    senderActive = true,
+                                    statusMessage = "В ЕФІРІ → $lbl · ${encW}×${encH}"
+                                )
+                            } else {
+                                ui = ui.copy(statusMessage = "Не вдалося запустити передачу на $targetIp:$targetPort")
+                            }
+                            isTogglingLive = false
                         }
-                        isTogglingLive = false
                     }
                 }
             } else {
@@ -1333,6 +1576,10 @@ fun BroadcastScreen(
     }
 
     val tally = when {
+        ui.mode == BroadcastMode.SENDER && ui.codec == VideoCodecOption.ULLC && ullcLiveState.running -> {
+            if (ullcLiveState.tallyOnAir != 0 || proState.tally == TallyStatus.PROGRAM) TallyVisual.PROGRAM
+            else TallyVisual.PREVIEW
+        }
         ui.mode == BroadcastMode.SENDER && (ui.senderActive || proState.intercomActive) -> when (proState.tally) {
             TallyStatus.PROGRAM -> TallyVisual.PROGRAM
             TallyStatus.PREVIEW -> TallyVisual.PREVIEW
@@ -1648,7 +1895,7 @@ fun BroadcastScreen(
                         )
                     }
 
-                    // AE/AF Lock pill + Touch Gesture Toast
+                    // Gate M5.2 Minimalist Rounded ULLC Pill + AE/AF Lock + Touch Gesture Toast
                     Column(
                         Modifier
                             .align(Alignment.TopCenter)
@@ -1656,6 +1903,26 @@ fun BroadcastScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
+                        if (ui.mode == BroadcastMode.SENDER && ui.codec == VideoCodecOption.ULLC) {
+                            val effectiveTallyStatus = when (tally) {
+                                TallyVisual.PROGRAM -> TallyStatus.PROGRAM
+                                TallyVisual.PREVIEW -> TallyStatus.PREVIEW
+                                TallyVisual.OFF -> TallyStatus.STANDBY
+                            }
+                            UllcMinimalStatusPill(
+                                ullc = ullcLiveState,
+                                tally = effectiveTallyStatus,
+                                resolutionLabel = ui.resolution.label,
+                                configuredMbps = ui.ullcProfile.onAirMbps,
+                                tempC = batteryTempC,
+                                onSwitchToHevc = {
+                                    stopVideoStream()
+                                    ui = ui.copy(codec = VideoCodecOption.H265, bitrateMbps = 25.0)
+                                    proState = proState.copy(codec = "HEVC", bitrateMbps = 25f)
+                                    postTouchToast("Перемкнено на апаратний HEVC")
+                                }
+                            )
+                        }
                         if (proState.aeAfLocked) {
                             StudioPill("🔒 AE / AF LOCK", true) {
                                 proState = proState.copy(aeAfLocked = false)
@@ -1728,22 +1995,47 @@ fun BroadcastScreen(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                listOf(1.0f, 2.0f, 3.0f).forEach { z ->
-                                    val active = abs(proState.zoomRatio - z) < 0.25f
+                                listOf("0.5×" to 0.5f, "1×" to 1.0f, "5×" to 5.0f).forEach { (lbl, z) ->
+                                    val active = ui.source == CaptureSource.BACK_CAM && abs(proState.zoomRatio - z) < 0.22f
                                     Text(
-                                        "${z.toInt()}×",
+                                        lbl,
                                         style = Bm.mono(11.sp, if (active) FontWeight.Bold else FontWeight.Medium),
                                         color = if (active) Studio.accent else Studio.text2,
                                         modifier = Modifier
                                             .background(if (active) Studio.accentSoft else Color.Transparent, RoundedCornerShape(999.dp))
                                             .clickableNoRipple {
-                                                proState = proState.copy(zoomRatio = z)
+                                                val wasFront = (ui.source == CaptureSource.FRONT_CAM)
+                                                proState = proState.copy(lens = lbl.replace("×", "x"), zoomRatio = z)
                                                 cameraStreamer.setZoomRatio(z)
-                                                postTouchToast("Зум ${"%.1f".format(z)}×")
+                                                if (wasFront) {
+                                                    ui = ui.copy(source = CaptureSource.BACK_CAM)
+                                                } else if (ullcLiveState.running) {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
+                                                    }
+                                                }
+                                                postTouchToast("Лінза $lbl")
                                             }
                                             .padding(horizontal = 8.dp, vertical = 3.dp)
                                     )
                                 }
+                                val frontActive = (ui.source == CaptureSource.FRONT_CAM)
+                                Text(
+                                    "Front",
+                                    style = Bm.mono(11.sp, if (frontActive) FontWeight.Bold else FontWeight.Medium),
+                                    color = if (frontActive) Studio.accent else Studio.text2,
+                                    modifier = Modifier
+                                        .background(if (frontActive) Studio.accentSoft else Color.Transparent, RoundedCornerShape(999.dp))
+                                        .clickableNoRipple {
+                                            proState = proState.copy(lens = "Front", zoomRatio = 1.0f)
+                                            cameraStreamer.setZoomRatio(1.0f)
+                                            if (!frontActive) {
+                                                ui = ui.copy(source = CaptureSource.FRONT_CAM)
+                                            }
+                                            postTouchToast("Фронтальна камера")
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
                             }
                         }
                     }
@@ -1760,6 +2052,10 @@ fun BroadcastScreen(
                                     if (ui.source != nextSource) {
                                         nextUi = ui.copy(source = nextSource)
                                         ui = nextUi
+                                    } else if (ullcLiveState.running) {
+                                        scope.launch(Dispatchers.IO) {
+                                            LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
+                                        }
                                     }
                                     pushLocalConfigSync(nextUi, next)
                                 }
@@ -1823,19 +2119,40 @@ fun BroadcastScreen(
                                     else -> ResolutionPreset.HD_720
                                 }
                                 val nextCodec = when (next.codec) {
-                                    "H.265" -> VideoCodecOption.H265
+                                    "ULLC" -> VideoCodecOption.ULLC
+                                    "HEVC", "H.265" -> VideoCodecOption.H265
                                     "H.264" -> VideoCodecOption.H264
+                                    "SRT" -> VideoCodecOption.SRT
+                                    "NDI" -> VideoCodecOption.NDI
                                     else -> VideoCodecOption.DCT
+                                }
+                                val nextProf = when {
+                                    next.ullcAutoTally -> UllcBitrateProfile.AUTO_TALLY
+                                    next.bitrateMbps.toInt() <= 28 -> UllcBitrateProfile.MBPS_25
+                                    next.bitrateMbps.toInt() <= 42 -> UllcBitrateProfile.MBPS_35
+                                    next.bitrateMbps.toInt() <= 57 -> UllcBitrateProfile.MBPS_50
+                                    else -> UllcBitrateProfile.MBPS_65
                                 }
                                 val nextMbps = next.bitrateMbps.toDouble().coerceIn(1.0, 150.0)
                                 val nextUi = ui.copy(
                                     resolution = nextRes,
                                     codec = nextCodec,
+                                    ullcProfile = nextProf,
                                     bitrateMbps = nextMbps
                                 )
                                 ui = nextUi
                                 pushLocalConfigSync(nextUi, next)
-                                if (nextUi.senderActive) {
+                                if (nextCodec == VideoCodecOption.ULLC && ullcLiveState.running) {
+                                    scope.launch(Dispatchers.IO) {
+                                        LanVidNative.nativeUllcTxReconfigure(
+                                            nextProf.onAirKbps,
+                                            nextProf.previewKbps,
+                                            nextProf.autoTally,
+                                            if (nextRes == ResolutionPreset.HD_720) 1280 else 1920,
+                                            if (nextRes == ResolutionPreset.HD_720) 720 else 1080
+                                        )
+                                    }
+                                } else if (nextUi.senderActive) {
                                     // Zero-disconnect live encoder update on the exact same UDP socket!
                                     val codecChanged = (nextCodec != prevUi.codec)
                                     val fpsChanged = (next.fps != prevFps)
@@ -1928,16 +2245,31 @@ fun BroadcastScreen(
                                             ResolutionPreset.HD_720 -> "720p"
                                         },
                                         codec = when (next.codec) {
-                                            VideoCodecOption.H265 -> "H.265"
+                                            VideoCodecOption.ULLC -> "ULLC"
+                                            VideoCodecOption.H265 -> "HEVC"
                                             VideoCodecOption.H264 -> "H.264"
+                                            VideoCodecOption.SRT -> "SRT"
+                                            VideoCodecOption.NDI -> "NDI"
                                             VideoCodecOption.DCT -> "DCT"
                                         },
+                                        ullcAutoTally = next.ullcProfile.autoTally,
                                         bitrateMbps = next.bitrateMbps.toFloat()
                                     )
                                     proState = syncedPro
                                     pushLocalConfigSync(next, syncedPro)
                                 }
-                                if (next.senderActive) {
+                                if (next.codec == VideoCodecOption.ULLC && ullcLiveState.running &&
+                                    (next.ullcProfile != prevUi.ullcProfile || next.resolution != prevUi.resolution)) {
+                                    scope.launch(Dispatchers.IO) {
+                                        LanVidNative.nativeUllcTxReconfigure(
+                                            next.ullcProfile.onAirKbps,
+                                            next.ullcProfile.previewKbps,
+                                            next.ullcProfile.autoTally,
+                                            if (next.resolution == ResolutionPreset.HD_720) 1280 else 1920,
+                                            if (next.resolution == ResolutionPreset.HD_720) 720 else 1080
+                                        )
+                                    }
+                                } else if (next.senderActive && next.codec != VideoCodecOption.ULLC) {
                                     val fpsVal = proState.fps.toIntOrNull() ?: 60
                                     val fecChanged = (next.fecGroup != prevUi.fecGroup)
                                     val aimdChanged = (next.adaptive != prevUi.adaptive)

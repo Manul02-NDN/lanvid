@@ -1,0 +1,231 @@
+#include "mini_test.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+#include "lanvid/lanvid_sdk.h"
+#include "net/ullc_lvsp_control.hpp"
+
+TEST(ullc_lvsp_stream_id_and_mdns_txt_parser) {
+    const uint16_t sid1 = lv_ullc_stream_id_from_uuid("9f4a8b12-40c1-4e77-92d0-pixel8pro001");
+    const uint16_t sid2 = lv_ullc_stream_id_from_uuid("9f4a8b12-40c1-4e77-92d0-pixel8pro001");
+    const uint16_t sid3 = lv_ullc_stream_id_from_uuid("3a71c904-88b2-41f0-a511-galaxys21002");
+    CHECK(sid1 >= 1u);
+    CHECK(sid1 == sid2);
+    CHECK(sid1 != sid3);
+    CHECK(lv_ullc_stream_id_from_uuid("") >= 1u);
+
+    // Synthesize RFC 6762/6763 DNS-SD response for `Cam1._lanvid._tcp.local.` with TXT + SRV + A
+    std::vector<uint8_t> pkt = {
+        0x00, 0x00, 0x84, 0x00, // Standard mDNS authoritative response
+        0x00, 0x00, 0x00, 0x03, // ANCOUNT = 3 (TXT + SRV + A)
+        0x00, 0x00, 0x00, 0x00
+    };
+    auto append_name = [&](const std::vector<std::string>& labels) {
+        for (const auto& l : labels) {
+            pkt.push_back(static_cast<uint8_t>(l.size()));
+            pkt.insert(pkt.end(), l.begin(), l.end());
+        }
+        pkt.push_back(0u);
+    };
+    auto append_u16_be = [&](uint16_t v) {
+        pkt.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        pkt.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+    auto append_u32_be = [&](uint32_t v) {
+        pkt.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+        pkt.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+        pkt.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        pkt.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+
+    // RR 1: TXT
+    append_name({"Cam1", "_lanvid", "_tcp", "local"});
+    append_u16_be(16u); // TXT
+    append_u16_be(1u);
+    append_u32_be(120u);
+    const std::vector<std::string> kvs = {
+        "uuid=9f4a8b12-40c1-4e77-92d0-pixel8pro001",
+        "name=Pixel 8 Pro",
+        "codecs=ullc12.2,hevc,h264",
+        "lvsp=5029"
+    };
+    std::vector<uint8_t> txt_rdata;
+    for (const auto& kv : kvs) {
+        txt_rdata.push_back(static_cast<uint8_t>(kv.size()));
+        txt_rdata.insert(txt_rdata.end(), kv.begin(), kv.end());
+    }
+    append_u16_be(static_cast<uint16_t>(txt_rdata.size()));
+    pkt.insert(pkt.end(), txt_rdata.begin(), txt_rdata.end());
+
+    // RR 2: SRV
+    append_name({"Cam1", "_lanvid", "_tcp", "local"});
+    append_u16_be(33u); // SRV
+    append_u16_be(1u);
+    append_u32_be(120u);
+    append_u16_be(6u + 12u);
+    append_u16_be(0u);
+    append_u16_be(0u);
+    append_u16_be(5029u);
+    append_name({"cam1", "local"}); // 1+4 + 1+5 + 1 = 12 bytes
+
+    // RR 3: A (10.20.30.40)
+    append_name({"cam1", "local"});
+    append_u16_be(1u); // A
+    append_u16_be(1u);
+    append_u32_be(120u);
+    append_u16_be(4u);
+    pkt.insert(pkt.end(), {10u, 20u, 30u, 40u});
+
+    LV_DiscoveredCamera cam{};
+    REQUIRE(lv::parse_mdns_lanvid_response(pkt.data(), pkt.size(), "127.0.0.1", cam));
+    CHECK(std::strcmp(cam.uuid, "9f4a8b12-40c1-4e77-92d0-pixel8pro001") == 0);
+    CHECK(std::strcmp(cam.name, "Pixel 8 Pro") == 0);
+    CHECK(std::strcmp(cam.ip, "10.20.30.40") == 0);
+    CHECK(cam.lvsp_port == 5029u);
+    CHECK(cam.supports_ullc == 1u);
+    CHECK(cam.stream_id == sid1);
+}
+
+TEST(ullc_lvsp_tcp_start_reconfig_epoch_stop_and_discovery) {
+    struct CamCtx {
+        std::atomic<int>      starts{0};
+        std::atomic<int>      reconfigs{0};
+        std::atomic<int>      stops{0};
+        std::atomic<uint32_t> last_kbps{0};
+        std::atomic<uint32_t> last_w{0};
+        std::string           got_rx_ip;
+    } ctx;
+
+    LvUllcCamServerHandle* srv = lv_ullc_cam_server_create(
+        "9f4a8b12-40c1-4e77-92d0-pixel8pro001",
+        "Pixel 8 Pro Test",
+        "ullc12.2,hevc,h264",
+        5035u);
+    REQUIRE(srv != nullptr);
+    const uint16_t cam_port = lv_ullc_cam_server_port(srv);
+    CHECK(cam_port >= 5035u);
+
+    lv_ullc_cam_server_set_callbacks(
+        srv,
+        [](const LV_UllcStartCmd* cmd, LV_UllcStartAck* out_ack, void* ud) -> int {
+            auto* c = static_cast<CamCtx*>(ud);
+            c->got_rx_ip = cmd->rx_ipv4;
+            c->last_kbps.store(cmd->on_air_kbps);
+            c->last_w.store(cmd->width);
+            c->starts.fetch_add(1);
+            out_ack->canonical_ctrl_port = 54321u;
+            out_ack->epoch_id            = 1u;
+            out_ack->sensor_fps_x10      = 600u;
+            out_ack->t_hal_p50_us        = 42860u;
+            return 0;
+        },
+        [](const LV_UllcReconfigCmd* cmd, void* ud) {
+            auto* c = static_cast<CamCtx*>(ud);
+            c->last_kbps.store(cmd->on_air_kbps);
+            c->last_w.store(cmd->width);
+            c->reconfigs.fetch_add(1);
+        },
+        [](const LV_UllcStopCmd*, void* ud) {
+            auto* c = static_cast<CamCtx*>(ud);
+            c->stops.fetch_add(1);
+        },
+        &ctx);
+
+    // 1) Discovery & manual IP query
+    LV_DiscoveredCamera qcam{};
+    REQUIRE(lv_camera_query_ip("127.0.0.1", cam_port, &qcam, 500) == LV_OK);
+    CHECK(std::strcmp(qcam.name, "Pixel 8 Pro Test") == 0);
+    CHECK(qcam.supports_ullc == 1u);
+
+    LV_DiscoveredCamera dcams[8]{};
+    const int dcnt = lv_camera_discover(120, dcams, 8);
+    CHECK(dcnt >= 1);
+
+    // 2) Multi-NIC safe getsockname() TCP connect + LVSP_ULLC_START
+    LvUllcPcClientHandle* cli = lv_ullc_pc_client_create();
+    REQUIRE(cli != nullptr);
+    char routed_ip[48]{};
+    REQUIRE(lv_ullc_pc_client_connect_and_get_routed_ip(cli, "127.0.0.1", cam_port, routed_ip, sizeof(routed_ip), 500) == LV_OK);
+    CHECK(std::strcmp(routed_ip, "127.0.0.1") == 0);
+
+    LV_UllcStartCmd scmd{};
+    scmd.stream_id          = qcam.stream_id;
+    scmd.rx_udp_port        = 51220u;
+    scmd.rx_audio_port      = 5006u;
+    scmd.rx_intercom_port   = 5022u;
+    scmd.width              = 1920u;
+    scmd.height             = 1080u;
+    scmd.fps                = 60u;
+    scmd.on_air_kbps        = 35000u;
+    scmd.preview_kbps       = 12000u;
+    scmd.initial_tally      = 2u;
+    scmd.auto_tally_bitrate = 1u;
+
+    LV_UllcStartAck ack{};
+    REQUIRE(lv_ullc_pc_client_send_start(cli, &scmd, &ack, 500) == LV_OK);
+    CHECK(ack.canonical_ctrl_port == 54321u);
+    CHECK(ack.t_hal_p50_us == 42860u);
+    CHECK(ctx.starts.load() == 1);
+    CHECK(ctx.got_rx_ip == "127.0.0.1");
+
+    // 3) Hot LVSP_ULLC_RECONFIG (switch 1080p -> 720p @ 50 Mbps)
+    LV_UllcReconfigCmd rcmd{};
+    rcmd.stream_id          = qcam.stream_id;
+    rcmd.auto_tally_bitrate = 1u;
+    rcmd.on_air_kbps        = 50000u;
+    rcmd.preview_kbps       = 12000u;
+    rcmd.width              = 1280u;
+    rcmd.height             = 720u;
+    rcmd.fps                = 60u;
+    REQUIRE(lv_ullc_pc_client_send_reconfig(cli, &rcmd) == LV_OK);
+    for (int w = 0; w < 40 && ctx.reconfigs.load() == 0; ++w) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(ctx.reconfigs.load() == 1);
+    CHECK(ctx.last_w.load() == 1280u);
+    CHECK(ctx.last_kbps.load() == 50000u);
+
+    // 4) Camera -> PC LVSP_ULLC_EPOCH_INFO (lens switch + tx_frames_sent firewall telemetry)
+    LV_UllcEpochInfo ep{};
+    ep.stream_id      = qcam.stream_id;
+    ep.epoch_id       = 2u;
+    ep.thermal_level  = 3u;
+    ep.width          = 1280u;
+    ep.height         = 720u;
+    ep.fx_q4          = 1400u * 16u;
+    ep.fy_q4          = 1400u * 16u;
+    ep.sensor_fps_x10 = 600u;
+    ep.t_hal_p50_us   = 42500u;
+    ep.tx_frames_sent = 128ull;
+    CHECK(lv_ullc_cam_server_broadcast_epoch_info(srv, &ep) >= 1);
+
+    LV_UllcEpochInfo rx_ep{};
+    bool got_ep = false;
+    for (int w = 0; w < 40; ++w) {
+        if (lv_ullc_pc_client_poll_epoch_info(cli, &rx_ep) > 0) {
+            got_ep = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(got_ep);
+    CHECK(rx_ep.epoch_id == 2u);
+    CHECK(rx_ep.thermal_level == 3u);
+    CHECK(rx_ep.tx_frames_sent == 128ull);
+
+    lv_ullc_pc_client_destroy(cli);
+
+    // 5) Stateless last-consumer LVSP_ULLC_STOP (works even after Primary failover!)
+    LV_UllcStopCmd stop_cmd{qcam.stream_id, 0u};
+    REQUIRE(lv_ullc_pc_client_send_stop_direct("127.0.0.1", cam_port, &stop_cmd, 500) == LV_OK);
+    for (int w = 0; w < 40 && ctx.stops.load() == 0; ++w) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(ctx.stops.load() == 1);
+
+    lv_ullc_cam_server_destroy(srv);
+}

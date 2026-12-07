@@ -60,6 +60,39 @@ data class ReceiverStats(
     val audioBufMs: Double = 0.0
 )
 
+data class UllcLiveState(
+    val running: Boolean = false,
+    val remoteControlled: Boolean = false,
+    val sessionRev: Long = 0L,
+    val rxIp: String = "",
+    val rxPort: Int = 51220,
+    val audioPort: Int = 5006,
+    val icPort: Int = 5022,
+    val width: Int = 1920,
+    val height: Int = 1080,
+    val onAirKbps: Int = 35000,
+    val previewKbps: Int = 12000,
+    val autoTally: Boolean = true,
+    val tallyOnAir: Int = 0,
+    val instMbps: Double = 0.0,
+    val avgMbps: Double = 0.0,
+    val targetKbps: Int = 35000,
+    val encMs: Double = 0.0,
+    val gpuMs: Double = 0.0,
+    val ransMs: Double = 0.0,
+    val rttMs: Double = 0.0,
+    val tHalP50Ms: Double = 0.0,
+    val tHalP95Ms: Double = 0.0,
+    val sensorFps: Double = 60.0,
+    val gpuName: String = "",
+    val gpuFreqMhz: Double = 0.0,
+    val cleanSlots: Int = 5,
+    val epochId: Int = 1,
+    val thermalStatus: Int = 0,
+    val warmStandby: Boolean = false,
+    val framesEncoded: Long = 0L
+)
+
 object LanVidNative {
     init {
         System.loadLibrary("lanvid_core")
@@ -121,7 +154,16 @@ object LanVidNative {
         channels: Int
     ): Boolean
 
-    // Gate M5.4 ULLC v12.2 Live Android Vulkan + 3T rANS4 + EW-RLC Transmitter
+    // Gate M5.2 Production ULLC v12.2 LVSP Server & Live Transmitter
+    @JvmStatic external fun nativeUllcStreamIdFromUuid(uuid: String): Int
+    @JvmStatic external fun nativeUllcCamServerStart(
+        uuid: String,
+        name: String,
+        codecsCsv: String,
+        preferredPort: Int
+    ): Int
+    @JvmStatic external fun nativeUllcCamServerStop()
+
     @JvmStatic external fun nativeUllcTxStart(
         dstIp: String,
         dstPort: Int,
@@ -131,7 +173,32 @@ object LanVidNative {
         auditHash: Boolean
     ): Boolean
 
+    @JvmStatic external fun nativeUllcTxStartEx(
+        dstIp: String,
+        dstPort: Int,
+        streamId: Int,
+        width: Int,
+        height: Int,
+        onAirKbps: Int,
+        previewKbps: Int,
+        autoTallyBitrate: Boolean,
+        initialTallyOnAir: Boolean,
+        enableWarmStandby: Boolean
+    ): Boolean
+
     @JvmStatic external fun nativeUllcTxStop()
+
+    @JvmStatic external fun nativeUllcTxReconfigure(
+        onAirKbps: Int,
+        previewKbps: Int,
+        autoTallyBitrate: Boolean,
+        width: Int,
+        height: Int
+    ): Int
+
+    @JvmStatic external fun nativeUllcTxBumpEpoch(fxPx: Float, fyPx: Float): Int
+
+    @JvmStatic external fun nativeUllcTxSetThermalStatus(thermalStatus: Int)
 
     @JvmStatic external fun nativeUllcTxPushYuv420(
         yBuf: ByteBuffer,
@@ -151,6 +218,8 @@ object LanVidNative {
     @JvmStatic external fun nativeUllcTxPushOis(tsNs: Long, dxPx: Float, dyPx: Float)
 
     @JvmStatic external fun nativeUllcTxGetSummary(): String
+
+    @JvmStatic external fun nativeUllcTxGetLiveJson(): String
 
     @JvmStatic external fun nativeBindHardwareBufferOes(hardwareBuffer: Any?, oesTexId: Int): Boolean
 
@@ -304,6 +373,42 @@ object LanVidNative {
             framesSent = o.optLong("frames", 0L)
         )
     }
+
+    fun ullcLiveState(): UllcLiveState = runCatching {
+        val o = JSONObject(nativeUllcTxGetLiveJson())
+        UllcLiveState(
+            running = o.optBoolean("running", false),
+            remoteControlled = o.optBoolean("remote", false),
+            sessionRev = o.optLong("rev", 0L),
+            rxIp = o.optString("rxIp", ""),
+            rxPort = o.optInt("rxPort", 51220),
+            audioPort = o.optInt("audioPort", 5006),
+            icPort = o.optInt("icPort", 5022),
+            width = o.optInt("width", 1920),
+            height = o.optInt("height", 1080),
+            onAirKbps = o.optInt("onAirKbps", 35000),
+            previewKbps = o.optInt("previewKbps", 12000),
+            autoTally = o.optBoolean("autoTally", true),
+            tallyOnAir = o.optInt("tallyOnAir", 0),
+            instMbps = o.optDouble("instMbps", 0.0),
+            avgMbps = o.optDouble("avgMbps", 0.0),
+            targetKbps = o.optInt("targetKbps", 35000),
+            encMs = o.optDouble("encMs", 0.0),
+            gpuMs = o.optDouble("gpuMs", 0.0),
+            ransMs = o.optDouble("ransMs", 0.0),
+            rttMs = o.optDouble("rttMs", 0.0),
+            tHalP50Ms = o.optDouble("tHalP50Ms", 0.0),
+            tHalP95Ms = o.optDouble("tHalP95Ms", 0.0),
+            sensorFps = o.optDouble("sensorFps", 60.0),
+            gpuName = o.optString("gpuName", ""),
+            gpuFreqMhz = o.optDouble("gpuFreqMhz", 0.0),
+            cleanSlots = o.optInt("cleanSlots", 0),
+            epochId = o.optInt("epochId", 1),
+            thermalStatus = o.optInt("thermalStatus", 0),
+            warmStandby = o.optBoolean("warmStandby", false),
+            framesEncoded = o.optLong("framesEncoded", 0L)
+        )
+    }.getOrDefault(UllcLiveState())
 
     fun receiverStats(): ReceiverStats {
         val o = JSONObject(nativeGetReceiverStatsJson())

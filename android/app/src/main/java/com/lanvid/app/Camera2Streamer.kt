@@ -161,6 +161,11 @@ class Camera2Streamer(private val context: Context) {
         private set
     @Volatile var labActivePhysicalId: String = ""
         private set
+    @Volatile var currentFxPx: Float = 1400f
+        private set
+    @Volatile var currentFyPx: Float = 1400f
+        private set
+    private var prevUllcPhysId: String = ""
 
     fun setStreamingEnabled(enabled: Boolean) {
         streamFramesEnabled = enabled
@@ -662,10 +667,8 @@ class Camera2Streamer(private val context: Context) {
                                     add(hsSurfaceLocal)
                                 } else {
                                     if (imgReader != null && imgReader.surface.isValid) add(imgReader.surface)
-                                    val aeCheck = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
-                                    val needPreviewForVendorHal = ullcLiveTxActive && aeCheck.none { it.upper >= 60 }
-                                    if ((!ullcLiveTxActive || needPreviewForVendorHal) &&
-                                        effectivePreview != null && effectivePreview.isValid) {
+                                    // Always include live operator TextureView viewfinder surface when valid!
+                                    if (effectivePreview != null && effectivePreview.isValid) {
                                         add(effectivePreview)
                                     }
                                 }
@@ -745,7 +748,7 @@ class Camera2Streamer(private val context: Context) {
                             }
                             b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF)
                             // 3) Target 60.00 fps (dt_frame = 16.67 ms) + <= 8.0 ms shutter so AE never drops to 30 fps!
-                            applyZoomToBuilder(b, chars, currentZoomRatio.coerceAtLeast(1.0f))
+                            applyZoomToBuilder(b, chars, currentZoomRatio)
                             applySavedManualControlsToBuilder(b, chars)
                             if (forceStrictRange60) {
                                 b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(60, 60))
@@ -906,6 +909,7 @@ class Camera2Streamer(private val context: Context) {
     }
 
     fun setZoomRatio(ratio: Float) {
+        currentZoomRatio = ratio
         val h = synchronized(cameraLock) { bgHandler } ?: return
         h.post {
             synchronized(cameraLock) {
@@ -915,7 +919,7 @@ class Camera2Streamer(private val context: Context) {
                 val chars = activeChars ?: return@post
                 applyZoomToBuilder(req, chars, ratio)
                 try {
-                    s.setRepeatingRequest(req.build(), null, h)
+                    s.setRepeatingRequest(req.build(), labCaptureCallback, h)
                 } catch (_: Exception) {}
             }
         }
@@ -958,7 +962,7 @@ class Camera2Streamer(private val context: Context) {
                 try {
                     s.capture(req.build(), null, h)
                     req.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
-                    s.setRepeatingRequest(req.build(), null, h)
+                    s.setRepeatingRequest(req.build(), labCaptureCallback, h)
                 } catch (_: Exception) {}
             }
         }
@@ -980,7 +984,7 @@ class Camera2Streamer(private val context: Context) {
                 req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, index)
                 try {
-                    s.setRepeatingRequest(req.build(), null, h)
+                    s.setRepeatingRequest(req.build(), labCaptureCallback, h)
                 } catch (_: Exception) {}
             }
         }
@@ -1002,7 +1006,7 @@ class Camera2Streamer(private val context: Context) {
                     val diopters = (1f - focusNormalized.coerceIn(0f, 1f)) * minFocusDist
                     req.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters)
                     try {
-                        s.setRepeatingRequest(req.build(), null, h)
+                        s.setRepeatingRequest(req.build(), labCaptureCallback, h)
                     } catch (_: Exception) {}
                 }
             }
@@ -1025,7 +1029,7 @@ class Camera2Streamer(private val context: Context) {
                 req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                 req.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
                 try {
-                    s.setRepeatingRequest(req.build(), null, h)
+                    s.setRepeatingRequest(req.build(), labCaptureCallback, h)
                 } catch (_: Exception) {}
             }
         }
@@ -1111,7 +1115,7 @@ class Camera2Streamer(private val context: Context) {
                 val chars = activeChars ?: return@post
                 applySavedManualControlsToBuilder(req, chars)
                 try {
-                    s.setRepeatingRequest(req.build(), null, h)
+                    s.setRepeatingRequest(req.build(), labCaptureCallback, h)
                 } catch (_: Exception) {}
             }
         }
@@ -1237,6 +1241,16 @@ class Camera2Streamer(private val context: Context) {
                 fy = scaleS * intr[1]
                 cx = scaleS * (intr[2] - x0)
                 cy = scaleS * (intr[3] - y0)
+                if (fx > 100f && fy > 100f) {
+                    currentFxPx = fx
+                    currentFyPx = fy
+                }
+            }
+            if (ullcLiveTxActive && labActivePhysicalId.isNotBlank() && labActivePhysicalId != prevUllcPhysId) {
+                if (prevUllcPhysId.isNotBlank()) {
+                    LanVidNative.nativeUllcTxBumpEpoch(currentFxPx, currentFyPx)
+                }
+                prevUllcPhysId = labActivePhysicalId
             }
 
             synchronized(labMetaLock) {

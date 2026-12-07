@@ -2935,6 +2935,7 @@ final class CameraEngine: NSObject, ObservableObject {
             switch cfg.codec {
             case 0: return .dct
             case 1: return .h264
+            case 3: return .ullc
             default: return .hevc
             }
         }()

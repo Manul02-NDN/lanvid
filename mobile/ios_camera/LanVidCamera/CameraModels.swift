@@ -195,25 +195,64 @@ enum CineResolution: String, CaseIterable, Identifiable, Codable {
 }
 
 enum CineCodec: String, CaseIterable, Identifiable, Codable {
+    case ullc = "ULLC v12.2 (Ultra-Low Latency)"
     case hevc = "H.265 (HEVC)"
     case h264 = "H.264 (AVC)"
-    case dct = "LanVid DCT"
+    case srt  = "SRT"
+    case ndi  = "NDI"
+    case dct  = "LanVid DCT"
     var id: String { rawValue }
 
     var shortName: String {
         switch self {
-        case .hevc: return "H.265"
+        case .ullc: return "ULLC"
+        case .hevc: return "HEVC"
         case .h264: return "H.264"
-        case .dct: return "DCT"
+        case .srt:  return "SRT"
+        case .ndi:  return "NDI"
+        case .dct:  return "DCT"
         }
     }
 
     var lvCodecValue: Int32 {
         switch self {
-        case .dct: return 0
-        case .h264: return 1
+        case .dct, .ndi: return 0
+        case .h264, .srt: return 1
         case .hevc: return 2
+        case .ullc: return 3
         }
+    }
+}
+
+enum UllcBitrateProfile: String, CaseIterable, Identifiable, Codable {
+    case autoTally = "auto_tally_35_12"
+    case mbps25    = "25m"
+    case mbps35    = "35m"
+    case mbps50    = "50m"
+    case mbps65    = "65m"
+    var id: String { rawValue }
+
+    var displayTitle: String {
+        switch self {
+        case .autoTally: return tr("Авто Tally (35 / 12 Мбіт/с)", "Auto Tally (35 / 12 Mbps)")
+        case .mbps25:    return tr("25 Мбіт/с", "25 Mbps")
+        case .mbps35:    return tr("35 Мбіт/с (Студія)", "35 Mbps (Studio)")
+        case .mbps50:    return tr("50 Мбіт/с", "50 Mbps")
+        case .mbps65:    return tr("65 Мбіт/с (Максимум)", "65 Mbps (Max)")
+        }
+    }
+
+    var onAirKbps: UInt32 {
+        switch self {
+        case .autoTally, .mbps35: return 35_000
+        case .mbps25:             return 25_000
+        case .mbps50:             return 50_000
+        case .mbps65:             return 65_000
+        }
+    }
+
+    var previewKbps: UInt32 {
+        self == .autoTally ? 12_000 : onAirKbps
     }
 }
 
@@ -371,6 +410,13 @@ struct CameraTelemetry {
     var ifbPeakDbfs: Float = -32.0
     var batteryPct: Int = 92
     var tempC: Int = 34
+    var ullcEpochId: UInt8 = 1
+    var ullcCleanSlots: Int = 5
+    var ullcHalP50Ms: Double = 36.2
+    var ullcGpuFreqMhz: Double = 850.0
+    var ullcRttMs: Double = 5.2
+    var ullcWarmStandby: Bool = false
+    var ullcThermalSevere: Bool = false
     var history: [TelemetrySample] = (0..<36).map { i in
         TelemetrySample(
             bitrateMbps: 34.5 + sin(Double(i) * 0.22) * 0.8,

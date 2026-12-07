@@ -24,6 +24,7 @@
 #include "common/image.hpp"
 #include "common/network_interfaces.hpp"
 #include "common/rt_thread.hpp"
+#include "net/ullc_lvsp_control.hpp"
 #include "net/video_discovery.hpp"
 #include "net/video_receiver.hpp"
 #include "net/video_sender.hpp"
@@ -2031,6 +2032,120 @@ int lv_multicam_clear_slot_relays(LvMultiCamHandle* mc, uint32_t slot) {
     if (!mc || slot >= mc->mgr.slot_count()) return LV_ERR_INVALID_ARG;
     mc->mgr.clear_slot_relays(slot);
     return LV_OK;
+}
+
+/* ---- Gate M5.2 LVSP ULLC v12.2 Control Channel & mDNS/NSD Camera Auto-Discovery ---- */
+struct LvUllcCamServerHandle {
+    lv::UllcCamServer srv;
+    LvUllcCamServerHandle(const char* uuid, const char* name, const char* codecs, uint16_t port)
+        : srv(uuid, name, codecs, port) {}
+};
+
+struct LvUllcPcClientHandle {
+    lv::UllcPcClient cli;
+};
+
+uint16_t lv_ullc_stream_id_from_uuid(const char* camera_uuid) {
+    return lv::fnv1a_16_nonzero_uuid(camera_uuid);
+}
+
+LvUllcCamServerHandle* lv_ullc_cam_server_create(const char* camera_uuid,
+                                                 const char* camera_name,
+                                                 const char* codecs_csv,
+                                                 uint16_t    preferred_port) {
+    auto* h = new (std::nothrow) LvUllcCamServerHandle(camera_uuid, camera_name, codecs_csv, preferred_port);
+    if (h && !h->srv.is_running()) {
+        delete h;
+        return nullptr;
+    }
+    return h;
+}
+
+void lv_ullc_cam_server_destroy(LvUllcCamServerHandle* srv) {
+    delete srv;
+}
+
+uint16_t lv_ullc_cam_server_port(LvUllcCamServerHandle* srv) {
+    return srv ? srv->srv.bound_port() : 0u;
+}
+
+void lv_ullc_cam_server_set_callbacks(LvUllcCamServerHandle*    srv,
+                                      LV_UllcOnStartCallback    on_start,
+                                      LV_UllcOnReconfigCallback on_reconfig,
+                                      LV_UllcOnStopCallback     on_stop,
+                                      void*                     user_data) {
+    if (srv) srv->srv.set_callbacks(on_start, on_reconfig, on_stop, user_data);
+}
+
+void lv_ullc_cam_server_update_state(LvUllcCamServerHandle*  srv,
+                                     uint8_t                 tally_state,
+                                     const LV_UllcEpochInfo* latest_epoch) {
+    if (srv) srv->srv.update_state(tally_state, latest_epoch);
+}
+
+int lv_ullc_cam_server_broadcast_epoch_info(LvUllcCamServerHandle*  srv,
+                                             const LV_UllcEpochInfo* info) {
+    if (!srv || !info) return LV_ERR_INVALID_ARG;
+    return srv->srv.broadcast_epoch_info(*info);
+}
+
+LvUllcPcClientHandle* lv_ullc_pc_client_create(void) {
+    return new (std::nothrow) LvUllcPcClientHandle();
+}
+
+void lv_ullc_pc_client_destroy(LvUllcPcClientHandle* cli) {
+    delete cli;
+}
+
+int lv_ullc_pc_client_connect_and_get_routed_ip(LvUllcPcClientHandle* cli,
+                                                const char*           camera_ip,
+                                                uint16_t              lvsp_port,
+                                                char*                 out_routed_local_ip,
+                                                size_t                cap,
+                                                int                   timeout_ms) {
+    if (!cli) return LV_ERR_INVALID_ARG;
+    return cli->cli.connect_and_get_routed_ip(camera_ip, lvsp_port, out_routed_local_ip, cap, timeout_ms);
+}
+
+int lv_ullc_pc_client_send_start(LvUllcPcClientHandle*  cli,
+                                 const LV_UllcStartCmd* cmd,
+                                 LV_UllcStartAck*       out_ack,
+                                 int                    timeout_ms) {
+    if (!cli || !cmd || !out_ack) return LV_ERR_INVALID_ARG;
+    return cli->cli.send_start(*cmd, *out_ack, timeout_ms);
+}
+
+int lv_ullc_pc_client_send_reconfig(LvUllcPcClientHandle*     cli,
+                                    const LV_UllcReconfigCmd* cmd) {
+    if (!cli || !cmd) return LV_ERR_INVALID_ARG;
+    return cli->cli.send_reconfig(*cmd);
+}
+
+int lv_ullc_pc_client_poll_epoch_info(LvUllcPcClientHandle* cli,
+                                      LV_UllcEpochInfo*     out_info) {
+    if (!cli || !out_info) return 0;
+    return cli->cli.poll_epoch_info(*out_info);
+}
+
+int lv_ullc_pc_client_is_connected(LvUllcPcClientHandle* cli) {
+    return (cli && cli->cli.is_connected()) ? 1 : 0;
+}
+
+int lv_ullc_pc_client_send_stop_direct(const char*           camera_ip,
+                                       uint16_t              lvsp_port,
+                                       const LV_UllcStopCmd* cmd,
+                                       int                   timeout_ms) {
+    if (!cmd) return LV_ERR_INVALID_ARG;
+    return lv::UllcPcClient::send_stop_direct(camera_ip, lvsp_port, *cmd, timeout_ms);
+}
+
+int lv_camera_discover(int timeout_ms, LV_DiscoveredCamera* out_cams, int max_cams) {
+    return lv::discover_lanvid_cameras(timeout_ms, out_cams, max_cams);
+}
+
+int lv_camera_query_ip(const char* camera_ip, uint16_t lvsp_port,
+                       LV_DiscoveredCamera* out_cam, int timeout_ms) {
+    return lv::query_lanvid_camera_ip(camera_ip, lvsp_port, out_cam, timeout_ms);
 }
 
 }  // extern "C"

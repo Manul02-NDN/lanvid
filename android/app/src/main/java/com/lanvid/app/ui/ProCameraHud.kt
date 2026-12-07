@@ -44,6 +44,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lanvid.app.StabilizationLevel
+import com.lanvid.app.UllcLiveState
 
 /** Full-screen Pro Cine Tally state received from LanVid Studio (PacketType::kTallyState). */
 enum class TallyStatus { STANDBY, PREVIEW, PROGRAM }
@@ -102,10 +103,11 @@ data class ProCameraState(
     // Encoder & Stream Drawer
     val resolution: String = "1080p",
     val fps: String = "60",
-    val codec: String = "H.265",
+    val codec: String = "ULLC",
+    val ullcAutoTally: Boolean = true,
     val tenBit: Boolean = false,
     val cbrMode: Boolean = true,
-    val bitrateMbps: Float = 20f,
+    val bitrateMbps: Float = 35f,
     val gopMode: String = "2.0s",
     val colorProfile: String = "Rec.709",
     val lutEnabled: Boolean = false,
@@ -292,8 +294,8 @@ fun ProManualDeckDrawer(
                 Text("Об'єктив і зум", color = Studio.text2, fontSize = 11.5.sp)
                 Text("${"%.1f".format(state.zoomRatio)}×", style = Bm.mono(11.5.sp), color = Studio.accent)
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("0.5x" to 0.6f, "1x" to 1.0f, "2x" to 2.0f, "3x" to 3.0f).forEach { (lbl, z) ->
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("0.5x" to 0.5f, "1x" to 1.0f, "2x" to 2.0f, "5x" to 5.0f).forEach { (lbl, z) ->
                     StudioPill(lbl, state.lens == lbl) {
                         onStateChange(state.copy(lens = lbl, zoomRatio = z))
                         onZoomRatioChange(z)
@@ -304,12 +306,12 @@ fun ProManualDeckDrawer(
                 }
             }
             Slider(
-                value = state.zoomRatio.coerceIn(1f, 8f),
+                value = state.zoomRatio.coerceIn(0.5f, 8f),
                 onValueChange = {
                     onStateChange(state.copy(zoomRatio = it))
                     onZoomRatioChange(it)
                 },
-                valueRange = 1f..8f,
+                valueRange = 0.5f..8f,
                 colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Studio.accent, inactiveTrackColor = Studio.surface3),
             )
 
@@ -404,35 +406,58 @@ fun ProEncoderDrawer(
             verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
             Text("Якість і передача", color = Studio.text, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("720p", "1080p", "4K UHD").forEach { r ->
-                    StudioPill(r, state.resolution == r) { onStateChange(state.copy(resolution = r)) }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val resOpts = if (state.codec == "ULLC") listOf("1080p", "720p") else listOf("720p", "1080p", "4K UHD")
+                resOpts.forEach { r ->
+                    StudioPill(if (state.codec == "ULLC") "${r}60" else r, state.resolution == r) {
+                        onStateChange(state.copy(resolution = r, fps = "60"))
+                    }
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("24", "30", "60").forEach { f ->
-                    StudioPill("${f}p", state.fps == f) { onStateChange(state.copy(fps = f)) }
-                }
-                Spacer(Modifier.width(4.dp))
-                listOf("H.265", "H.264", "DCT").forEach { c ->
-                    StudioPill(c, state.codec == c) { onStateChange(state.copy(codec = c)) }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("ULLC", "HEVC", "H.264", "SRT", "NDI").forEach { c ->
+                    StudioPill(if (c == "ULLC") "ULLC v12.2" else c, state.codec == c) {
+                        val safeRes = if (c == "ULLC" && state.resolution == "4K UHD") "1080p" else state.resolution
+                        onStateChange(state.copy(codec = c, resolution = safeRes, fps = if (c == "ULLC") "60" else state.fps))
+                    }
                 }
             }
             HorizontalDivider(color = Studio.border)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Бітрейт потоку", color = Studio.text2, fontSize = 12.sp)
-                Text("${state.bitrateMbps.toInt()} Мбіт/с", style = Bm.mono(12.sp), color = Studio.text)
-            }
-            Slider(
-                value = state.bitrateMbps,
-                onValueChange = { onStateChange(state.copy(bitrateMbps = it)) },
-                valueRange = 5f..150f,
-                colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Studio.accent, inactiveTrackColor = Studio.surface3),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                StudioPill("Wi-Fi 15M", state.bitrateMbps.toInt() == 15) { onStateChange(state.copy(bitrateMbps = 15f)) }
-                StudioPill("Студія 35M", state.bitrateMbps.toInt() == 35) { onStateChange(state.copy(bitrateMbps = 35f)) }
-                StudioPill("Майстер 80M", state.bitrateMbps.toInt() == 80) { onStateChange(state.copy(bitrateMbps = 80f)) }
+            if (state.codec == "ULLC") {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Профіль ULLC v12.2", color = Studio.text2, fontSize = 12.sp)
+                    Text(
+                        if (state.ullcAutoTally) "Авто 35 / 12M" else "${state.bitrateMbps.toInt()} Мбіт/с",
+                        style = Bm.mono(12.sp),
+                        color = Studio.accent
+                    )
+                }
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StudioPill("Авто (35/12M)", state.ullcAutoTally) {
+                        onStateChange(state.copy(ullcAutoTally = true, bitrateMbps = 35f))
+                    }
+                    listOf(25, 35, 50, 65).forEach { mb ->
+                        StudioPill("${mb}M", !state.ullcAutoTally && state.bitrateMbps.toInt() == mb) {
+                            onStateChange(state.copy(ullcAutoTally = false, bitrateMbps = mb.toFloat()))
+                        }
+                    }
+                }
+            } else {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("Бітрейт потоку", color = Studio.text2, fontSize = 12.sp)
+                    Text("${state.bitrateMbps.toInt()} Мбіт/с", style = Bm.mono(12.sp), color = Studio.text)
+                }
+                Slider(
+                    value = state.bitrateMbps,
+                    onValueChange = { onStateChange(state.copy(bitrateMbps = it)) },
+                    valueRange = 5f..150f,
+                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Studio.accent, inactiveTrackColor = Studio.surface3),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StudioPill("Wi-Fi 15M", state.bitrateMbps.toInt() == 15) { onStateChange(state.copy(bitrateMbps = 15f)) }
+                    StudioPill("Студія 35M", state.bitrateMbps.toInt() == 35) { onStateChange(state.copy(bitrateMbps = 35f)) }
+                    StudioPill("Майстер 80M", state.bitrateMbps.toInt() == 80) { onStateChange(state.copy(bitrateMbps = 80f)) }
+                }
             }
             HorizontalDivider(color = Studio.border)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -483,6 +508,140 @@ fun ProEncoderDrawer(
         }
     }
 }
+
+/**
+ * Gate M5.2 Minimalist Rounded ULLC Viewfinder Status Pill (tap to expand diagnostics card).
+ */
+@Composable
+fun UllcMinimalStatusPill(
+    ullc: UllcLiveState,
+    tally: TallyStatus,
+    resolutionLabel: String,
+    configuredMbps: Int,
+    tempC: Int,
+    onSwitchToHevc: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    val (pillBg, pillFg, pillBorder, tallyWord) = when {
+        !ullc.running -> Quad(Studio.surface2, Studio.text2, Studio.borderStrong, "READY")
+        tally == TallyStatus.PROGRAM || ullc.tallyOnAir != 0 -> Quad(Studio.red, Color.White, Studio.red, "ON AIR")
+        else -> Quad(Studio.greenSoft, Studio.green, Studio.green, "PREVIEW")
+    }
+    val resShort = if (ullc.running) {
+        if (ullc.height <= 720) "720p60" else "1080p60"
+    } else {
+        if (resolutionLabel.contains("720")) "720p60" else "1080p60"
+    }
+    val mbpsNum = if (ullc.running && ullc.instMbps > 0.4) {
+        Math.round(ullc.instMbps).toInt()
+    } else if (ullc.running) {
+        (ullc.targetKbps / 1000).coerceAtLeast(1)
+    } else {
+        configuredMbps
+    }
+    val txStr  = if (ullc.running && ullc.encMs > 0.05) "%.1f мс".format(ullc.encMs) else "—"
+    val rttStr = if (ullc.running && ullc.rttMs > 0.05) "%.1f мс".format(ullc.rttMs) else "—"
+    val severe = ullc.thermalStatus >= 3
+
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Surface(
+            color = Studio.hudBar,
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(0.85.dp, if (severe) Studio.amber else Studio.borderStrong),
+            modifier = Modifier.clickableNoRipple { expanded = !expanded }
+        ) {
+            Row(
+                Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    color = pillBg,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(0.75.dp, pillBorder)
+                ) {
+                    Text(
+                        tallyWord,
+                        style = Bm.mono(10.sp, FontWeight.Bold),
+                        color = pillFg,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.5.dp)
+                    )
+                }
+                val summaryLine = if (ullc.warmStandby) {
+                    "ULLC $resShort • Warm Standby (очікування ПК)"
+                } else {
+                    "ULLC $resShort • ${mbpsNum}M • TX $txStr • RTT $rttStr"
+                }
+                Text(
+                    summaryLine,
+                    style = Bm.mono(10.5.sp, FontWeight.Medium),
+                    color = Studio.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (severe) {
+                    Text("🔥", fontSize = 11.sp)
+                }
+            }
+        }
+
+        if (expanded) {
+            Surface(
+                color = Studio.hudSurface,
+                shape = RoundedCornerShape(15.dp),
+                border = BorderStroke(0.85.dp, Studio.borderStrong),
+                modifier = Modifier.widthIn(max = 360.dp)
+            ) {
+                Column(
+                    Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("t_hal сенсор→ISP", style = Bm.sans(11.sp), color = Studio.text2)
+                        Text(
+                            if (ullc.tHalP50Ms > 0.1) "%.1f / %.1f мс".format(ullc.tHalP50Ms, ullc.tHalP95Ms) else "очікування",
+                            style = Bm.mono(11.sp, FontWeight.SemiBold),
+                            color = Studio.text
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("GPU та частота f̂", style = Bm.sans(11.sp), color = Studio.text2)
+                        Text(
+                            "${ullc.gpuName.ifBlank { "Vulkan" }.take(16)} • %.0f МГц".format(ullc.gpuFreqMhz),
+                            style = Bm.mono(11.sp, FontWeight.SemiBold),
+                            color = Studio.accent
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Чисті слоти • Епоха • Темп.", style = Bm.sans(11.sp), color = Studio.text2)
+                        Text(
+                            "${ullc.cleanSlots}/5 • ep=${ullc.epochId} • ${tempC}°C",
+                            style = Bm.mono(11.sp, FontWeight.SemiBold),
+                            color = if (ullc.cleanSlots >= 4) Studio.green else Studio.text
+                        )
+                    }
+                    if (severe) {
+                        HorizontalDivider(color = Studio.border)
+                        Text(
+                            "🔥 Перегрів (SEVERE): зонд 1/8 (510 WG), бітрейт знижено на 30%",
+                            style = Bm.sans(10.5.sp, FontWeight.Medium),
+                            color = Studio.amber
+                        )
+                        StudioPill("Перемкнути на апаратний HEVC", true, onSwitchToHevc)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
 /**
  * Compact LanVid Studio Duplex Intercom V2 Strip (Independent ON/OFF, Isolated Groups, PTT, LATCH,

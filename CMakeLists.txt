@@ -184,6 +184,7 @@ if(_ENABLE_LANVID)
     src/lanvid/net/video_sender.cpp
     src/lanvid/net/video_receiver.cpp
     src/lanvid/net/video_discovery.cpp
+    src/lanvid/net/ullc_lvsp_control.cpp
     src/lanvid/video/video_bus.cpp
     src/lanvid/video/video_playout_buffer.cpp
     src/lanvid/video/iso_recorder.cpp
@@ -408,6 +409,7 @@ if(_ENABLE_LANVID)
       tests/lanvid/test_audio.cpp
       tests/lanvid/test_multicam_iso_vcam.cpp
       tests/lanvid/test_c_api.cpp
+      tests/lanvid/test_ullc_lvsp.cpp
     )
     target_include_directories(lanvid_tests PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/tests

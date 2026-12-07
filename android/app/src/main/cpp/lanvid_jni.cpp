@@ -989,9 +989,219 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabGetStatu
 }
 
 #if defined(LANVID_HAS_ULLC_ANDROID_TX)
-static std::mutex g_ullc_tx_mu;
+static std::shared_mutex g_ullc_tx_mu;
 static std::unique_ptr<ullc::UllcAndroidLiveTransmitter> g_ullc_tx;
 #endif
+
+static std::mutex g_ullc_srv_mu;
+static LvUllcCamServerHandle* g_ullc_cam_srv = nullptr;
+static uint16_t g_ullc_cam_stream_id = 1u;
+
+struct RemoteUllcSessionState {
+    bool     active            = false;
+    bool     remote_controlled = false;
+    uint64_t session_rev       = 0ull;
+    char     rx_ip[48]         = {};
+    uint16_t rx_udp_port       = 51220u;
+    uint16_t rx_audio_port     = 5006u;
+    uint16_t rx_intercom_port  = 5022u;
+    uint32_t width             = 1920u;
+    uint32_t height            = 1080u;
+    uint32_t on_air_kbps       = 35000u;
+    uint32_t preview_kbps      = 12000u;
+    bool     auto_tally        = true;
+    float    last_fx_px        = 1400.0f;
+    float    last_fy_px        = 1400.0f;
+};
+static std::mutex g_remote_ullc_mu;
+static RemoteUllcSessionState g_remote_ullc{};
+
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+static void broadcast_live_epoch_locked(uint8_t override_epoch = 0u) {
+    LvUllcCamServerHandle* srv = nullptr;
+    {
+        std::lock_guard<std::mutex> slk(g_ullc_srv_mu);
+        srv = g_ullc_cam_srv;
+    }
+    if (!srv || !g_ullc_tx || !g_ullc_tx->is_running()) return;
+
+    const auto st = g_ullc_tx->stats();
+    float fx = 1400.0f, fy = 1400.0f;
+    {
+        std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
+        fx = g_remote_ullc.last_fx_px;
+        fy = g_remote_ullc.last_fy_px;
+    }
+    LV_UllcEpochInfo ep{};
+    ep.stream_id      = g_ullc_cam_stream_id;
+    ep.epoch_id       = (override_epoch != 0u) ? override_epoch : st.active_epoch_id;
+    ep.thermal_level  = st.thermal_status;
+    ep.width          = st.active_width;
+    ep.height         = st.active_height;
+    ep.fx_q4          = static_cast<uint32_t>(std::max(100.0f, fx) * 16.0f);
+    ep.fy_q4          = static_cast<uint32_t>(std::max(100.0f, fy) * 16.0f);
+    ep.sensor_fps_x10 = static_cast<uint16_t>((st.sensor_fps > 1.0 ? st.sensor_fps : 60.0) * 10.0 + 0.5);
+    ep.t_hal_p50_us   = static_cast<uint32_t>((st.t_hal_p50_ms > 1.0 ? st.t_hal_p50_ms : 42.8) * 1000.0 + 0.5);
+    ep.tx_frames_sent = st.frames_encoded;
+    lv_ullc_cam_server_update_state(srv, st.last_tally_on_air ? 2u : 1u, &ep);
+    (void)lv_ullc_cam_server_broadcast_epoch_info(srv, &ep);
+}
+#endif
+
+static int on_lvsp_ullc_start_cb(const LV_UllcStartCmd* cmd, LV_UllcStartAck* out_ack, void*) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    if (!cmd || !out_ack || !cmd->rx_ipv4[0] || cmd->rx_udp_port == 0u) return -1;
+    ullc::AndroidLiveTxConfig cfg{};
+    cfg.dst_ipv4             = cmd->rx_ipv4;
+    cfg.dst_port             = cmd->rx_udp_port;
+    cfg.stream_id            = (cmd->stream_id > 0u) ? cmd->stream_id : g_ullc_cam_stream_id;
+    cfg.width                = (cmd->width > 0u && cmd->width <= 1280u) ? 1280u : 1920u;
+    cfg.height               = (cfg.width == 1280u || (cmd->height > 0u && cmd->height <= 720u)) ? 720u : 1080u;
+    cfg.on_air_kbps          = (cmd->on_air_kbps >= 4000u) ? cmd->on_air_kbps : 35000u;
+    cfg.preview_kbps         = (cmd->preview_kbps >= 2000u) ? cmd->preview_kbps : 12000u;
+    cfg.auto_tally_bitrate   = (cmd->auto_tally_bitrate != 0u);
+    cfg.initial_tally_on_air = (cmd->initial_tally == 2u) ? 1u : 0u;
+    cfg.initial_epoch_id     = 1u;
+    cfg.enable_warm_standby  = true;
+
+    bool ok = false;
+    uint16_t ctrl_port = 0u;
+    {
+        std::unique_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+        if (!g_ullc_tx) g_ullc_tx = std::make_unique<ullc::UllcAndroidLiveTransmitter>();
+        ok = g_ullc_tx->start(cfg);
+        if (ok) ctrl_port = g_ullc_tx->canonical_ctrl_port();
+    }
+    if (!ok) return -2;
+
+    {
+        std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
+        g_remote_ullc.active            = true;
+        g_remote_ullc.remote_controlled = true;
+        ++g_remote_ullc.session_rev;
+        std::snprintf(g_remote_ullc.rx_ip, sizeof(g_remote_ullc.rx_ip), "%s", cmd->rx_ipv4);
+        g_remote_ullc.rx_udp_port       = cmd->rx_udp_port;
+        g_remote_ullc.rx_audio_port     = (cmd->rx_audio_port > 0u) ? cmd->rx_audio_port : 5006u;
+        g_remote_ullc.rx_intercom_port  = (cmd->rx_intercom_port > 0u) ? cmd->rx_intercom_port : 5022u;
+        g_remote_ullc.width             = cfg.width;
+        g_remote_ullc.height            = cfg.height;
+        g_remote_ullc.on_air_kbps       = cfg.on_air_kbps;
+        g_remote_ullc.preview_kbps      = cfg.preview_kbps;
+        g_remote_ullc.auto_tally        = cfg.auto_tally_bitrate;
+    }
+
+    out_ack->stream_id           = cfg.stream_id;
+    out_ack->canonical_ctrl_port = ctrl_port;
+    out_ack->epoch_id            = 1u;
+    out_ack->sensor_fps_x10      = 600u;
+    out_ack->t_hal_p50_us        = 42800u;
+    LV_LOGI("LVSP_ULLC_START -> %s:%u (sid=%u %ux%u on_air=%uk pvw=%uk ctrl=%u)",
+            cmd->rx_ipv4, unsigned(cmd->rx_udp_port), unsigned(cfg.stream_id),
+            unsigned(cfg.width), unsigned(cfg.height), unsigned(cfg.on_air_kbps),
+            unsigned(cfg.preview_kbps), unsigned(ctrl_port));
+    return 0;
+#else
+    (void)cmd; (void)out_ack;
+    return -7;
+#endif
+}
+
+static void on_lvsp_ullc_reconfig_cb(const LV_UllcReconfigCmd* cmd, void*) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    if (!cmd) return;
+    uint8_t ep = 1u;
+    {
+        std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+        if (g_ullc_tx && g_ullc_tx->is_running()) {
+            ep = g_ullc_tx->reconfigure(cmd->on_air_kbps, cmd->preview_kbps,
+                                        cmd->auto_tally_bitrate != 0u, cmd->width, cmd->height);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
+        if (cmd->on_air_kbps >= 4000u) g_remote_ullc.on_air_kbps = cmd->on_air_kbps;
+        if (cmd->preview_kbps >= 2000u) g_remote_ullc.preview_kbps = cmd->preview_kbps;
+        g_remote_ullc.auto_tally = (cmd->auto_tally_bitrate != 0u);
+        if (cmd->width > 0u) g_remote_ullc.width = (cmd->width <= 1280u) ? 1280u : 1920u;
+        if (cmd->height > 0u) g_remote_ullc.height = (g_remote_ullc.width == 1280u) ? 720u : 1080u;
+        ++g_remote_ullc.session_rev;
+    }
+    {
+        std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+        broadcast_live_epoch_locked(ep);
+    }
+#else
+    (void)cmd;
+#endif
+}
+
+static void on_lvsp_ullc_stop_cb(const LV_UllcStopCmd* cmd, void*) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    (void)cmd;
+    {
+        std::unique_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+        if (g_ullc_tx) g_ullc_tx->stop();
+    }
+    {
+        std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
+        g_remote_ullc.active            = false;
+        g_remote_ullc.remote_controlled = false;
+        ++g_remote_ullc.session_rev;
+    }
+    {
+        std::lock_guard<std::mutex> slk(g_ullc_srv_mu);
+        if (g_ullc_cam_srv) lv_ullc_cam_server_update_state(g_ullc_cam_srv, 0u, nullptr);
+    }
+    LV_LOGI("LVSP_ULLC_STOP -> returned to Standby");
+#else
+    (void)cmd;
+#endif
+}
+
+JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcStreamIdFromUuid(
+    JNIEnv* env, jclass, jstring uuid) {
+    const char* c_u = uuid ? env->GetStringUTFChars(uuid, nullptr) : "";
+    const uint16_t sid = lv_ullc_stream_id_from_uuid(c_u ? c_u : "");
+    if (uuid) env->ReleaseStringUTFChars(uuid, c_u);
+    return static_cast<jint>(sid);
+}
+
+JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcCamServerStart(
+    JNIEnv* env, jclass, jstring uuid, jstring name, jstring codecs, jint preferred_port) {
+    const char* c_u = uuid ? env->GetStringUTFChars(uuid, nullptr) : "";
+    const char* c_n = name ? env->GetStringUTFChars(name, nullptr) : "LanVid Camera";
+    const char* c_c = codecs ? env->GetStringUTFChars(codecs, nullptr) : "ullc12.2,hevc,h264";
+
+    uint16_t port = 0u;
+    {
+        std::lock_guard<std::mutex> lk(g_ullc_srv_mu);
+        if (g_ullc_cam_srv) {
+            lv_ullc_cam_server_destroy(g_ullc_cam_srv);
+            g_ullc_cam_srv = nullptr;
+        }
+        g_ullc_cam_stream_id = lv_ullc_stream_id_from_uuid(c_u);
+        g_ullc_cam_srv = lv_ullc_cam_server_create(
+            c_u, c_n, c_c, static_cast<uint16_t>(preferred_port > 0 ? preferred_port : LV_DEFAULT_LVSP_CTRL_PORT));
+        if (g_ullc_cam_srv) {
+            lv_ullc_cam_server_set_callbacks(
+                g_ullc_cam_srv, on_lvsp_ullc_start_cb, on_lvsp_ullc_reconfig_cb, on_lvsp_ullc_stop_cb, nullptr);
+            port = lv_ullc_cam_server_port(g_ullc_cam_srv);
+        }
+    }
+
+    if (uuid) env->ReleaseStringUTFChars(uuid, c_u);
+    if (name) env->ReleaseStringUTFChars(name, c_n);
+    if (codecs) env->ReleaseStringUTFChars(codecs, c_c);
+    return static_cast<jint>(port);
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcCamServerStop(JNIEnv*, jclass) {
+    std::lock_guard<std::mutex> lk(g_ullc_srv_mu);
+    if (g_ullc_cam_srv) {
+        lv_ullc_cam_server_destroy(g_ullc_cam_srv);
+        g_ullc_cam_srv = nullptr;
+    }
+}
 
 JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxStart(
     JNIEnv* env, jclass,
@@ -1004,11 +1214,12 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxStart(
     cfg.dst_port        = static_cast<uint16_t>(dst_port);
     cfg.stream_id       = static_cast<uint16_t>(stream_id > 0 ? stream_id : 1);
     cfg.target_mbps     = static_cast<uint32_t>(target_mbps > 0 ? target_mbps : 35);
+    cfg.on_air_kbps     = cfg.target_mbps * 1000u;
     cfg.loss_inject_pct = static_cast<uint32_t>(loss_inject_pct > 0 ? loss_inject_pct : 0);
     cfg.audit_slot_hash = (audit_hash != JNI_FALSE);
     if (dst_ip) env->ReleaseStringUTFChars(dst_ip, c_ip);
 
-    std::lock_guard<std::mutex> lk(g_ullc_tx_mu);
+    std::unique_lock<std::shared_mutex> lk(g_ullc_tx_mu);
     if (!g_ullc_tx) g_ullc_tx = std::make_unique<ullc::UllcAndroidLiveTransmitter>();
     return g_ullc_tx->start(cfg) ? JNI_TRUE : JNI_FALSE;
 #else
@@ -1017,10 +1228,120 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxStart(
 #endif
 }
 
+JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxStartEx(
+    JNIEnv* env, jclass,
+    jstring dst_ip, jint dst_port, jint stream_id, jint width, jint height,
+    jint on_air_kbps, jint preview_kbps, jboolean auto_tally_bitrate,
+    jboolean initial_tally_on_air, jboolean enable_warm_standby) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    const char* c_ip = dst_ip ? env->GetStringUTFChars(dst_ip, nullptr) : "127.0.0.1";
+    ullc::AndroidLiveTxConfig cfg{};
+    cfg.dst_ipv4             = c_ip ? c_ip : "127.0.0.1";
+    cfg.dst_port             = static_cast<uint16_t>(dst_port > 0 ? dst_port : 51220);
+    cfg.stream_id            = static_cast<uint16_t>(stream_id > 0 ? stream_id : g_ullc_cam_stream_id);
+    cfg.width                = static_cast<uint32_t>((width > 0 && width <= 1280) ? 1280 : 1920);
+    cfg.height               = static_cast<uint32_t>((cfg.width == 1280u || (height > 0 && height <= 720)) ? 720 : 1080);
+    cfg.on_air_kbps          = static_cast<uint32_t>(on_air_kbps >= 4000 ? on_air_kbps : 35000);
+    cfg.preview_kbps         = static_cast<uint32_t>(preview_kbps >= 2000 ? preview_kbps : 12000);
+    cfg.auto_tally_bitrate   = (auto_tally_bitrate != JNI_FALSE);
+    cfg.initial_tally_on_air = (initial_tally_on_air != JNI_FALSE) ? 1u : 0u;
+    cfg.enable_warm_standby  = (enable_warm_standby != JNI_FALSE);
+    if (dst_ip) env->ReleaseStringUTFChars(dst_ip, c_ip);
+
+    bool ok = false;
+    {
+        std::unique_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+        if (!g_ullc_tx) g_ullc_tx = std::make_unique<ullc::UllcAndroidLiveTransmitter>();
+        ok = g_ullc_tx->start(cfg);
+    }
+    if (ok) {
+        std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
+        g_remote_ullc.active            = true;
+        g_remote_ullc.remote_controlled = false;
+        ++g_remote_ullc.session_rev;
+        std::snprintf(g_remote_ullc.rx_ip, sizeof(g_remote_ullc.rx_ip), "%s", cfg.dst_ipv4.c_str());
+        g_remote_ullc.rx_udp_port = cfg.dst_port;
+        g_remote_ullc.width       = cfg.width;
+        g_remote_ullc.height      = cfg.height;
+        g_remote_ullc.on_air_kbps = cfg.on_air_kbps;
+        g_remote_ullc.preview_kbps= cfg.preview_kbps;
+        g_remote_ullc.auto_tally  = cfg.auto_tally_bitrate;
+    }
+    return ok ? JNI_TRUE : JNI_FALSE;
+#else
+    (void)env; (void)dst_ip; (void)dst_port; (void)stream_id; (void)width; (void)height;
+    (void)on_air_kbps; (void)preview_kbps; (void)auto_tally_bitrate;
+    (void)initial_tally_on_air; (void)enable_warm_standby;
+    return JNI_FALSE;
+#endif
+}
+
 JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxStop(JNIEnv*, jclass) {
 #if defined(LANVID_HAS_ULLC_ANDROID_TX)
-    std::lock_guard<std::mutex> lk(g_ullc_tx_mu);
-    if (g_ullc_tx) g_ullc_tx->stop();
+    {
+        std::unique_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+        if (g_ullc_tx) g_ullc_tx->stop();
+    }
+    {
+        std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
+        g_remote_ullc.active            = false;
+        g_remote_ullc.remote_controlled = false;
+        ++g_remote_ullc.session_rev;
+    }
+    {
+        std::lock_guard<std::mutex> slk(g_ullc_srv_mu);
+        if (g_ullc_cam_srv) lv_ullc_cam_server_update_state(g_ullc_cam_srv, 0u, nullptr);
+    }
+#endif
+}
+
+JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxReconfigure(
+    JNIEnv*, jclass, jint on_air_kbps, jint preview_kbps, jboolean auto_tally, jint width, jint height) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    uint8_t ep = 1u;
+    {
+        std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+        if (!g_ullc_tx || !g_ullc_tx->is_running()) return 0;
+        ep = g_ullc_tx->reconfigure(static_cast<uint32_t>(std::max(4000, int(on_air_kbps))),
+                                    static_cast<uint32_t>(std::max(2000, int(preview_kbps))),
+                                    auto_tally != JNI_FALSE,
+                                    static_cast<uint32_t>(width),
+                                    static_cast<uint32_t>(height));
+        broadcast_live_epoch_locked(ep);
+    }
+    return static_cast<jint>(ep);
+#else
+    (void)on_air_kbps; (void)preview_kbps; (void)auto_tally; (void)width; (void)height;
+    return 0;
+#endif
+}
+
+JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxBumpEpoch(
+    JNIEnv*, jclass, jfloat fx_px, jfloat fy_px) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    if (fx_px > 100.0f && fy_px > 100.0f) {
+        std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
+        g_remote_ullc.last_fx_px = fx_px;
+        g_remote_ullc.last_fy_px = fy_px;
+    }
+    std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+    if (!g_ullc_tx || !g_ullc_tx->is_running()) return 0;
+    const uint8_t ep = g_ullc_tx->bump_epoch_for_lens_switch(fx_px, fy_px);
+    broadcast_live_epoch_locked(ep);
+    return static_cast<jint>(ep);
+#else
+    (void)fx_px; (void)fy_px;
+    return 0;
+#endif
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxSetThermalStatus(
+    JNIEnv*, jclass, jint thermal_status) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+    if (g_ullc_tx) g_ullc_tx->set_thermal_status(int(thermal_status));
+#else
+    (void)thermal_status;
 #endif
 }
 
@@ -1034,7 +1355,7 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxPushYuv4
     auto* y = static_cast<const uint8_t*>(env->GetDirectBufferAddress(y_buf));
     auto* u = static_cast<const uint8_t*>(env->GetDirectBufferAddress(u_buf));
     auto* v = static_cast<const uint8_t*>(env->GetDirectBufferAddress(v_buf));
-    std::lock_guard<std::mutex> lk(g_ullc_tx_mu);
+    std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
     if (!g_ullc_tx) return JNI_FALSE;
     return g_ullc_tx->push_camera_yuv420(y, y_stride, u, v, uv_row_stride, uv_pixel_stride,
                                          width, height, ts_ns, exp_ns, t_hal_ns, on_avail_mono_ns)
@@ -1051,7 +1372,7 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxPushYuv4
 JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxPushOis(
     JNIEnv*, jclass, jlong ts_ns, jfloat dx_px, jfloat dy_px) {
 #if defined(LANVID_HAS_ULLC_ANDROID_TX)
-    std::lock_guard<std::mutex> lk(g_ullc_tx_mu);
+    std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
     if (g_ullc_tx) g_ullc_tx->push_ois_shift(ts_ns, dx_px, dy_px);
 #else
     (void)ts_ns; (void)dx_px; (void)dy_px;
@@ -1061,11 +1382,63 @@ JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxPushOis(
 JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxGetSummary(
     JNIEnv* env, jclass) {
 #if defined(LANVID_HAS_ULLC_ANDROID_TX)
-    std::lock_guard<std::mutex> lk(g_ullc_tx_mu);
+    std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
     const std::string s = g_ullc_tx ? g_ullc_tx->format_summary() : "idle";
     return env->NewStringUTF(s.c_str());
 #else
     return env->NewStringUTF("disabled");
+#endif
+}
+
+JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxGetLiveJson(
+    JNIEnv* env, jclass) {
+    RemoteUllcSessionState rem{};
+    {
+        std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
+        rem = g_remote_ullc;
+    }
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    ullc::AndroidLiveTxStats st{};
+    bool running = false;
+    {
+        std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+        if (g_ullc_tx && g_ullc_tx->is_running()) {
+            running = true;
+            st = g_ullc_tx->stats();
+            broadcast_live_epoch_locked(0u);
+        }
+    }
+    const std::string gpu_esc = json_escape(st.gpu_name.c_str(), st.gpu_name.size());
+    const std::string ip_esc  = json_escape(rem.rx_ip, sizeof(rem.rx_ip));
+    char buf[1400];
+    std::snprintf(
+        buf, sizeof(buf),
+        "{\"running\":%s,\"remote\":%s,\"rev\":%llu,"
+        "\"rxIp\":\"%s\",\"rxPort\":%u,\"audioPort\":%u,\"icPort\":%u,"
+        "\"width\":%u,\"height\":%u,\"onAirKbps\":%u,\"previewKbps\":%u,\"autoTally\":%s,"
+        "\"tallyOnAir\":%u,\"instMbps\":%.2f,\"avgMbps\":%.2f,\"targetKbps\":%u,"
+        "\"encMs\":%.2f,\"gpuMs\":%.2f,\"ransMs\":%.2f,\"rttMs\":%.2f,"
+        "\"tHalP50Ms\":%.2f,\"tHalP95Ms\":%.2f,\"sensorFps\":%.2f,"
+        "\"gpuName\":\"%s\",\"gpuFreqMhz\":%.0f,\"cleanSlots\":%u,\"epochId\":%u,"
+        "\"thermalStatus\":%u,\"warmStandby\":%s,\"framesEncoded\":%llu}",
+        running ? "true" : "false",
+        rem.remote_controlled ? "true" : "false",
+        static_cast<unsigned long long>(rem.session_rev),
+        ip_esc.c_str(), unsigned(rem.rx_udp_port), unsigned(rem.rx_audio_port), unsigned(rem.rx_intercom_port),
+        unsigned(running ? st.active_width : rem.width),
+        unsigned(running ? st.active_height : rem.height),
+        unsigned(rem.on_air_kbps), unsigned(rem.preview_kbps),
+        rem.auto_tally ? "true" : "false",
+        unsigned(st.last_tally_on_air), st.inst_bitrate_mbps, st.avg_bitrate_mbps, unsigned(st.target_kbps),
+        st.avg_total_enc_ms, st.avg_gpu_ms, st.avg_rans_ms, st.rtt_p50_ms,
+        st.t_hal_p50_ms, st.t_hal_p95_ms, st.sensor_fps,
+        gpu_esc.c_str(), st.gpu_freq_mhz, unsigned(st.clean_slot_count), unsigned(st.active_epoch_id),
+        unsigned(st.thermal_status), st.warm_standby ? "true" : "false",
+        static_cast<unsigned long long>(st.frames_encoded));
+    return env->NewStringUTF(buf);
+#else
+    (void)rem;
+    return env->NewStringUTF("{\"running\":false}");
 #endif
 }
 

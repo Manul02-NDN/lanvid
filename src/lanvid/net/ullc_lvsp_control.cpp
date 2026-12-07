@@ -1,0 +1,1308 @@
+#include "net/ullc_lvsp_control.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "net/video_discovery.hpp"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
+
+namespace lv {
+
+namespace {
+
+#if defined(_WIN32)
+using SockT = SOCKET;
+constexpr SockT kBadSock = INVALID_SOCKET;
+inline intptr_t to_raw(SockT s) noexcept {
+    return (s == INVALID_SOCKET) ? intptr_t(-1) : static_cast<intptr_t>(s);
+}
+inline SockT from_raw(intptr_t r) noexcept {
+    return (r < 0) ? INVALID_SOCKET : static_cast<SockT>(r);
+}
+inline void ensure_sockets_init() {
+    static struct WsaInit {
+        WsaInit() {
+            WSADATA wd{};
+            (void)::WSAStartup(MAKEWORD(2, 2), &wd);
+        }
+    } s_init;
+    (void)s_init;
+}
+inline void close_sock(SockT s) noexcept {
+    if (s != INVALID_SOCKET) {
+        (void)::shutdown(s, SD_BOTH);
+        (void)::closesocket(s);
+    }
+}
+inline bool set_nonblocking(SockT s, bool nb) noexcept {
+    u_long mode = nb ? 1ul : 0ul;
+    return ::ioctlsocket(s, FIONBIO, &mode) == 0;
+}
+inline bool sock_would_block() noexcept {
+    const int e = ::WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS;
+}
+#else
+using SockT = int;
+constexpr SockT kBadSock = -1;
+inline intptr_t to_raw(SockT s) noexcept { return static_cast<intptr_t>(s); }
+inline SockT from_raw(intptr_t r) noexcept { return (r < 0) ? -1 : static_cast<SockT>(r); }
+inline void ensure_sockets_init() noexcept {}
+inline void close_sock(SockT s) noexcept {
+    if (s >= 0) {
+        (void)::shutdown(s, SHUT_RDWR);
+        (void)::close(s);
+    }
+}
+inline bool set_nonblocking(SockT s, bool nb) noexcept {
+    const int flags = ::fcntl(s, F_GETFL, 0);
+    if (flags < 0) return false;
+    return ::fcntl(s, F_SETFL, nb ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK)) == 0;
+}
+inline bool sock_would_block() noexcept {
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS;
+}
+#endif
+
+inline uint64_t steady_ms() noexcept {
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+inline void copy_cstr(char* dst, size_t cap, const char* src) noexcept {
+    if (!dst || cap == 0u) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    std::snprintf(dst, cap, "%s", src);
+}
+
+inline bool contains_icase(const char* hay, const char* needle) noexcept {
+    if (!hay || !needle || !*needle) return false;
+    const size_t nlen = std::strlen(needle);
+    for (const char* p = hay; *p; ++p) {
+        size_t i = 0u;
+        while (i < nlen && p[i] &&
+               std::tolower(static_cast<unsigned char>(p[i])) ==
+                   std::tolower(static_cast<unsigned char>(needle[i]))) {
+            ++i;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+// Wire framing: 8-byte header ("LVSP" + msg_type + version=1 + payload_len_le16)
+constexpr uint32_t kLvspWireMagic          = 0x5053564Cu; // "LVSP"
+constexpr uint8_t  kLvspWireVersion        = 1u;
+constexpr uint8_t  kMsgUllcStart           = 0x51u;
+constexpr uint8_t  kMsgUllcStartAck        = 0x52u;
+constexpr uint8_t  kMsgUllcReconfig        = 0x53u;
+constexpr uint8_t  kMsgUllcEpochInfo       = 0x54u;
+constexpr uint8_t  kMsgUllcStop            = 0x55u;
+constexpr uint8_t  kMsgCameraQuery         = 0x56u;
+constexpr uint8_t  kMsgCameraInfo          = 0x57u;
+constexpr size_t   kLvspFrameHdrBytes      = 8u;
+constexpr const char* kCamDiscProbePrefix  = "LVCAM_PRB|";
+constexpr const char* kCamDiscRespPrefix   = "LVCAM_RSP|";
+
+inline void w16(uint8_t* p, uint16_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+}
+inline void w32(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+inline void w64(uint8_t* p, uint64_t v) noexcept {
+    w32(p, static_cast<uint32_t>(v & 0xFFFFFFFFull));
+    w32(p + 4u, static_cast<uint32_t>(v >> 32u));
+}
+inline uint16_t r16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>(uint32_t(p[0]) | (uint32_t(p[1]) << 8u));
+}
+inline uint32_t r32(const uint8_t* p) noexcept {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u) | (uint32_t(p[3]) << 24u);
+}
+inline uint64_t r64(const uint8_t* p) noexcept {
+    return uint64_t(r32(p)) | (uint64_t(r32(p + 4u)) << 32u);
+}
+inline uint16_t r16_be(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>((uint32_t(p[0]) << 8u) | uint32_t(p[1]));
+}
+
+void set_sock_nosigpipe_and_nodelay(SockT s) noexcept {
+    int one = 1;
+    (void)::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+#if defined(SO_NOSIGPIPE) && !defined(_WIN32)
+    (void)::setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+}
+
+bool send_all_timeout(SockT s, const uint8_t* data, size_t len, int timeout_ms) noexcept {
+    size_t sent = 0u;
+    const uint64_t dl = steady_ms() + static_cast<uint64_t>(std::max(20, timeout_ms));
+    while (sent < len) {
+        int flags = 0;
+#if defined(MSG_NOSIGNAL) && !defined(_WIN32)
+        flags |= MSG_NOSIGNAL;
+#endif
+        const auto n = ::send(s, reinterpret_cast<const char*>(data + sent),
+                              static_cast<int>(len - sent), flags);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && sock_would_block()) {
+            const uint64_t now = steady_ms();
+            if (now >= dl) return false;
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(s, &wfds);
+            timeval tv{};
+            const uint64_t rem = dl - now;
+            tv.tv_sec  = static_cast<long>(rem / 1000ull);
+            tv.tv_usec = static_cast<int>((rem % 1000ull) * 1000ull);
+            if (::select(static_cast<int>(s) + 1, nullptr, &wfds, nullptr, &tv) <= 0) return false;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool send_lvsp_frame(SockT s, uint8_t msg_type, const uint8_t* payload, uint16_t payload_len, int timeout_ms = 500) noexcept {
+    std::vector<uint8_t> buf(kLvspFrameHdrBytes + payload_len);
+    w32(buf.data(), kLvspWireMagic);
+    buf[4] = msg_type;
+    buf[5] = kLvspWireVersion;
+    w16(buf.data() + 6u, payload_len);
+    if (payload_len > 0u && payload) {
+        std::memcpy(buf.data() + kLvspFrameHdrBytes, payload, payload_len);
+    }
+    return send_all_timeout(s, buf.data(), buf.size(), timeout_ms);
+}
+
+bool recv_lvsp_frame_blocking(SockT s, uint8_t& out_type, std::vector<uint8_t>& out_payload, int timeout_ms) {
+    const uint64_t dl = steady_ms() + static_cast<uint64_t>(std::max(20, timeout_ms));
+    uint8_t hdr[kLvspFrameHdrBytes]{};
+    size_t got = 0u;
+    while (got < kLvspFrameHdrBytes) {
+        const uint64_t now = steady_ms();
+        if (now >= dl) return false;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        timeval tv{};
+        const uint64_t rem = dl - now;
+        tv.tv_sec  = static_cast<long>(rem / 1000ull);
+        tv.tv_usec = static_cast<int>((rem % 1000ull) * 1000ull);
+        if (::select(static_cast<int>(s) + 1, &rfds, nullptr, nullptr, &tv) <= 0) return false;
+        const auto n = ::recv(s, reinterpret_cast<char*>(hdr + got), static_cast<int>(kLvspFrameHdrBytes - got), 0);
+        if (n > 0) {
+            got += static_cast<size_t>(n);
+        } else if (n == 0 || !sock_would_block()) {
+            return false;
+        }
+    }
+    if (r32(hdr) != kLvspWireMagic || hdr[5] != kLvspWireVersion) return false;
+    out_type = hdr[4];
+    const uint16_t plen = r16(hdr + 6u);
+    if (plen > 4096u) return false;
+    out_payload.assign(plen, 0u);
+    size_t pgot = 0u;
+    while (pgot < plen) {
+        const uint64_t now = steady_ms();
+        if (now >= dl) return false;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        timeval tv{};
+        const uint64_t rem = dl - now;
+        tv.tv_sec  = static_cast<long>(rem / 1000ull);
+        tv.tv_usec = static_cast<int>((rem % 1000ull) * 1000ull);
+        if (::select(static_cast<int>(s) + 1, &rfds, nullptr, nullptr, &tv) <= 0) return false;
+        const auto n = ::recv(s, reinterpret_cast<char*>(out_payload.data() + pgot), static_cast<int>(plen - pgot), 0);
+        if (n > 0) {
+            pgot += static_cast<size_t>(n);
+        } else if (n == 0 || !sock_would_block()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+SockT connect_tcp_timeout(const char* ip, uint16_t port, int timeout_ms, std::string* out_local_ip = nullptr) {
+    ensure_sockets_init();
+    if (!ip || !*ip || port == 0u) return kBadSock;
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port   = htons(port);
+    if (::inet_pton(AF_INET, ip, &dst.sin_addr) != 1) return kBadSock;
+
+    SockT s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == kBadSock) return kBadSock;
+    set_sock_nosigpipe_and_nodelay(s);
+    (void)set_nonblocking(s, true);
+
+    const int rc = ::connect(s, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    if (rc != 0) {
+        if (!sock_would_block()) {
+            close_sock(s);
+            return kBadSock;
+        }
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(s, &wfds);
+        timeval tv{};
+        const int tms = std::max(25, timeout_ms);
+        tv.tv_sec  = tms / 1000;
+        tv.tv_usec = (tms % 1000) * 1000;
+        if (::select(static_cast<int>(s) + 1, nullptr, &wfds, nullptr, &tv) <= 0) {
+            close_sock(s);
+            return kBadSock;
+        }
+        int so_err = 0;
+#if defined(_WIN32)
+        int elen = sizeof(so_err);
+        if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &elen) != 0 || so_err != 0) {
+#else
+        socklen_t elen = sizeof(so_err);
+        if (::getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &elen) != 0 || so_err != 0) {
+#endif
+            close_sock(s);
+            return kBadSock;
+        }
+    }
+
+    // Gate M5.2 Section 1.2 Critical Multi-NIC Rule:
+    // Query `getsockname()` on the ALREADY CONNECTED TCP socket -> OS kernel routing guarantees
+    // the exact physical interface IPv4 (e.g. Realtek 2.5GbE) reaching this camera!
+    if (out_local_ip) {
+        sockaddr_in local_sa{};
+#if defined(_WIN32)
+        int slen = sizeof(local_sa);
+#else
+        socklen_t slen = sizeof(local_sa);
+#endif
+        if (::getsockname(s, reinterpret_cast<sockaddr*>(&local_sa), &slen) == 0) {
+            char ip_buf[INET_ADDRSTRLEN]{};
+            if (::inet_ntop(AF_INET, &local_sa.sin_addr, ip_buf, sizeof(ip_buf)) != nullptr) {
+                *out_local_ip = ip_buf;
+            }
+        }
+    }
+    return s;
+}
+
+// Serialization helpers (fixed portable byte layouts)
+constexpr size_t kWireStartBytes    = 80u;
+constexpr size_t kWireStartAckBytes = 128u;
+constexpr size_t kWireReconfigBytes = 24u;
+constexpr size_t kWireEpochBytes    = 36u;
+constexpr size_t kWireStopBytes     = 4u;
+constexpr size_t kWireCamInfoBytes  = 168u;
+
+void pack_start_cmd(const LV_UllcStartCmd& c, uint8_t out[kWireStartBytes]) noexcept {
+    std::memset(out, 0, kWireStartBytes);
+    w16(out + 0u,  c.stream_id);
+    w16(out + 2u,  c.rx_udp_port);
+    w16(out + 4u,  c.rx_audio_port);
+    w16(out + 6u,  c.rx_intercom_port);
+    w32(out + 8u,  c.width);
+    w32(out + 12u, c.height);
+    w32(out + 16u, c.fps);
+    w32(out + 20u, c.on_air_kbps);
+    w32(out + 24u, c.preview_kbps);
+    out[28] = c.initial_tally;
+    out[29] = c.auto_tally_bitrate;
+    std::memcpy(out + 32u, c.rx_ipv4, std::min<size_t>(47u, sizeof(c.rx_ipv4)));
+}
+
+bool unpack_start_cmd(const std::vector<uint8_t>& b, LV_UllcStartCmd& c) noexcept {
+    if (b.size() < kWireStartBytes) return false;
+    std::memset(&c, 0, sizeof(c));
+    c.stream_id          = r16(b.data() + 0u);
+    c.rx_udp_port        = r16(b.data() + 2u);
+    c.rx_audio_port      = r16(b.data() + 4u);
+    c.rx_intercom_port   = r16(b.data() + 6u);
+    c.width              = r32(b.data() + 8u);
+    c.height             = r32(b.data() + 12u);
+    c.fps                = r32(b.data() + 16u);
+    c.on_air_kbps        = r32(b.data() + 20u);
+    c.preview_kbps       = r32(b.data() + 24u);
+    c.initial_tally      = b[28];
+    c.auto_tally_bitrate = b[29];
+    std::memcpy(c.rx_ipv4, b.data() + 32u, 47u);
+    c.rx_ipv4[47] = '\0';
+    return true;
+}
+
+void pack_start_ack(const LV_UllcStartAck& a, uint8_t out[kWireStartAckBytes]) noexcept {
+    std::memset(out, 0, kWireStartAckBytes);
+    w32(out + 0u,  static_cast<uint32_t>(a.status));
+    w16(out + 4u,  a.stream_id);
+    w16(out + 6u,  a.canonical_ctrl_port);
+    out[8] = a.epoch_id;
+    out[9] = a.thermal_level;
+    w16(out + 10u, a.sensor_fps_x10);
+    w32(out + 12u, a.t_hal_p50_us);
+    std::memcpy(out + 16u, a.camera_uuid, 47u);
+    std::memcpy(out + 64u, a.camera_name, 63u);
+}
+
+bool unpack_start_ack(const std::vector<uint8_t>& b, LV_UllcStartAck& a) noexcept {
+    if (b.size() < kWireStartAckBytes) return false;
+    std::memset(&a, 0, sizeof(a));
+    a.status              = static_cast<int32_t>(r32(b.data() + 0u));
+    a.stream_id           = r16(b.data() + 4u);
+    a.canonical_ctrl_port = r16(b.data() + 6u);
+    a.epoch_id            = b[8];
+    a.thermal_level       = b[9];
+    a.sensor_fps_x10      = r16(b.data() + 10u);
+    a.t_hal_p50_us        = r32(b.data() + 12u);
+    std::memcpy(a.camera_uuid, b.data() + 16u, 47u);
+    a.camera_uuid[47] = '\0';
+    std::memcpy(a.camera_name, b.data() + 64u, 63u);
+    a.camera_name[63] = '\0';
+    return true;
+}
+
+void pack_reconfig(const LV_UllcReconfigCmd& r, uint8_t out[kWireReconfigBytes]) noexcept {
+    std::memset(out, 0, kWireReconfigBytes);
+    w16(out + 0u, r.stream_id);
+    out[2] = r.auto_tally_bitrate;
+    w32(out + 4u,  r.on_air_kbps);
+    w32(out + 8u,  r.preview_kbps);
+    w32(out + 12u, r.width);
+    w32(out + 16u, r.height);
+    w32(out + 20u, r.fps);
+}
+
+bool unpack_reconfig(const std::vector<uint8_t>& b, LV_UllcReconfigCmd& r) noexcept {
+    if (b.size() < kWireReconfigBytes) return false;
+    std::memset(&r, 0, sizeof(r));
+    r.stream_id          = r16(b.data() + 0u);
+    r.auto_tally_bitrate = b[2];
+    r.on_air_kbps        = r32(b.data() + 4u);
+    r.preview_kbps       = r32(b.data() + 8u);
+    r.width              = r32(b.data() + 12u);
+    r.height             = r32(b.data() + 16u);
+    r.fps                = r32(b.data() + 20u);
+    return true;
+}
+
+void pack_epoch_info(const LV_UllcEpochInfo& e, uint8_t out[kWireEpochBytes]) noexcept {
+    std::memset(out, 0, kWireEpochBytes);
+    w16(out + 0u,  e.stream_id);
+    out[2] = e.epoch_id;
+    out[3] = e.thermal_level;
+    w32(out + 4u,  e.width);
+    w32(out + 8u,  e.height);
+    w32(out + 12u, e.fx_q4);
+    w32(out + 16u, e.fy_q4);
+    w16(out + 20u, e.sensor_fps_x10);
+    w32(out + 24u, e.t_hal_p50_us);
+    w64(out + 28u, e.tx_frames_sent);
+}
+
+bool unpack_epoch_info(const std::vector<uint8_t>& b, LV_UllcEpochInfo& e) noexcept {
+    if (b.size() < kWireEpochBytes) return false;
+    std::memset(&e, 0, sizeof(e));
+    e.stream_id      = r16(b.data() + 0u);
+    e.epoch_id       = b[2];
+    e.thermal_level  = b[3];
+    e.width          = r32(b.data() + 4u);
+    e.height         = r32(b.data() + 8u);
+    e.fx_q4          = r32(b.data() + 12u);
+    e.fy_q4          = r32(b.data() + 16u);
+    e.sensor_fps_x10 = r16(b.data() + 20u);
+    e.t_hal_p50_us   = r32(b.data() + 24u);
+    e.tx_frames_sent = r64(b.data() + 28u);
+    return true;
+}
+
+// DNS name decompression helper for RFC 6762 mDNS responses
+bool skip_or_read_dns_name(const uint8_t* pkt, size_t len, size_t& off, std::string* out_name = nullptr) noexcept {
+    if (out_name) out_name->clear();
+    size_t cur = off;
+    size_t next_off = 0u;
+    bool jumped = false;
+    for (int hops = 0; hops < 64; ++hops) {
+        if (cur >= len) return false;
+        const uint8_t lab = pkt[cur];
+        if (lab == 0u) {
+            if (!jumped) off = cur + 1u;
+            else off = next_off;
+            return true;
+        }
+        if ((lab & 0xC0u) == 0xC0u) {
+            if (cur + 1u >= len) return false;
+            const size_t ptr = (size_t(lab & 0x3Fu) << 8u) | size_t(pkt[cur + 1u]);
+            if (ptr >= len) return false;
+            if (!jumped) {
+                next_off = cur + 2u;
+                jumped = true;
+            }
+            cur = ptr;
+            continue;
+        }
+        if ((lab & 0xC0u) != 0u || cur + 1u + lab > len) return false;
+        if (out_name) {
+            if (!out_name->empty()) out_name->push_back('.');
+            out_name->append(reinterpret_cast<const char*>(pkt + cur + 1u), lab);
+        }
+        cur += 1u + lab;
+    }
+    return false;
+}
+
+size_t build_mdns_lanvid_ptr_query(uint8_t out[64]) noexcept {
+    // Query: `_lanvid._tcp.local.` QTYPE=PTR(12) QCLASS=IN(1) with QU(0x8000) + QM compatibility
+    static constexpr uint8_t kWire[] = {
+        0x00, 0x00, 0x00, 0x00, // ID=0, Flags=0
+        0x00, 0x01, 0x00, 0x00, // QDCOUNT=1, ANCOUNT=0
+        0x00, 0x00, 0x00, 0x00, // NSCOUNT=0, ARCOUNT=0
+        0x07, '_', 'l', 'a', 'n', 'v', 'i', 'd',
+        0x04, '_', 't', 'c', 'p',
+        0x05, 'l', 'o', 'c', 'a', 'l',
+        0x00,
+        0x00, 0x0C,             // QTYPE = PTR
+        0x80, 0x01              // QCLASS = IN | unicast-response preferred
+    };
+    std::memcpy(out, kWire, sizeof(kWire));
+    return sizeof(kWire);
+}
+
+void merge_camera(std::vector<LV_DiscoveredCamera>& list, int max_cams, const LV_DiscoveredCamera& cand) {
+    if (!cand.ip[0] || !cand.uuid[0]) return;
+    for (auto& existing : list) {
+        if (std::strcmp(existing.uuid, cand.uuid) == 0 ||
+            (std::strcmp(existing.ip, cand.ip) == 0 && existing.lvsp_port == cand.lvsp_port)) {
+            if (cand.name[0]) copy_cstr(existing.name, sizeof(existing.name), cand.name);
+            if (cand.codecs[0]) copy_cstr(existing.codecs, sizeof(existing.codecs), cand.codecs);
+            if (cand.lvsp_port != 0u) existing.lvsp_port = cand.lvsp_port;
+            existing.supports_ullc = existing.supports_ullc || cand.supports_ullc;
+            existing.tally_state   = std::max(existing.tally_state, cand.tally_state);
+            if (cand.rtt_ms > 0u && (existing.rtt_ms == 0u || cand.rtt_ms < existing.rtt_ms)) {
+                existing.rtt_ms = cand.rtt_ms;
+            }
+            return;
+        }
+    }
+    if (static_cast<int>(list.size()) < max_cams) {
+        list.push_back(cand);
+    }
+}
+
+} // namespace
+
+uint16_t fnv1a_16_nonzero_uuid(const char* camera_uuid) noexcept {
+    uint32_t h = 2166136261u;
+    if (camera_uuid) {
+        for (const char* p = camera_uuid; *p != '\0'; ++p) {
+            h ^= static_cast<uint8_t>(*p);
+            h *= 16777619u;
+        }
+    }
+    const uint16_t folded = static_cast<uint16_t>((h >> 16u) ^ (h & 0xFFFFu));
+    return (folded == 0u) ? 1u : folded;
+}
+
+bool parse_mdns_lanvid_response(const uint8_t* pkt, size_t len, const char* fallback_src_ip,
+                                LV_DiscoveredCamera& out_cam) {
+    if (!pkt || len < 12u) return false;
+    const uint16_t flags = r16_be(pkt + 2u);
+    if ((flags & 0x8000u) == 0u) return false; // Must be DNS response
+
+    const uint16_t qdcount = r16_be(pkt + 4u);
+    const uint16_t ancount = r16_be(pkt + 6u);
+    const uint16_t nscount = r16_be(pkt + 8u);
+    const uint16_t arcount = r16_be(pkt + 10u);
+    const uint32_t total_rr = uint32_t(ancount) + uint32_t(nscount) + uint32_t(arcount);
+    if (total_rr == 0u) return false;
+
+    size_t off = 12u;
+    for (uint16_t q = 0u; q < qdcount; ++q) {
+        if (!skip_or_read_dns_name(pkt, len, off, nullptr) || off + 4u > len) return false;
+        off += 4u;
+    }
+
+    bool matched_lanvid_service = false;
+    bool has_txt = false;
+    std::string srv_instance_label;
+    std::string ipv4_a;
+    uint16_t srv_port = 0u;
+    std::string txt_uuid, txt_name, txt_codecs, txt_lvsp;
+
+    for (uint32_t rr = 0u; rr < total_rr && off < len; ++rr) {
+        std::string rr_name;
+        if (!skip_or_read_dns_name(pkt, len, off, &rr_name) || off + 10u > len) break;
+        const uint16_t rtype  = r16_be(pkt + off);
+        const uint16_t rdlen  = r16_be(pkt + off + 8u);
+        off += 10u;
+        if (off + rdlen > len) break;
+        const size_t rdata_off = off;
+        off += rdlen;
+
+        const bool is_lanvid_rr = contains_icase(rr_name.c_str(), "_lanvid._tcp");
+        if (rtype == 12u && is_lanvid_rr) { // PTR
+            size_t p_off = rdata_off;
+            std::string ptr_target;
+            if (skip_or_read_dns_name(pkt, len, p_off, &ptr_target)) {
+                matched_lanvid_service = true;
+                const auto dot = ptr_target.find("._lanvid._tcp");
+                if (dot != std::string::npos && srv_instance_label.empty()) {
+                    srv_instance_label = ptr_target.substr(0u, dot);
+                }
+            }
+        } else if (rtype == 33u && is_lanvid_rr && rdlen >= 6u) { // SRV
+            matched_lanvid_service = true;
+            srv_port = r16_be(pkt + rdata_off + 4u);
+            const auto dot = rr_name.find("._lanvid._tcp");
+            if (dot != std::string::npos && srv_instance_label.empty()) {
+                srv_instance_label = rr_name.substr(0u, dot);
+            }
+        } else if (rtype == 16u && is_lanvid_rr) { // TXT
+            matched_lanvid_service = true;
+            has_txt = true;
+            size_t t = rdata_off;
+            while (t < rdata_off + rdlen) {
+                const uint8_t slen = pkt[t++];
+                if (t + slen > rdata_off + rdlen) break;
+                std::string kv(reinterpret_cast<const char*>(pkt + t), slen);
+                t += slen;
+                const auto eq = kv.find('=');
+                if (eq != std::string::npos) {
+                    const std::string k = kv.substr(0u, eq);
+                    const std::string v = kv.substr(eq + 1u);
+                    if (k == "uuid")   txt_uuid   = v;
+                    if (k == "name")   txt_name   = v;
+                    if (k == "codecs") txt_codecs = v;
+                    if (k == "lvsp")   txt_lvsp   = v;
+                }
+            }
+        } else if (rtype == 1u && rdlen == 4u) { // A (IPv4)
+            char ip_s[INET_ADDRSTRLEN]{};
+            if (::inet_ntop(AF_INET, pkt + rdata_off, ip_s, sizeof(ip_s)) != nullptr) {
+                ipv4_a = ip_s;
+            }
+        }
+    }
+
+    if (!matched_lanvid_service || (!has_txt && srv_port == 0u)) return false;
+
+    std::memset(&out_cam, 0, sizeof(out_cam));
+    const std::string eff_ip = !ipv4_a.empty() ? ipv4_a : (fallback_src_ip ? fallback_src_ip : "");
+    if (eff_ip.empty()) return false;
+
+    uint16_t eff_port = srv_port;
+    if (!txt_lvsp.empty()) {
+        const int p = std::atoi(txt_lvsp.c_str());
+        if (p > 0 && p < 65536) eff_port = static_cast<uint16_t>(p);
+    }
+    if (eff_port == 0u) eff_port = LV_DEFAULT_LVSP_CTRL_PORT;
+
+    const std::string eff_name   = !txt_name.empty() ? txt_name : (!srv_instance_label.empty() ? srv_instance_label : "LanVid Camera");
+    const std::string eff_uuid   = !txt_uuid.empty() ? txt_uuid : (eff_name + "-" + eff_ip);
+    const std::string eff_codecs = !txt_codecs.empty() ? txt_codecs : "ullc12.2,hevc,h264";
+
+    copy_cstr(out_cam.uuid,   sizeof(out_cam.uuid),   eff_uuid.c_str());
+    copy_cstr(out_cam.name,   sizeof(out_cam.name),   eff_name.c_str());
+    copy_cstr(out_cam.ip,     sizeof(out_cam.ip),     eff_ip.c_str());
+    copy_cstr(out_cam.codecs, sizeof(out_cam.codecs), eff_codecs.c_str());
+    out_cam.lvsp_port     = eff_port;
+    out_cam.stream_id     = fnv1a_16_nonzero_uuid(out_cam.uuid);
+    out_cam.supports_ullc = contains_icase(out_cam.codecs, "ullc") ? 1u : 0u;
+    return true;
+}
+
+// ==============================================================================
+// UllcCamServer (Standby Camera LVSP TCP Server + UDP Discovery Responder)
+// ==============================================================================
+UllcCamServer::UllcCamServer(const char* uuid, const char* name, const char* codecs_csv, uint16_t preferred_port)
+    : uuid_(uuid && *uuid ? uuid : "00000000-0000-0000-0000-lanvidcam001"),
+      name_(name && *name ? name : "LanVid Camera"),
+      codecs_(codecs_csv && *codecs_csv ? codecs_csv : "ullc12.2,hevc,h264"),
+      stream_id_(fnv1a_16_nonzero_uuid(uuid_.c_str())) {
+    ensure_sockets_init();
+
+    const uint16_t base_p = (preferred_port > 0u) ? preferred_port : uint16_t(LV_DEFAULT_LVSP_CTRL_PORT);
+    SockT ls = kBadSock;
+    uint16_t chosen = 0u;
+    for (uint16_t step = 0u; step < 16u; ++step) {
+        const uint16_t cand = static_cast<uint16_t>(base_p + step);
+        SockT s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == kBadSock) break;
+        int one = 1;
+        (void)::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+        sockaddr_in sa{};
+        sa.sin_family      = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_ANY);
+        sa.sin_port        = htons(cand);
+        if (::bind(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0 && ::listen(s, 8) == 0) {
+            ls     = s;
+            chosen = cand;
+            break;
+        }
+        close_sock(s);
+    }
+    if (ls == kBadSock) return;
+    (void)set_nonblocking(ls, true);
+    listen_sock_ = to_raw(ls);
+    bound_port_.store(chosen, std::memory_order_release);
+
+    // Companion UDP camera discovery responder on `:5028` so PC finds Standby cameras in < 50 ms even if Wi-Fi AP filters mDNS!
+    SockT ds = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (ds != kBadSock) {
+        int one = 1;
+        (void)::setsockopt(ds, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+#if defined(SO_REUSEPORT) && !defined(_WIN32)
+        (void)::setsockopt(ds, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+        sockaddr_in dsa{};
+        dsa.sin_family      = AF_INET;
+        dsa.sin_addr.s_addr = htonl(INADDR_ANY);
+        dsa.sin_port        = htons(LV_CAMERA_DISCOVERY_PORT);
+        if (::bind(ds, reinterpret_cast<const sockaddr*>(&dsa), sizeof(dsa)) == 0) {
+            (void)set_nonblocking(ds, true);
+            disc_sock_ = to_raw(ds);
+        } else {
+            close_sock(ds);
+        }
+    }
+
+    running_.store(true, std::memory_order_release);
+    accept_thread_ = std::thread(&UllcCamServer::tcp_accept_loop, this);
+    if (disc_sock_ >= 0) {
+        disc_thread_ = std::thread(&UllcCamServer::udp_discovery_loop, this);
+    }
+}
+
+UllcCamServer::~UllcCamServer() {
+    running_.store(false, std::memory_order_release);
+    if (listen_sock_ >= 0) {
+        close_sock(from_raw(listen_sock_));
+        listen_sock_ = -1;
+    }
+    if (disc_sock_ >= 0) {
+        close_sock(from_raw(disc_sock_));
+        disc_sock_ = -1;
+    }
+    {
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        for (intptr_t cs : active_clients_) {
+            close_sock(from_raw(cs));
+        }
+        active_clients_.clear();
+    }
+    if (accept_thread_.joinable()) accept_thread_.join();
+    if (disc_thread_.joinable()) disc_thread_.join();
+}
+
+void UllcCamServer::set_callbacks(LV_UllcOnStartCallback on_start,
+                                  LV_UllcOnReconfigCallback on_reconfig,
+                                  LV_UllcOnStopCallback on_stop,
+                                  void* user_data) {
+    std::lock_guard<std::mutex> lk(cb_mu_);
+    on_start_    = on_start;
+    on_reconfig_ = on_reconfig;
+    on_stop_     = on_stop;
+    cb_user_     = user_data;
+}
+
+void UllcCamServer::update_state(uint8_t tally_state, const LV_UllcEpochInfo* latest_epoch) {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    tally_state_ = tally_state;
+    if (latest_epoch) {
+        latest_epoch_ = *latest_epoch;
+        has_epoch_    = true;
+    }
+}
+
+int UllcCamServer::broadcast_epoch_info(const LV_UllcEpochInfo& info) {
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        latest_epoch_ = info;
+        has_epoch_    = true;
+    }
+    uint8_t wire[kWireEpochBytes]{};
+    pack_epoch_info(info, wire);
+
+    std::lock_guard<std::mutex> clk(clients_mu_);
+    int sent_cnt = 0;
+    for (auto it = active_clients_.begin(); it != active_clients_.end();) {
+        SockT s = from_raw(*it);
+        if (send_lvsp_frame(s, kMsgUllcEpochInfo, wire, kWireEpochBytes, 80)) {
+            ++sent_cnt;
+            ++it;
+        } else {
+            close_sock(s);
+            it = active_clients_.erase(it);
+        }
+    }
+    return sent_cnt;
+}
+
+void UllcCamServer::tcp_accept_loop() {
+    const SockT ls = from_raw(listen_sock_);
+    while (running_.load(std::memory_order_acquire)) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(ls, &rfds);
+        timeval tv{0, 100'000}; // 100 ms
+        if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) <= 0) {
+            continue;
+        }
+        sockaddr_in peer{};
+#if defined(_WIN32)
+        int plen = sizeof(peer);
+#else
+        socklen_t plen = sizeof(peer);
+#endif
+        SockT cs = ::accept(ls, reinterpret_cast<sockaddr*>(&peer), &plen);
+        if (cs == kBadSock) continue;
+        set_sock_nosigpipe_and_nodelay(cs);
+        (void)set_nonblocking(cs, true);
+        const intptr_t raw_cs = to_raw(cs);
+        {
+            std::lock_guard<std::mutex> lk(clients_mu_);
+            active_clients_.push_back(raw_cs);
+        }
+        std::thread(&UllcCamServer::handle_client_socket, this, raw_cs).detach();
+    }
+}
+
+void UllcCamServer::handle_client_socket(intptr_t raw_sock) {
+    SockT s = from_raw(raw_sock);
+    while (running_.load(std::memory_order_acquire)) {
+        uint8_t mtype = 0u;
+        std::vector<uint8_t> pay;
+        if (!recv_lvsp_frame_blocking(s, mtype, pay, 1500)) {
+            // Check if socket is still open (idle keep-open between commands) or closed by peer
+            char peek_c = 0;
+            const auto pn = ::recv(s, &peek_c, 1, MSG_PEEK);
+            if (pn == 0 || (pn < 0 && !sock_would_block())) break;
+            continue;
+        }
+
+        if (mtype == kMsgUllcStart) {
+            LV_UllcStartCmd cmd{};
+            if (unpack_start_cmd(pay, cmd)) {
+                if (cmd.stream_id == 0u) cmd.stream_id = stream_id_;
+                LV_UllcStartAck ack{};
+                ack.status    = -1;
+                ack.stream_id = cmd.stream_id;
+                ack.epoch_id  = 1u;
+                copy_cstr(ack.camera_uuid, sizeof(ack.camera_uuid), uuid_.c_str());
+                copy_cstr(ack.camera_name, sizeof(ack.camera_name), name_.c_str());
+
+                LV_UllcOnStartCallback cb = nullptr;
+                void* ud = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(cb_mu_);
+                    cb = on_start_;
+                    ud = cb_user_;
+                }
+                if (cb) {
+                    ack.status = cb(&cmd, &ack, ud);
+                } else {
+                    ack.status = 0;
+                }
+                uint8_t wire_ack[kWireStartAckBytes]{};
+                pack_start_ack(ack, wire_ack);
+                (void)send_lvsp_frame(s, kMsgUllcStartAck, wire_ack, kWireStartAckBytes, 300);
+            }
+        } else if (mtype == kMsgUllcReconfig) {
+            LV_UllcReconfigCmd rcmd{};
+            if (unpack_reconfig(pay, rcmd)) {
+                LV_UllcOnReconfigCallback cb = nullptr;
+                void* ud = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(cb_mu_);
+                    cb = on_reconfig_;
+                    ud = cb_user_;
+                }
+                if (cb) cb(&rcmd, ud);
+            }
+        } else if (mtype == kMsgUllcStop) {
+            LV_UllcStopCmd scmd{};
+            if (pay.size() >= kWireStopBytes) {
+                scmd.stream_id = r16(pay.data() + 0u);
+                scmd.reason    = r16(pay.data() + 2u);
+                LV_UllcOnStopCallback cb = nullptr;
+                void* ud = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(cb_mu_);
+                    cb = on_stop_;
+                    ud = cb_user_;
+                }
+                if (cb) cb(&scmd, ud);
+            }
+            break;
+        } else if (mtype == kMsgCameraQuery) {
+            uint8_t wire[kWireCamInfoBytes]{};
+            w16(wire + 0u, bound_port_.load(std::memory_order_acquire));
+            w16(wire + 2u, stream_id_);
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                wire[4] = tally_state_;
+            }
+            wire[5] = contains_icase(codecs_.c_str(), "ullc") ? 1u : 0u;
+            std::memcpy(wire + 8u,   uuid_.c_str(),   std::min<size_t>(47u, uuid_.size()));
+            std::memcpy(wire + 56u,  name_.c_str(),   std::min<size_t>(63u, name_.size()));
+            std::memcpy(wire + 120u, codecs_.c_str(), std::min<size_t>(47u, codecs_.size()));
+            (void)send_lvsp_frame(s, kMsgCameraInfo, wire, kWireCamInfoBytes, 200);
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(clients_mu_);
+    auto it = std::find(active_clients_.begin(), active_clients_.end(), raw_sock);
+    if (it != active_clients_.end()) {
+        close_sock(s);
+        active_clients_.erase(it);
+    }
+}
+
+void UllcCamServer::udp_discovery_loop() {
+    const SockT ds = from_raw(disc_sock_);
+    const size_t pfx_len = std::strlen(kCamDiscProbePrefix);
+    char rx_buf[512]{};
+
+    while (running_.load(std::memory_order_acquire)) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(ds, &rfds);
+        timeval tv{0, 100'000};
+        if (::select(static_cast<int>(ds) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+
+        sockaddr_in from{};
+#if defined(_WIN32)
+        int flen = sizeof(from);
+#else
+        socklen_t flen = sizeof(from);
+#endif
+        const auto n = ::recvfrom(ds, rx_buf, sizeof(rx_buf) - 1, 0,
+                                  reinterpret_cast<sockaddr*>(&from), &flen);
+        if (n <= static_cast<int>(pfx_len)) continue;
+        rx_buf[n] = '\0';
+        if (std::strncmp(rx_buf, kCamDiscProbePrefix, pfx_len) != 0) continue;
+
+        const char* token = rx_buf + pfx_len;
+        uint8_t tally = 0u;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            tally = tally_state_;
+        }
+        char resp[384]{};
+        const int rlen = std::snprintf(resp, sizeof(resp), "%s%s|%u|%s|%s|%u|%s",
+                                       kCamDiscRespPrefix,
+                                       token,
+                                       unsigned(bound_port_.load(std::memory_order_acquire)),
+                                       uuid_.c_str(),
+                                       codecs_.c_str(),
+                                       unsigned(tally),
+                                       name_.c_str());
+        if (rlen > 0) {
+            (void)::sendto(ds, resp, std::min<int>(rlen, int(sizeof(resp) - 1)), 0,
+                           reinterpret_cast<const sockaddr*>(&from), flen);
+        }
+    }
+}
+
+// ==============================================================================
+// UllcPcClient (Studio PC Primary LVSP TCP Client)
+// ==============================================================================
+UllcPcClient::UllcPcClient() = default;
+UllcPcClient::~UllcPcClient() { disconnect(); }
+
+void UllcPcClient::disconnect() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (sock_ >= 0) {
+        close_sock(from_raw(sock_));
+        sock_ = -1;
+    }
+    rx_accum_.clear();
+    epoch_queue_.clear();
+}
+
+bool UllcPcClient::is_connected() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return sock_ >= 0;
+}
+
+int UllcPcClient::connect_and_get_routed_ip(const char* camera_ip,
+                                            uint16_t lvsp_port,
+                                            char* out_routed_local_ip,
+                                            size_t cap,
+                                            int timeout_ms) {
+    disconnect();
+    if (!camera_ip || !*camera_ip) return LV_ERR_INVALID_ARG;
+    const uint16_t port = (lvsp_port > 0u) ? lvsp_port : uint16_t(LV_DEFAULT_LVSP_CTRL_PORT);
+    std::string local_ip;
+    SockT s = connect_tcp_timeout(camera_ip, port, timeout_ms, &local_ip);
+    if (s == kBadSock || local_ip.empty()) {
+        if (s != kBadSock) close_sock(s);
+        return LV_ERR_SOCKET;
+    }
+
+    std::lock_guard<std::mutex> lk(mu_);
+    sock_            = to_raw(s);
+    routed_local_ip_ = local_ip;
+    camera_ip_       = camera_ip;
+    camera_port_     = port;
+    copy_cstr(out_routed_local_ip, cap, local_ip.c_str());
+    return LV_OK;
+}
+
+int UllcPcClient::send_start(const LV_UllcStartCmd& cmd, LV_UllcStartAck& out_ack, int timeout_ms) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (sock_ < 0) return LV_ERR_NOT_RUNNING;
+    SockT s = from_raw(sock_);
+
+    LV_UllcStartCmd eff = cmd;
+    if (!eff.rx_ipv4[0] && !routed_local_ip_.empty()) {
+        copy_cstr(eff.rx_ipv4, sizeof(eff.rx_ipv4), routed_local_ip_.c_str());
+    }
+    uint8_t wire[kWireStartBytes]{};
+    pack_start_cmd(eff, wire);
+    if (!send_lvsp_frame(s, kMsgUllcStart, wire, kWireStartBytes, timeout_ms)) {
+        close_sock(s);
+        sock_ = -1;
+        return LV_ERR_SOCKET;
+    }
+
+    const uint64_t dl = steady_ms() + static_cast<uint64_t>(std::max(50, timeout_ms));
+    while (steady_ms() < dl) {
+        uint8_t mtype = 0u;
+        std::vector<uint8_t> pay;
+        const int rem = static_cast<int>(dl - steady_ms());
+        if (!recv_lvsp_frame_blocking(s, mtype, pay, std::max(20, rem))) {
+            return LV_ERR_SOCKET;
+        }
+        if (mtype == kMsgUllcStartAck && unpack_start_ack(pay, out_ack)) {
+            return (out_ack.status == 0) ? LV_OK : LV_ERR_INTERNAL;
+        }
+        if (mtype == kMsgUllcEpochInfo) {
+            LV_UllcEpochInfo ep{};
+            if (unpack_epoch_info(pay, ep)) epoch_queue_.push_back(ep);
+        }
+    }
+    return LV_ERR_SOCKET;
+}
+
+int UllcPcClient::send_reconfig(const LV_UllcReconfigCmd& cmd) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (sock_ < 0) return LV_ERR_NOT_RUNNING;
+    uint8_t wire[kWireReconfigBytes]{};
+    pack_reconfig(cmd, wire);
+    if (!send_lvsp_frame(from_raw(sock_), kMsgUllcReconfig, wire, kWireReconfigBytes, 250)) {
+        close_sock(from_raw(sock_));
+        sock_ = -1;
+        return LV_ERR_SOCKET;
+    }
+    return LV_OK;
+}
+
+int UllcPcClient::poll_epoch_info(LV_UllcEpochInfo& out_info) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (sock_ >= 0) {
+        SockT s = from_raw(sock_);
+        uint8_t tmp[512];
+        while (true) {
+            const auto n = ::recv(s, reinterpret_cast<char*>(tmp), sizeof(tmp), 0);
+            if (n > 0) {
+                rx_accum_.insert(rx_accum_.end(), tmp, tmp + n);
+            } else {
+                if (n == 0 || !sock_would_block()) {
+                    close_sock(s);
+                    sock_ = -1;
+                }
+                break;
+            }
+        }
+        while (rx_accum_.size() >= kLvspFrameHdrBytes) {
+            if (r32(rx_accum_.data()) != kLvspWireMagic) {
+                rx_accum_.clear();
+                break;
+            }
+            const uint8_t  mtype = rx_accum_[4];
+            const uint16_t plen  = r16(rx_accum_.data() + 6u);
+            if (rx_accum_.size() < kLvspFrameHdrBytes + plen) break;
+            std::vector<uint8_t> pay(rx_accum_.begin() + kLvspFrameHdrBytes,
+                                     rx_accum_.begin() + kLvspFrameHdrBytes + plen);
+            rx_accum_.erase(rx_accum_.begin(), rx_accum_.begin() + kLvspFrameHdrBytes + plen);
+            if (mtype == kMsgUllcEpochInfo) {
+                LV_UllcEpochInfo ep{};
+                if (unpack_epoch_info(pay, ep)) {
+                    if (epoch_queue_.size() >= 32u) epoch_queue_.pop_front();
+                    epoch_queue_.push_back(ep);
+                }
+            }
+        }
+    }
+    if (epoch_queue_.empty()) return 0;
+    out_info = epoch_queue_.front();
+    epoch_queue_.pop_front();
+    return 1;
+}
+
+int UllcPcClient::send_stop_direct(const char* camera_ip,
+                                   uint16_t lvsp_port,
+                                   const LV_UllcStopCmd& cmd,
+                                   int timeout_ms) {
+    if (!camera_ip || !*camera_ip) return LV_ERR_INVALID_ARG;
+    const uint16_t port = (lvsp_port > 0u) ? lvsp_port : uint16_t(LV_DEFAULT_LVSP_CTRL_PORT);
+    SockT s = connect_tcp_timeout(camera_ip, port, timeout_ms, nullptr);
+    if (s == kBadSock) return LV_ERR_SOCKET;
+    uint8_t wire[kWireStopBytes]{};
+    w16(wire + 0u, cmd.stream_id);
+    w16(wire + 2u, cmd.reason);
+    const bool ok = send_lvsp_frame(s, kMsgUllcStop, wire, kWireStopBytes, timeout_ms);
+    close_sock(s);
+    return ok ? LV_OK : LV_ERR_SOCKET;
+}
+
+// ==============================================================================
+// Dual-Engine Camera Discovery (`_lanvid._tcp` mDNS DNS-SD + `LVCAM_PRB` UDP)
+// ==============================================================================
+int discover_lanvid_cameras(int timeout_ms, LV_DiscoveredCamera* out_cams, int max_cams) {
+    if (!out_cams || max_cams <= 0) return 0;
+    ensure_sockets_init();
+
+    SockT udp_sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (udp_sock == kBadSock) return 0;
+    int one = 1;
+    (void)::setsockopt(udp_sock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&one), sizeof(one));
+    (void)::setsockopt(udp_sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+    sockaddr_in any{};
+    any.sin_family      = AF_INET;
+    any.sin_addr.s_addr = htonl(INADDR_ANY);
+    any.sin_port        = 0;
+    (void)::bind(udp_sock, reinterpret_cast<const sockaddr*>(&any), sizeof(any));
+    (void)set_nonblocking(udp_sock, true);
+
+    SockT mdns_sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (mdns_sock != kBadSock) {
+        (void)::setsockopt(mdns_sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+        (void)::bind(mdns_sock, reinterpret_cast<const sockaddr*>(&any), sizeof(any));
+        (void)set_nonblocking(mdns_sock, true);
+    }
+
+    const uint64_t t0 = steady_ms();
+    char probe_pkt[64]{};
+    const int probe_len = std::snprintf(probe_pkt, sizeof(probe_pkt), "%s%llu",
+                                        kCamDiscProbePrefix, static_cast<unsigned long long>(t0));
+
+    uint8_t mdns_q[64]{};
+    const size_t mdns_q_len = build_mdns_lanvid_ptr_query(mdns_q);
+    sockaddr_in mdns_dst{};
+    mdns_dst.sin_family = AF_INET;
+    mdns_dst.sin_port   = htons(5353);
+    (void)::inet_pton(AF_INET, "224.0.0.251", &mdns_dst.sin_addr);
+
+    const auto ifaces = list_network_interfaces();
+    auto send_queries = [&]() {
+        // 1) Localhost loopback (supports local unit tests + USB reverse tether)
+        sockaddr_in lo{};
+        lo.sin_family      = AF_INET;
+        lo.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        lo.sin_port        = htons(LV_CAMERA_DISCOVERY_PORT);
+        (void)::sendto(udp_sock, probe_pkt, probe_len, 0, reinterpret_cast<const sockaddr*>(&lo), sizeof(lo));
+
+        // 2) Directed subnet broadcast + per-NIC mDNS `_lanvid._tcp.local.` multicast across all UP interfaces
+        for (const auto& nif : ifaces) {
+            if (nif.is_loopback) continue;
+            if (!nif.broadcast_ipv4.empty()) {
+                sockaddr_in bc{};
+                bc.sin_family = AF_INET;
+                bc.sin_port   = htons(LV_CAMERA_DISCOVERY_PORT);
+                if (::inet_pton(AF_INET, nif.broadcast_ipv4.c_str(), &bc.sin_addr) == 1) {
+                    (void)::sendto(udp_sock, probe_pkt, probe_len, 0, reinterpret_cast<const sockaddr*>(&bc), sizeof(bc));
+                }
+            }
+            if (mdns_sock != kBadSock && !nif.ipv4.empty()) {
+                in_addr mif{};
+                if (::inet_pton(AF_INET, nif.ipv4.c_str(), &mif) == 1) {
+                    (void)::setsockopt(mdns_sock, IPPROTO_IP, IP_MULTICAST_IF,
+                                       reinterpret_cast<const char*>(&mif), sizeof(mif));
+                    (void)::sendto(mdns_sock, reinterpret_cast<const char*>(mdns_q),
+                                   static_cast<int>(mdns_q_len), 0,
+                                   reinterpret_cast<const sockaddr*>(&mdns_dst), sizeof(mdns_dst));
+                }
+            }
+        }
+        if (mdns_sock != kBadSock) {
+            (void)::sendto(mdns_sock, reinterpret_cast<const char*>(mdns_q),
+                           static_cast<int>(mdns_q_len), 0,
+                           reinterpret_cast<const sockaddr*>(&mdns_dst), sizeof(mdns_dst));
+        }
+    };
+
+    send_queries();
+    const uint64_t total_ms = static_cast<uint64_t>(std::clamp(timeout_ms, 40, 2500));
+    const uint64_t deadline = t0 + total_ms;
+    bool sent_retry = false;
+
+    std::vector<LV_DiscoveredCamera> found;
+    found.reserve(static_cast<size_t>(std::min(max_cams, 16)));
+    const size_t rsp_pfx_len = std::strlen(kCamDiscRespPrefix);
+
+    while (steady_ms() < deadline) {
+        const uint64_t now = steady_ms();
+        if (!sent_retry && (now - t0) >= total_ms / 2u) {
+            send_queries();
+            sent_retry = true;
+        }
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(udp_sock, &rfds);
+        int max_fd = static_cast<int>(udp_sock);
+        if (mdns_sock != kBadSock) {
+            FD_SET(mdns_sock, &rfds);
+            max_fd = std::max(max_fd, static_cast<int>(mdns_sock));
+        }
+        timeval tv{};
+        const uint64_t rem = std::min<uint64_t>(25ull, deadline - now);
+        tv.tv_sec  = 0;
+        tv.tv_usec = static_cast<int>(rem * 1000ull);
+        if (::select(max_fd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+
+        if (FD_ISSET(udp_sock, &rfds)) {
+            char buf[512]{};
+            sockaddr_in from{};
+#if defined(_WIN32)
+            int flen = sizeof(from);
+#else
+            socklen_t flen = sizeof(from);
+#endif
+            while (true) {
+                const auto n = ::recvfrom(udp_sock, buf, sizeof(buf) - 1, 0,
+                                          reinterpret_cast<sockaddr*>(&from), &flen);
+                if (n <= static_cast<int>(rsp_pfx_len)) break;
+                buf[n] = '\0';
+                if (std::strncmp(buf, kCamDiscRespPrefix, rsp_pfx_len) != 0) continue;
+
+                // Format: LVCAM_RSP|<token>|<lvsp_port>|<uuid>|<codecs>|<tally>|<name>
+                std::vector<std::string> parts;
+                const char* p = buf + rsp_pfx_len;
+                while (parts.size() < 5u) {
+                    const char* bar = std::strchr(p, '|');
+                    if (!bar) break;
+                    parts.emplace_back(p, static_cast<size_t>(bar - p));
+                    p = bar + 1;
+                }
+                parts.emplace_back(p);
+                if (parts.size() >= 6u) {
+                    LV_DiscoveredCamera cam{};
+                    char ip_s[INET_ADDRSTRLEN]{};
+                    ::inet_ntop(AF_INET, &from.sin_addr, ip_s, sizeof(ip_s));
+                    copy_cstr(cam.ip,     sizeof(cam.ip),     ip_s);
+                    copy_cstr(cam.uuid,   sizeof(cam.uuid),   parts[2].c_str());
+                    copy_cstr(cam.codecs, sizeof(cam.codecs), parts[3].c_str());
+                    copy_cstr(cam.name,   sizeof(cam.name),   parts[5].c_str());
+                    const int lp = std::atoi(parts[1].c_str());
+                    cam.lvsp_port     = static_cast<uint16_t>((lp > 0 && lp < 65536) ? lp : LV_DEFAULT_LVSP_CTRL_PORT);
+                    cam.stream_id     = fnv1a_16_nonzero_uuid(cam.uuid);
+                    cam.supports_ullc = contains_icase(cam.codecs, "ullc") ? 1u : 0u;
+                    cam.tally_state   = static_cast<uint8_t>(std::clamp(std::atoi(parts[4].c_str()), 0, 2));
+                    cam.rtt_ms        = static_cast<uint16_t>(std::max<uint64_t>(1ull, steady_ms() - t0));
+                    merge_camera(found, max_cams, cam);
+                }
+            }
+        }
+
+        if (mdns_sock != kBadSock && FD_ISSET(mdns_sock, &rfds)) {
+            uint8_t mpkt[1500]{};
+            sockaddr_in from{};
+#if defined(_WIN32)
+            int flen = sizeof(from);
+#else
+            socklen_t flen = sizeof(from);
+#endif
+            while (true) {
+                const auto n = ::recvfrom(mdns_sock, reinterpret_cast<char*>(mpkt), sizeof(mpkt), 0,
+                                          reinterpret_cast<sockaddr*>(&from), &flen);
+                if (n <= 12) break;
+                char ip_s[INET_ADDRSTRLEN]{};
+                ::inet_ntop(AF_INET, &from.sin_addr, ip_s, sizeof(ip_s));
+                LV_DiscoveredCamera cam{};
+                if (parse_mdns_lanvid_response(mpkt, static_cast<size_t>(n), ip_s, cam)) {
+                    cam.rtt_ms = static_cast<uint16_t>(std::max<uint64_t>(1ull, steady_ms() - t0));
+                    merge_camera(found, max_cams, cam);
+                }
+            }
+        }
+    }
+
+    close_sock(udp_sock);
+    if (mdns_sock != kBadSock) close_sock(mdns_sock);
+
+    const int cnt = std::min<int>(static_cast<int>(found.size()), max_cams);
+    for (int i = 0; i < cnt; ++i) {
+        out_cams[i] = found[static_cast<size_t>(i)];
+    }
+    return cnt;
+}
+
+int query_lanvid_camera_ip(const char* camera_ip, uint16_t lvsp_port,
+                           LV_DiscoveredCamera* out_cam, int timeout_ms) {
+    if (!camera_ip || !*camera_ip || !out_cam) return LV_ERR_INVALID_ARG;
+    const uint16_t port = (lvsp_port > 0u) ? lvsp_port : uint16_t(LV_DEFAULT_LVSP_CTRL_PORT);
+    const uint64_t t0 = steady_ms();
+    SockT s = connect_tcp_timeout(camera_ip, port, timeout_ms, nullptr);
+    if (s == kBadSock) return LV_ERR_SOCKET;
+    if (!send_lvsp_frame(s, kMsgCameraQuery, nullptr, 0u, timeout_ms)) {
+        close_sock(s);
+        return LV_ERR_SOCKET;
+    }
+    uint8_t mtype = 0u;
+    std::vector<uint8_t> pay;
+    const bool ok = recv_lvsp_frame_blocking(s, mtype, pay, timeout_ms);
+    close_sock(s);
+    if (!ok || mtype != kMsgCameraInfo || pay.size() < kWireCamInfoBytes) {
+        return LV_ERR_SOCKET;
+    }
+
+    std::memset(out_cam, 0, sizeof(*out_cam));
+    out_cam->lvsp_port     = r16(pay.data() + 0u);
+    out_cam->stream_id     = r16(pay.data() + 2u);
+    out_cam->tally_state   = pay[4];
+    out_cam->supports_ullc = pay[5];
+    copy_cstr(out_cam->ip, sizeof(out_cam->ip), camera_ip);
+    std::memcpy(out_cam->uuid,   pay.data() + 8u,   47u); out_cam->uuid[47]   = '\0';
+    std::memcpy(out_cam->name,   pay.data() + 56u,  63u); out_cam->name[63]   = '\0';
+    std::memcpy(out_cam->codecs, pay.data() + 120u, 47u); out_cam->codecs[47] = '\0';
+    if (out_cam->stream_id == 0u) {
+        out_cam->stream_id = fnv1a_16_nonzero_uuid(out_cam->uuid);
+    }
+    out_cam->rtt_ms = static_cast<uint16_t>(std::max<uint64_t>(1ull, steady_ms() - t0));
+    return LV_OK;
+}
+
+} // namespace lv

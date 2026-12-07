@@ -39,9 +39,23 @@ enum class CaptureSource(val title: String, val shortLabel: String) {
 }
 
 enum class VideoCodecOption(val id: Int, val title: String, val shortLabel: String) {
-    DCT(0, "LanVid DCT", "DCT"),
-    H264(1, "H.264 HW", "H264"),
-    H265(2, "H.265 HW", "H265")
+    ULLC(3, "ULLC v12.2 (Ultra-Low Latency)", "ULLC"),
+    H265(2, "HEVC", "HEVC"),
+    H264(1, "H.264", "H264"),
+    SRT(1, "SRT", "SRT"),
+    NDI(0, "NDI", "NDI"),
+    DCT(0, "LanVid DCT", "DCT")
+}
+
+enum class UllcBitrateProfile(val title: String, val shortLabel: String, val onAirMbps: Int, val autoTally: Boolean) {
+    AUTO_TALLY("Авто Tally (35 / 12 Мбіт/с)", "35/12M", 35, true),
+    MBPS_25("25 Мбіт/с", "25M", 25, false),
+    MBPS_35("35 Мбіт/с (Студія)", "35M", 35, false),
+    MBPS_50("50 Мбіт/с", "50M", 50, false),
+    MBPS_65("65 Мбіт/с (Максимум)", "65M", 65, false);
+
+    val onAirKbps: Int get() = onAirMbps * 1000
+    val previewKbps: Int get() = if (autoTally) 12_000 else onAirKbps
 }
 
 enum class AudioSourceOption(val id: Int, val title: String) {
@@ -68,9 +82,10 @@ data class HudUiState(
     val mode: BroadcastMode = BroadcastMode.SENDER,
     val source: CaptureSource = CaptureSource.BACK_CAM,
     val resolution: ResolutionPreset = ResolutionPreset.FHD_1080,
-    val audioSource: AudioSourceOption = AudioSourceOption.OFF,
-    val codec: VideoCodecOption = VideoCodecOption.H265,
-    val bitrateMbps: Double = 20.0,
+    val audioSource: AudioSourceOption = AudioSourceOption.MIC,
+    val codec: VideoCodecOption = VideoCodecOption.ULLC,
+    val ullcProfile: UllcBitrateProfile = UllcBitrateProfile.AUTO_TALLY,
+    val bitrateMbps: Double = 35.0,
     val quality: Int = 80,
     val fecGroup: Int = 6,
     val adaptive: Boolean = true,
@@ -115,7 +130,11 @@ data class HudUiState(
 
     fun toolSummary(tool: HudTool): String = when (tool) {
         HudTool.SOURCE -> if (mode == BroadcastMode.SENDER) source.shortLabel else "RX"
-        HudTool.CODEC -> if (codec == VideoCodecOption.DCT) "Q$quality" else "${codec.shortLabel} ${bitrateMbps.toInt()}M"
+        HudTool.CODEC -> when (codec) {
+            VideoCodecOption.ULLC -> "ULLC ${ullcProfile.shortLabel}"
+            VideoCodecOption.DCT -> "Q$quality"
+            else -> "${codec.shortLabel} ${bitrateMbps.toInt()}M"
+        }
         HudTool.NETWORK -> if (mode == BroadcastMode.SENDER) {
             val cnt = activeVideoReceiverCount
             val base = if (destName.isNotBlank()) destName.take(7) else if (destIp.isNotBlank()) ":${destPort}" else "Пошук"
@@ -428,32 +447,85 @@ fun ToolPanel(
                 }
 
                 HudTool.CODEC -> {
-                    SectionHeader("Відеокодек")
-                    Segments(VideoCodecOption.entries, ui.codec, { it.title }) {
-                        onUpdate(ui.copy(codec = it))
+                    SectionHeader("Протокол і відеокодек")
+                    Segments(
+                        listOf(
+                            VideoCodecOption.ULLC,
+                            VideoCodecOption.H265,
+                            VideoCodecOption.H264,
+                            VideoCodecOption.SRT,
+                            VideoCodecOption.NDI
+                        ),
+                        if (ui.codec == VideoCodecOption.DCT) VideoCodecOption.NDI else ui.codec,
+                        { it.title }
+                    ) { chosen ->
+                        val nextRes = if (chosen == VideoCodecOption.ULLC && ui.resolution == ResolutionPreset.UHD_4K) {
+                            ResolutionPreset.FHD_1080
+                        } else ui.resolution
+                        onUpdate(ui.copy(codec = chosen, resolution = nextRes))
                     }
-                    if (ui.codec != VideoCodecOption.DCT) {
-                        Row2("Бітрейт ${ui.codec.shortLabel}", "${ui.bitrateMbps.toInt()} Мбіт/с")
-                        ValueSlider(ui.bitrateMbps, 1.0..150.0, log = true) {
-                            onUpdate(ui.copy(bitrateMbps = Math.round(it).toDouble().coerceIn(1.0, 150.0)))
+                    if (ui.codec == VideoCodecOption.ULLC) {
+                        SectionHeader("Роздільність ULLC v12.2")
+                        Segments(
+                            listOf(ResolutionPreset.FHD_1080, ResolutionPreset.HD_720),
+                            if (ui.resolution == ResolutionPreset.HD_720) ResolutionPreset.HD_720 else ResolutionPreset.FHD_1080,
+                            { if (it == ResolutionPreset.FHD_1080) "1080p60 (1920×1080)" else "720p60 (1280×720)" }
+                        ) { res ->
+                            onUpdate(ui.copy(resolution = res))
                         }
-                        PresetRow(listOf(15, 35, 50, 80, 100), ui.bitrateMbps.toInt(), { "$it M" }) {
-                            onUpdate(ui.copy(bitrateMbps = it.toDouble()))
+                        SectionHeader("Профіль бітрейту ULLC")
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            UllcBitrateProfile.entries.forEach { prof ->
+                                val sel = ui.ullcProfile == prof
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .background(if (sel) Studio.accentSoft else Studio.surface2, RoundedCornerShape(11.dp))
+                                        .border(0.75.dp, if (sel) Studio.accent else Studio.border, RoundedCornerShape(11.dp))
+                                        .clickableNoRipple {
+                                            onUpdate(ui.copy(ullcProfile = prof, bitrateMbps = prof.onAirMbps.toDouble()))
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        prof.title,
+                                        style = Bm.sans(12.sp, if (sel) FontWeight.SemiBold else FontWeight.Medium),
+                                        color = if (sel) Studio.text else Studio.text2
+                                    )
+                                    Text(
+                                        if (prof.autoTally) "ON AIR 35M · PVW 12M" else "${prof.onAirMbps} Мбіт/с",
+                                        style = Bm.mono(10.5.sp, FontWeight.SemiBold),
+                                        color = if (sel) Studio.accent else Studio.text3
+                                    )
+                                }
+                            }
                         }
-                    }
-                    Row2(
-                        if (ui.codec == VideoCodecOption.DCT) "Якість DCT" else "Цільова якість AIMD",
-                        "Q${ui.quality}"
-                    )
-                    ValueSlider(ui.quality.toDouble(), 30.0..95.0) {
-                        onUpdate(ui.copy(quality = Math.round(it).toInt().coerceIn(30, 95)))
-                    }
-                    Row2("Корекція помилок (XOR FEC)", if (ui.fecGroup == 0) "Вимк." else "${ui.fecGroup} пак.")
-                    PresetRow(listOf(0, 4, 6, 8), ui.fecGroup, { if (it == 0) "Вимк." else "FEC $it" }) {
-                        onUpdate(ui.copy(fecGroup = it))
-                    }
-                    SwitchRow("Адаптивна якість (AIMD)", ui.adaptive) {
-                        onUpdate(ui.copy(adaptive = it))
+                    } else {
+                        if (ui.codec != VideoCodecOption.DCT && ui.codec != VideoCodecOption.NDI) {
+                            Row2("Бітрейт ${ui.codec.shortLabel}", "${ui.bitrateMbps.toInt()} Мбіт/с")
+                            ValueSlider(ui.bitrateMbps, 1.0..150.0, log = true) {
+                                onUpdate(ui.copy(bitrateMbps = Math.round(it).toDouble().coerceIn(1.0, 150.0)))
+                            }
+                            PresetRow(listOf(15, 35, 50, 80, 100), ui.bitrateMbps.toInt(), { "$it M" }) {
+                                onUpdate(ui.copy(bitrateMbps = it.toDouble()))
+                            }
+                        }
+                        Row2(
+                            if (ui.codec == VideoCodecOption.DCT || ui.codec == VideoCodecOption.NDI) "Якість DCT" else "Цільова якість AIMD",
+                            "Q${ui.quality}"
+                        )
+                        ValueSlider(ui.quality.toDouble(), 30.0..95.0) {
+                            onUpdate(ui.copy(quality = Math.round(it).toInt().coerceIn(30, 95)))
+                        }
+                        Row2("Корекція помилок (XOR FEC)", if (ui.fecGroup == 0) "Вимк." else "${ui.fecGroup} пак.")
+                        PresetRow(listOf(0, 4, 6, 8), ui.fecGroup, { if (it == 0) "Вимк." else "FEC $it" }) {
+                            onUpdate(ui.copy(fecGroup = it))
+                        }
+                        SwitchRow("Адаптивна якість (AIMD)", ui.adaptive) {
+                            onUpdate(ui.copy(adaptive = it))
+                        }
                     }
                 }
 

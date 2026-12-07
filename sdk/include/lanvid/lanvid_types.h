@@ -218,6 +218,80 @@ typedef struct LvNetInterfaceInfo {
     uint32_t if_index;
 } LvNetInterfaceInfo;
 
+/* ---- Gate M5.2 LVSP ULLC v12.2 Control Signaling & mDNS/NSD Camera Discovery ---- */
+#define LV_DEFAULT_LVSP_CTRL_PORT 5029
+#define LV_CAMERA_DISCOVERY_PORT  5028
+
+typedef struct LV_DiscoveredCamera {
+    char     uuid[48];          /* Stable 128-bit camera UUID */
+    char     name[64];          /* Camera model / friendly name */
+    char     ip[48];            /* Routable IPv4 address */
+    char     codecs[48];        /* Advertised codecs CSV, e.g. "ullc12.2,hevc,h264" */
+    uint16_t lvsp_port;         /* LVSP TCP control port (default 5029) */
+    uint16_t stream_id;         /* Deterministic fnv1a_16_nonzero(uuid) in [1..65535] */
+    uint8_t  supports_ullc;     /* 1 if "ullc12.2" present in codecs */
+    uint8_t  tally_state;       /* 0 = Standby/Ready, 1 = Preview, 2 = Program ON AIR */
+    uint16_t rtt_ms;            /* Discovery round-trip time in ms */
+} LV_DiscoveredCamera;
+
+typedef struct LV_UllcStartCmd {
+    uint16_t stream_id;         /* fnv1a_16_nonzero(camera_uuid) */
+    uint16_t rx_udp_port;       /* PC Primary UDP port in [51220..51235] */
+    uint16_t rx_audio_port;     /* Companion LVSP 48 kHz mic audio UDP port (e.g. 5006, 0=none) */
+    uint16_t rx_intercom_port;  /* Companion duplex Opus Intercom/Tally UDP port (e.g. 5022, 0=none) */
+    char     rx_ipv4[48];       /* Multi-NIC safe PC IPv4 obtained via getsockname() on LVSP TCP socket */
+    uint32_t width;             /* 1920 or 1280 */
+    uint32_t height;            /* 1080 or 720 */
+    uint32_t fps;               /* 60 */
+    uint32_t on_air_kbps;       /* 25000 .. 65000 */
+    uint32_t preview_kbps;      /* 12000 (when auto_tally_bitrate=1) */
+    uint8_t  initial_tally;     /* 0 = Standby, 1 = PreviewOffAir, 2 = ProgramOnAir */
+    uint8_t  auto_tally_bitrate;/* 1 = switch on_air_kbps <-> preview_kbps automatically */
+    uint16_t reserved;
+} LV_UllcStartCmd;
+
+typedef struct LV_UllcStartAck {
+    int32_t  status;               /* 0 = OK, negative = error */
+    uint16_t stream_id;
+    uint16_t canonical_ctrl_port;  /* Camera UDP port receiving QoS2 CS6 C(t) feedback */
+    uint8_t  epoch_id;             /* Initial non-zero epoch_id (1..255) */
+    uint8_t  thermal_level;        /* Android PowerManager thermal status (0..6) */
+    uint16_t sensor_fps_x10;       /* e.g. 600 = 60.0 fps */
+    uint32_t t_hal_p50_us;         /* Measured camera HAL pipeline latency in us */
+    char     camera_uuid[48];
+    char     camera_name[64];
+} LV_UllcStartAck;
+
+typedef struct LV_UllcReconfigCmd {
+    uint16_t stream_id;
+    uint8_t  auto_tally_bitrate;
+    uint8_t  reserved;
+    uint32_t on_air_kbps;
+    uint32_t preview_kbps;
+    uint32_t width;
+    uint32_t height;
+    uint32_t fps;
+} LV_UllcReconfigCmd;
+
+typedef struct LV_UllcEpochInfo {
+    uint16_t stream_id;
+    uint8_t  epoch_id;             /* Incremented on lens (0.5x/1x/5x/Front) or resolution switch */
+    uint8_t  thermal_level;        /* 0 = normal, >= 3 = THERMAL_STATUS_SEVERE */
+    uint32_t width;
+    uint32_t height;
+    uint32_t fx_q4;                /* Focal length X in 1/16 px */
+    uint32_t fy_q4;                /* Focal length Y in 1/16 px */
+    uint16_t sensor_fps_x10;
+    uint16_t reserved;
+    uint32_t t_hal_p50_us;         /* Live t_hal_p50 for OBS Lip-Sync Photon-to-OBS readout */
+    uint64_t tx_frames_sent;       /* Confirmed camera TX frames for Windows Firewall UDP block detector */
+} LV_UllcEpochInfo;
+
+typedef struct LV_UllcStopCmd {
+    uint16_t stream_id;
+    uint16_t reason;               /* 0 = last PC consumer closed, 1 = codec switch */
+} LV_UllcStopCmd;
+
 /* Returns human-readable static string describing an LV_ErrorCode. */
 LV_API const char* lv_error_string(int err);
 
