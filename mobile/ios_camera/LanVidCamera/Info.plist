@@ -43,6 +43,7 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_lanvid._udp</string>
+		<string>_lanvid._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>LanVid Camera uses your iPhone camera for professional cinema video capture and low-latency streaming to LanVid Video / Studio on your local network.</string>

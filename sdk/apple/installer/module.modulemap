@@ -2,6 +2,7 @@ framework module LanVidCore {
     umbrella header "lanvid_sdk.h"
     header "lanvid_export.h"
     header "lanvid_types.h"
+    header "ullc_ios_c_api.h"
     header "ullc_lab_c_api.h"
     export *
     module * { export * }

@@ -722,13 +722,58 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published var codec: CineCodec = .hevc {
         didSet {
             guard oldValue != codec else { return }
+            if codec == .ullc {
+                if duoMode.isMultiCam {
+                    duoMode = .singleHUD
+                    showTouchToast(tr("ULLC 60 fps працює в режимі однієї камери", "ULLC 60 fps uses Single Camera mode"), icon: "bolt.fill")
+                }
+                if resolution == .uhd4k { resolution = .fhd1080 }
+                if fps != 60 { fps = 60 }
+                if !isStreaming && videoPort == 5006 {
+                    videoPort = 51220
+                }
+            } else if oldValue == .ullc {
+                if !isStreaming && videoPort == 51220 {
+                    videoPort = 5006
+                }
+            }
             if !isApplyingRemoteSync {
                 sendLocalConfigSyncToStudio()
                 if isStreaming && !isDemoMode {
-                    // Instant zero-disconnect codec switch on the exact same UDP socket & port!
-                    applyLiveEncoderChange(updateCapture: false, updateCodec: true, forceKeyframe: true)
+                    if oldValue == .ullc || codec == .ullc {
+                        startLiveStreamingAuthorized()
+                    } else {
+                        // Instant zero-disconnect codec switch on the exact same UDP socket & port!
+                        applyLiveEncoderChange(updateCapture: false, updateCodec: true, forceKeyframe: true)
+                    }
+                } else if isPreviewActive && !isDemoMode && duoMode != .duoCompanion {
+                    configureAndStartCapture()
                 }
             }
+        }
+    }
+    @Published var ullcBitrateProfile: UllcBitrateProfile = .autoTally {
+        didSet {
+            guard oldValue != ullcBitrateProfile else { return }
+            UserDefaults.standard.set(ullcBitrateProfile.rawValue, forKey: "cam_ullc_profile")
+            let targetMbps = Double(ullcBitrateProfile.onAirKbps) / 1000.0
+            if abs(bitrateMbps - targetMbps) >= 0.5 {
+                bitrateMbps = targetMbps
+            }
+            ullcTxLock.lock()
+            if let utx = ullcTxHandle, lv_ios_ullc_tx_is_running(utx) != 0 {
+                let w = UInt32(resolution == .hd720 ? 1280 : 1920)
+                let h = UInt32(resolution == .hd720 ? 720 : 1080)
+                _ = lv_ios_ullc_tx_reconfigure(
+                    utx,
+                    ullcBitrateProfile.onAirKbps,
+                    ullcBitrateProfile.previewKbps,
+                    ullcBitrateProfile == .autoTally ? 1 : 0,
+                    w,
+                    h
+                )
+            }
+            ullcTxLock.unlock()
         }
     }
     @Published var bitrateMbps: Double = 20.0 {
@@ -839,6 +884,7 @@ final class CameraEngine: NSObject, ObservableObject {
     private nonisolated(unsafe) var configuredResolution: CineResolution?
     private nonisolated(unsafe) var configuredFps: Int = 0
     private nonisolated(unsafe) var configuredMultiCam = false
+    private nonisolated(unsafe) var configuredUllcMode = false
     private var sessionObservers: [NSObjectProtocol] = []
 
     // Haptics & Reticle auto-hide tasks
@@ -853,6 +899,16 @@ final class CameraEngine: NSObject, ObservableObject {
     // MARK: - LanVidCore C ABI Handles (all cross-thread access guarded by locks)
     private let senderLock = NSLock()
     private nonisolated(unsafe) var senderHandle: OpaquePointer?
+
+    // Gate M6 Live Apple Metal ULLC v12.2 Transmitter & Standby LVSP / Bonjour `_lanvid._tcp` Server
+    private let ullcTxLock = NSLock()
+    private nonisolated(unsafe) var ullcTxHandle: OpaquePointer?
+    private nonisolated(unsafe) var ullcAudioSenderHandle: OpaquePointer?
+    private nonisolated(unsafe) var ullcCamServerHandle: OpaquePointer?
+    nonisolated let cameraUuid: String
+    nonisolated let ullcStreamId: UInt16
+    var ullcAuditSlotHash: Bool = false
+    private var ullcEpochTickCounter: Int = 0
 
     // Real AVFoundation capture-to-delegate pipeline lag (exposes EIS lookahead buffer in real time!)
     private let captureLagLock = NSLock()
@@ -880,9 +936,22 @@ final class CameraEngine: NSObject, ObservableObject {
     override init() {
         let ud = UserDefaults.standard
         self.themeMode = StudioThemeMode(rawValue: ud.string(forKey: "cam_theme_mode") ?? "") ?? .dark
-        self.destIp = ud.string(forKey: "cam_dest_ip") ?? "192.168.1.24"
+        self.destIp = ud.string(forKey: "cam_dest_ip") ?? "198.51.100.24"
         let vp = ud.integer(forKey: "cam_video_port")
         self.videoPort = vp > 0 ? vp : 5006
+        if let savedUllcProf = UllcBitrateProfile(rawValue: ud.string(forKey: "cam_ullc_profile") ?? "") {
+            self.ullcBitrateProfile = savedUllcProf
+        }
+        let persistedUuid: String = {
+            if let existing = ud.string(forKey: "cam_ullc_uuid"), !existing.isEmpty {
+                return existing
+            }
+            let fresh = UUID().uuidString.lowercased()
+            ud.set(fresh, forKey: "cam_ullc_uuid")
+            return fresh
+        }()
+        self.cameraUuid = persistedUuid
+        self.ullcStreamId = persistedUuid.withCString { lv_ullc_stream_id_from_uuid($0) }
         let tp = ud.integer(forKey: "cam_tally_port")
         self.tallyPort = tp > 0 ? tp : 5022
         if let rawExtra = ud.data(forKey: "cam_extra_video_dsts"),
@@ -1022,6 +1091,20 @@ final class CameraEngine: NSObject, ObservableObject {
         // transmits cleanly without hot-mic bleed!
         intercomAudio.onMicFloat = { [weak self] ptr, count in
             guard let self else { return }
+            if self.ullcTxLock.try() {
+                if let aud = self.ullcAudioSenderHandle {
+                    _ = lv_sender_push_audio_chunk(
+                        aud,
+                        UnsafeRawPointer(ptr),
+                        Int32(count),
+                        48_000,
+                        1,
+                        Int32(LV_AUDIO_FORMAT_F32.rawValue),
+                        0
+                    )
+                }
+                self.ullcTxLock.unlock()
+            }
             guard self.tallyLock.try() else { return }
             defer { self.tallyLock.unlock() }
             if let vh = self.intercomHandle ?? self.tallyHandle {
@@ -1054,6 +1137,26 @@ final class CameraEngine: NSObject, ObservableObject {
         if let s {
             lv_sender_stop(s)
             lv_sender_destroy(s)
+        }
+        ullcTxLock.lock()
+        let utx = ullcTxHandle
+        let uaud = ullcAudioSenderHandle
+        let usrv = ullcCamServerHandle
+        ullcTxHandle = nil
+        ullcAudioSenderHandle = nil
+        ullcCamServerHandle = nil
+        ullcTxLock.unlock()
+        if let utx {
+            lv_ios_ullc_tx_stop(utx)
+            lv_ios_ullc_tx_destroy(utx)
+        }
+        if let uaud {
+            lv_sender_stop(uaud)
+            lv_sender_destroy(uaud)
+        }
+        if let usrv {
+            lv_ullc_cam_server_set_callbacks(usrv, nil, nil, nil, nil)
+            lv_ullc_cam_server_destroy(usrv)
         }
         tallyLock.lock()
         let t = tallyHandle
@@ -1108,14 +1211,17 @@ final class CameraEngine: NSObject, ObservableObject {
     // MARK: - Discovery & Demo Cine Studio
 
     func startDiscovery() {
-        browser.start(localRole: duoRole, localLabel: cameraLabel, demoMode: isDemoMode)
+        browser.start(localRole: duoRole, localLabel: cameraLabel, demoMode: isDemoMode, enableDuoListener: duoMode != .singleHUD)
+        if !isDemoMode {
+            ensureUllcCamServerStarted()
+        }
     }
 
     private func autoSelectDiscoveredStudioIfNeeded(_ studios: [DiscoveredStudio]) {
         guard !isStreaming && !isIntercomActive && !isDemoMode, let preferred = studios.first else { return }
         let clean = destIp.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentGone = currentDestinationIsGone(studios, cleanIp: clean)
-        if clean.isEmpty || clean == "192.168.1.24" || (!userManuallyPickedIp && currentGone) {
+        if clean.isEmpty || clean == "198.51.100.24" || (!userManuallyPickedIp && currentGone) {
             isAutoUpdatingDestIp = true
             defer { isAutoUpdatingDestIp = false }
             destIp = preferred.host
@@ -1313,7 +1419,7 @@ final class CameraEngine: NSObject, ObservableObject {
         )
 
         statusText = tr("Demo Cine Studio активна • Без підключення ПК", "Demo Cine Studio active • No PC required")
-        browser.start(localRole: duoRole, localLabel: cameraLabel, demoMode: true)
+        browser.start(localRole: duoRole, localLabel: cameraLabel, demoMode: true, enableDuoListener: false)
         startTelemetryTimer()
     }
 
@@ -1322,7 +1428,8 @@ final class CameraEngine: NSObject, ObservableObject {
         stopIntercom(silent: true)
         stopStreaming(keepPreview: false)
         statusText = tr("Демо завершено • Готово до підключення", "Demo ended • Ready to connect")
-        browser.start(localRole: duoRole, localLabel: cameraLabel, demoMode: false)
+        browser.start(localRole: duoRole, localLabel: cameraLabel, demoMode: false, enableDuoListener: duoMode != .singleHUD)
+        ensureUllcCamServerStarted()
         startLocalPreviewIfAuthorized()
     }
 
@@ -1347,6 +1454,12 @@ final class CameraEngine: NSObject, ObservableObject {
     // MARK: - Multi-Level Image Stabilization (runs asynchronously on sessionQueue)
 
     func setStabilizationLevel(_ level: StabilizationLevel) {
+        if codec == .ullc && level != .off {
+            stabilizationLevel = .off
+            activeHardwareStabilization = .off
+            showTouchToast(tr("ULLC v12.2: програмний буфер EIS вимкнено (OIS активний, 0 мс)", "ULLC v12.2: EIS lookahead forced OFF (OIS active, 0 ms)"), icon: "bolt.shield.fill")
+            return
+        }
         stabilizationLevel = level
         selectionFeedback.selectionChanged()
         if isDemoMode {
@@ -2469,6 +2582,306 @@ final class CameraEngine: NSObject, ObservableObject {
         startLiveStreamingAuthorized()
     }
 
+    // MARK: - Gate M6 Standby LVSP / Bonjour `_lanvid._tcp` Camera Control Server
+
+    func ensureUllcCamServerStarted() {
+        ullcTxLock.lock()
+        let existing = ullcCamServerHandle
+        ullcTxLock.unlock()
+        if existing != nil { return }
+
+        let friendlyName = "\(cameraLabel) (\(UIDevice.current.name))"
+        let srv = cameraUuid.withCString { uuidC in
+            friendlyName.withCString { nameC in
+                "ullc12.2,hevc,h264".withCString { codecsC in
+                    lv_ullc_cam_server_create(uuidC, nameC, codecsC, UInt16(LV_DEFAULT_LVSP_CTRL_PORT))
+                }
+            }
+        }
+        guard let srv else { return }
+
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        lv_ullc_cam_server_set_callbacks(
+            srv,
+            { cmdPtr, ackPtr, userData -> Int32 in
+                guard let cmdPtr, let ackPtr, let userData else { return -1 }
+                let engine = Unmanaged<CameraEngine>.fromOpaque(userData).takeUnretainedValue()
+                return engine.handleLvspStartOnServerThread(cmd: cmdPtr.pointee, outAck: ackPtr)
+            },
+            { cmdPtr, userData in
+                guard let cmdPtr, let userData else { return }
+                let rcmd = cmdPtr.pointee
+                let engine = Unmanaged<CameraEngine>.fromOpaque(userData).takeUnretainedValue()
+                engine.handleLvspReconfigOnServerThread(cmd: rcmd)
+            },
+            { cmdPtr, userData in
+                guard let userData else { return }
+                let scmd = cmdPtr?.pointee ?? LV_UllcStopCmd()
+                let engine = Unmanaged<CameraEngine>.fromOpaque(userData).takeUnretainedValue()
+                Task { @MainActor in
+                    engine.handleLvspStopOnMain(cmd: scmd)
+                }
+            },
+            ctx
+        )
+
+        ullcTxLock.lock()
+        ullcCamServerHandle = srv
+        ullcTxLock.unlock()
+    }
+
+    private nonisolated func handleLvspStartOnServerThread(
+        cmd: LV_UllcStartCmd,
+        outAck: UnsafeMutablePointer<LV_UllcStartAck>
+    ) -> Int32 {
+        let rxIp = withUnsafePointer(to: cmd.rx_ipv4) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 48) { String(cString: $0) }
+        }.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rxIp.isEmpty, cmd.rx_udp_port > 0 else { return -1 }
+
+        let targetW: UInt32 = (cmd.width > 0 && cmd.width <= 1280) ? 1280 : 1920
+        let targetH: UInt32 = (targetW <= 1280) ? 720 : 1080
+        let onAirKbps: UInt32 = cmd.on_air_kbps >= 5000 ? cmd.on_air_kbps : 35_000
+        let previewKbps: UInt32 = cmd.preview_kbps >= 3000 ? cmd.preview_kbps : 12_000
+        let autoTally: UInt8 = (cmd.auto_tally_bitrate != 0) ? 1 : 0
+        let initOnAir: UInt8 = (cmd.initial_tally == 1) ? 0 : 1
+        let effStreamId: UInt16 = (cmd.stream_id != 0) ? cmd.stream_id : ullcStreamId
+        let nsTherm = ProcessInfo.processInfo.thermalState.rawValue
+
+        var ctrlPort: UInt16 = 0
+        var epochNow: UInt8 = 1
+        var halUs: UInt32 = 11_400
+
+        ullcTxLock.lock()
+        if let oldTx = ullcTxHandle {
+            lv_ios_ullc_tx_stop(oldTx)
+            lv_ios_ullc_tx_destroy(oldTx)
+            ullcTxHandle = nil
+        }
+        if let oldAud = ullcAudioSenderHandle {
+            lv_sender_stop(oldAud)
+            lv_sender_destroy(oldAud)
+            ullcAudioSenderHandle = nil
+        }
+
+        var startedOk = false
+        if let newTx = lv_ios_ullc_tx_create() {
+            var tcfg = LV_IosUllcTxConfig()
+            lv_ios_ullc_tx_config_default(&tcfg)
+            let ipBytes = Array(rxIp.utf8.prefix(63))
+            withUnsafeMutableBytes(of: &tcfg.dst_ip) { raw in
+                raw.initializeMemory(as: UInt8.self, repeating: 0)
+                for (i, b) in ipBytes.enumerated() { raw[i] = b }
+            }
+            tcfg.dst_port = cmd.rx_udp_port
+            tcfg.stream_id = effStreamId
+            tcfg.width = targetW
+            tcfg.height = targetH
+            tcfg.on_air_kbps = onAirKbps
+            tcfg.preview_kbps = previewKbps
+            tcfg.auto_tally_bitrate = autoTally
+            tcfg.initial_tally_on_air = initOnAir
+            tcfg.initial_epoch_id = 1
+            tcfg.enable_core_motion = 1
+            tcfg.audit_slot_hash = 0
+            if lv_ios_ullc_tx_start(newTx, &tcfg) == LV_OK.rawValue {
+                lv_ios_ullc_tx_set_thermal_state(newTx, Int32(nsTherm))
+                ctrlPort = lv_ios_ullc_tx_canonical_ctrl_port(newTx)
+                var ust = LV_IosUllcTxStats()
+                if lv_ios_ullc_tx_get_stats(newTx, &ust) == LV_OK.rawValue {
+                    epochNow = ust.active_epoch_id
+                    if ust.t_hal_p50_ms > 1.0 {
+                        halUs = UInt32((ust.t_hal_p50_ms * 1000.0).rounded())
+                    }
+                }
+                ullcTxHandle = newTx
+                startedOk = true
+            } else {
+                lv_ios_ullc_tx_destroy(newTx)
+            }
+        }
+
+        if startedOk && cmd.rx_audio_port > 0, let aud = lv_sender_create() {
+            var acfg = LV_SenderConfig()
+            lv_sdk_sender_config_default(&acfg)
+            let ipBytes = Array(rxIp.utf8.prefix(63))
+            withUnsafeMutableBytes(of: &acfg.dest_ip) { raw in
+                raw.initializeMemory(as: UInt8.self, repeating: 0)
+                for (i, b) in ipBytes.enumerated() { raw[i] = b }
+            }
+            acfg.dest_port = cmd.rx_audio_port
+            acfg.width = Int32(targetW)
+            acfg.height = Int32(targetH)
+            acfg.fps = 60.0
+            acfg.codec = CineCodec.hevc.lvCodecValue
+            acfg.bitrate_kbps = 8000
+            if lv_sdk_sender_start(aud, &acfg) == LV_OK.rawValue {
+                ullcAudioSenderHandle = aud
+            } else {
+                lv_sender_destroy(aud)
+            }
+        }
+        ullcTxLock.unlock()
+
+        guard startedOk else { return -5 }
+
+        outAck.pointee.status = 0
+        outAck.pointee.stream_id = effStreamId
+        outAck.pointee.canonical_ctrl_port = ctrlPort
+        outAck.pointee.epoch_id = epochNow
+        outAck.pointee.thermal_level = UInt8(clamping: nsTherm >= 2 ? 3 : nsTherm)
+        outAck.pointee.sensor_fps_x10 = 600
+        outAck.pointee.t_hal_p50_us = halUs
+
+        Task { @MainActor [weak self] in
+            self?.completeLvspStartOnMain(
+                rxIp: rxIp,
+                rxUdpPort: Int(cmd.rx_udp_port),
+                rxAudioPort: Int(cmd.rx_audio_port),
+                rxIntercomPort: Int(cmd.rx_intercom_port),
+                width: Int(targetW),
+                onAirKbps: onAirKbps,
+                autoTally: autoTally != 0,
+                initialTally: cmd.initial_tally
+            )
+        }
+        return 0
+    }
+
+    private func completeLvspStartOnMain(
+        rxIp: String,
+        rxUdpPort: Int,
+        rxAudioPort: Int,
+        rxIntercomPort: Int,
+        width: Int,
+        onAirKbps: UInt32,
+        autoTally: Bool,
+        initialTally: UInt8
+    ) {
+        // Stop any legacy H.264/HEVC sender without touching the freshly started `ullcTxHandle`
+        senderGeneration &+= 1
+        senderLock.lock()
+        let oldLegacy = senderHandle
+        senderHandle = nil
+        senderLock.unlock()
+        if let s = oldLegacy {
+            senderLifecycleQueue.async {
+                lv_sender_stop(s)
+                lv_sender_destroy(s)
+            }
+        }
+
+        isDemoMode = false
+        isApplyingRemoteSync = true
+        if duoMode.isMultiCam {
+            duoMode = .singleHUD
+        }
+        destIp = rxIp
+        videoPort = rxUdpPort
+        if rxIntercomPort > 0 {
+            tallyPort = rxIntercomPort
+        }
+        codec = .ullc
+        resolution = (width <= 1280) ? .hd720 : .fhd1080
+        fps = 60
+        bitrateMbps = Double(onAirKbps) / 1000.0
+        if autoTally {
+            ullcBitrateProfile = .autoTally
+        } else if onAirKbps <= 28_000 {
+            ullcBitrateProfile = .mbps25
+        } else if onAirKbps <= 42_000 {
+            ullcBitrateProfile = .mbps35
+        } else if onAirKbps <= 57_000 {
+            ullcBitrateProfile = .mbps50
+        } else {
+            ullcBitrateProfile = .mbps65
+        }
+        tallyState = (initialTally == 1) ? .preview : .program
+        isApplyingRemoteSync = false
+
+        browser.pauseForStreaming(keepDuoListener: duoMode != .singleHUD)
+        if duoMode != .duoCompanion {
+            configureAndStartCapture(reuseIfMatching: false)
+        }
+        activeStreamIp = rxIp
+        activeVideoPort = rxUdpPort
+        streamStartWallTime = CACurrentMediaTime()
+        isStreaming = true
+        statusText = "\(resolution.rawValue) 60p ULLC v12.2 → \(rxIp):\(rxUdpPort)"
+        let ctlPort = rxIntercomPort > 0 ? rxIntercomPort : tallyPort
+        _ = ensureStudioControlLink(ip: rxIp, port: ctlPort)
+        if rxAudioPort > 0 {
+            intercomAudio.ensureStarted()
+        }
+        updateIdleTimerAndTelemetry()
+        showTouchToast("ULLC v12.2 → \(rxIp):\(rxUdpPort)", icon: "bolt.horizontal.circle.fill")
+    }
+
+    private nonisolated func handleLvspReconfigOnServerThread(cmd: LV_UllcReconfigCmd) {
+        let w: UInt32 = (cmd.width > 0 && cmd.width <= 1280) ? 1280 : 1920
+        let h: UInt32 = (w <= 1280) ? 720 : 1080
+        let onAir: UInt32 = cmd.on_air_kbps >= 5000 ? cmd.on_air_kbps : 35_000
+        let prev: UInt32 = cmd.preview_kbps >= 3000 ? cmd.preview_kbps : 12_000
+        let autoB: Int32 = (cmd.auto_tally_bitrate != 0) ? 1 : 0
+        ullcTxLock.lock()
+        if let utx = ullcTxHandle {
+            _ = lv_ios_ullc_tx_reconfigure(utx, onAir, prev, autoB, w, h)
+        }
+        ullcTxLock.unlock()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isApplyingRemoteSync = true
+            let wantRes: CineResolution = (w <= 1280) ? .hd720 : .fhd1080
+            let resChanged = (self.resolution != wantRes)
+            self.resolution = wantRes
+            self.fps = 60
+            self.bitrateMbps = Double(onAir) / 1000.0
+            self.isApplyingRemoteSync = false
+            if resChanged && self.duoMode != .duoCompanion {
+                self.configureAndStartCapture(reuseIfMatching: false)
+            }
+            self.broadcastCurrentUllcEpochInfo()
+        }
+    }
+
+    private func handleLvspStopOnMain(cmd: LV_UllcStopCmd) {
+        _ = cmd
+        guard isStreaming, codec == .ullc else { return }
+        stopStreaming(keepPreview: true)
+        showTouchToast(tr("ULLC зупинено студією", "ULLC stopped by Studio"), icon: "stop.circle")
+    }
+
+    private func broadcastCurrentUllcEpochInfo() {
+        var ust = LV_IosUllcTxStats()
+        var srv: OpaquePointer?
+        var got = false
+        ullcTxLock.lock()
+        if let utx = ullcTxHandle {
+            got = (lv_ios_ullc_tx_get_stats(utx, &ust) == LV_OK.rawValue)
+        }
+        srv = ullcCamServerHandle
+        ullcTxLock.unlock()
+        guard let srv else { return }
+
+        var ep = LV_UllcEpochInfo()
+        ep.stream_id = ullcStreamId
+        ep.epoch_id = got ? ust.active_epoch_id : telemetry.ullcEpochId
+        ep.thermal_level = got ? (ust.thermal_state >= 2 ? 3 : ust.thermal_state) : 0
+        ep.width = got ? ust.active_width : UInt32(resolution == .hd720 ? 1280 : 1920)
+        ep.height = got ? ust.active_height : UInt32(resolution == .hd720 ? 720 : 1080)
+        ep.fx_q4 = 1430 * 16
+        ep.fy_q4 = 1430 * 16
+        ep.sensor_fps_x10 = UInt16(clamping: Int(((got && ust.sensor_fps > 1.0 ? ust.sensor_fps : 60.0) * 10.0).rounded()))
+        ep.t_hal_p50_us = UInt32(clamping: Int(((got && ust.t_hal_p50_ms > 0.5 ? ust.t_hal_p50_ms : 11.4) * 1000.0).rounded()))
+        ep.tx_frames_sent = got ? ust.frames_encoded : 0
+        let tVal: UInt8 = isStreaming ? (tallyState == .program ? 2 : 1) : 0
+        lv_ullc_cam_server_update_state(srv, tVal, &ep)
+        if isStreaming && codec == .ullc {
+            _ = lv_ullc_cam_server_broadcast_epoch_info(srv, &ep)
+        }
+    }
+
     private func stopVideoSenderOnly() {
         senderGeneration &+= 1
         senderLock.lock()
@@ -2479,6 +2892,23 @@ final class CameraEngine: NSObject, ObservableObject {
             senderLifecycleQueue.async {
                 lv_sender_stop(s)
                 lv_sender_destroy(s)
+            }
+        }
+
+        ullcTxLock.lock()
+        let oldUllc = ullcTxHandle
+        let oldUllcAud = ullcAudioSenderHandle
+        ullcTxHandle = nil
+        ullcAudioSenderHandle = nil
+        ullcTxLock.unlock()
+        if let utx = oldUllc {
+            lv_ios_ullc_tx_stop(utx)
+            lv_ios_ullc_tx_destroy(utx)
+        }
+        if let uaud = oldUllcAud {
+            senderLifecycleQueue.async {
+                lv_sender_stop(uaud)
+                lv_sender_destroy(uaud)
             }
         }
     }
@@ -2494,7 +2924,56 @@ final class CameraEngine: NSObject, ObservableObject {
             return
         }
 
-        if let s = lv_sender_create() {
+        if codec == .ullc {
+            if duoMode.isMultiCam {
+                duoMode = .singleHUD
+            }
+            if resolution == .uhd4k {
+                resolution = .fhd1080
+            }
+            if fps != 60 {
+                fps = 60
+            }
+            let targetPort = (videoPort == 5006) ? 51220 : videoPort
+            if videoPort != targetPort { videoPort = targetPort }
+
+            guard let utx = lv_ios_ullc_tx_create() else {
+                statusText = tr("Не вдалося ініціалізувати Metal ULLC v12.2", "Failed to initialize Metal ULLC v12.2")
+                return
+            }
+            var ucfg = LV_IosUllcTxConfig()
+            lv_ios_ullc_tx_config_default(&ucfg)
+            let ipBytes = Array(cleanIp.utf8.prefix(63))
+            withUnsafeMutableBytes(of: &ucfg.dst_ip) { raw in
+                raw.initializeMemory(as: UInt8.self, repeating: 0)
+                for (i, b) in ipBytes.enumerated() { raw[i] = b }
+            }
+            ucfg.dst_port = UInt16(clamping: targetPort)
+            ucfg.stream_id = ullcStreamId
+            ucfg.width = UInt32(resolution == .hd720 ? 1280 : 1920)
+            ucfg.height = UInt32(resolution == .hd720 ? 720 : 1080)
+            ucfg.on_air_kbps = ullcBitrateProfile.onAirKbps
+            ucfg.preview_kbps = ullcBitrateProfile.previewKbps
+            ucfg.auto_tally_bitrate = (ullcBitrateProfile == .autoTally) ? 1 : 0
+            ucfg.initial_tally_on_air = (tallyState == .preview) ? 0 : 1
+            ucfg.initial_epoch_id = 1
+            ucfg.enable_core_motion = 1
+            ucfg.audit_slot_hash = ullcAuditSlotHash ? 1 : 0
+
+            let rc = lv_ios_ullc_tx_start(utx, &ucfg)
+            guard rc == LV_OK.rawValue else {
+                lv_ios_ullc_tx_destroy(utx)
+                statusText = tr("Помилка запуску Metal ULLC (", "Metal ULLC start error (") + "\(rc))"
+                return
+            }
+            lv_ios_ullc_tx_set_thermal_state(utx, Int32(ProcessInfo.processInfo.thermalState.rawValue))
+            ullcTxLock.lock()
+            ullcTxHandle = utx
+            ullcTxLock.unlock()
+            if tallyState == .standby {
+                tallyState = .program
+            }
+        } else if let s = lv_sender_create() {
             var cfg = LV_SenderConfig()
             lv_sdk_sender_config_default(&cfg)
             let ipBytes = Array(cleanIp.utf8.prefix(63))
@@ -2531,7 +3010,7 @@ final class CameraEngine: NSObject, ObservableObject {
         browser.pauseForStreaming(keepDuoListener: duoMode != .singleHUD)
 
         if duoMode != .duoCompanion {
-            configureAndStartCapture(reuseIfMatching: true)
+            configureAndStartCapture(reuseIfMatching: codec != .ullc)
         }
         activeStreamIp = cleanIp
         activeVideoPort = videoPort
@@ -2540,6 +3019,7 @@ final class CameraEngine: NSObject, ObservableObject {
         syncExtraVideoDestinationsToSender()
         // Open :5022 Tally/Control link to primary Video Studio (independent of dedicated Intercom if split!)
         _ = ensureStudioControlLink(ip: cleanIp, port: tallyPort)
+        broadcastCurrentUllcEpochInfo()
         updateIdleTimerAndTelemetry()
     }
 
@@ -2581,9 +3061,11 @@ final class CameraEngine: NSObject, ObservableObject {
         }
 
         isStreaming = false
+        if tallyState != .standby { tallyState = .standby }
+        broadcastCurrentUllcEpochInfo()
         teardownStudioControlLinkIfUnused()
         updateIdleTimerAndTelemetry()
-        browser.resumeAfterStreaming(localRole: duoRole, localLabel: cameraLabel, demoMode: isDemoMode)
+        browser.resumeAfterStreaming(localRole: duoRole, localLabel: cameraLabel, demoMode: isDemoMode, enableDuoListener: duoMode != .singleHUD)
 
         if !isDemoMode {
             if isIntercomActive {
@@ -2638,6 +3120,11 @@ final class CameraEngine: NSObject, ObservableObject {
     // MARK: - iPhone Duo Mode Switching & Companion Remote Control
 
     func setDuoMode(_ newMode: DuoMode) {
+        if newMode.isMultiCam && codec == .ullc {
+            codec = .hevc
+            fps = 30
+            showTouchToast(tr("MultiCam підтримує до 30 fps — перемкнено на HEVC", "MultiCam supports up to 30 fps — switched to HEVC"), icon: "rectangle.split.2x1")
+        }
         duoMode = newMode
         if newMode == .duoCompanion {
             duoRole = .companion
@@ -2721,8 +3208,24 @@ final class CameraEngine: NSObject, ObservableObject {
 
         zoomFactor = newLens.targetDisplayZoom
         showTouchToast(tr("Об'єктив: ", "Lens: ") + newLens.displayLabel, icon: "camera.aperture")
+        let physicalCameraChanged = (targetPick.lensKey != configuredLensKey)
         if (isStreaming || isPreviewActive) && !duoMode.isMultiCam {
             configureAndStartCapture()
+        }
+        if physicalCameraChanged && codec == .ullc {
+            var bumpedEpoch: UInt8 = 0
+            ullcTxLock.lock()
+            if let utx = ullcTxHandle, lv_ios_ullc_tx_is_running(utx) != 0 {
+                bumpedEpoch = lv_ios_ullc_tx_bump_epoch_lens(
+                    utx, 0.0, 0.0, 0.0, 0.0,
+                    targetPick.lensKey == "front" ? 1 : 0
+                )
+            }
+            ullcTxLock.unlock()
+            if bumpedEpoch > 0 {
+                telemetry.ullcEpochId = bumpedEpoch
+                broadcastCurrentUllcEpochInfo()
+            }
         }
         if !isApplyingRemoteSync { sendLocalConfigSyncToStudio() }
     }
@@ -3004,6 +3507,24 @@ final class CameraEngine: NSObject, ObservableObject {
         }
         senderLock.unlock()
 
+        if codec == .ullc {
+            ullcTxLock.lock()
+            if let utx = ullcTxHandle, lv_ios_ullc_tx_is_running(utx) != 0 {
+                let w = UInt32(resolution == .hd720 ? 1280 : 1920)
+                let h = UInt32(resolution == .hd720 ? 720 : 1080)
+                _ = lv_ios_ullc_tx_reconfigure(
+                    utx,
+                    ullcBitrateProfile.onAirKbps,
+                    ullcBitrateProfile.previewKbps,
+                    ullcBitrateProfile == .autoTally ? 1 : 0,
+                    w,
+                    h
+                )
+            }
+            ullcTxLock.unlock()
+            broadcastCurrentUllcEpochInfo()
+        }
+
         if updateCapture && duoMode != .duoCompanion {
             configureAndStartCapture(reuseIfMatching: true)
         }
@@ -3109,9 +3630,15 @@ final class CameraEngine: NSObject, ObservableObject {
         let orient = currentVideoOrientation()
         sessionQueue.async { [weak self] in
             guard let self, !self.ullcLabOrientationLocked else { return }
+            let effOrient: AVCaptureVideoOrientation
+            if self.configuredUllcMode {
+                effOrient = (orient == .landscapeLeft || orient == .landscapeRight) ? orient : .landscapeRight
+            } else {
+                effOrient = orient
+            }
             for out in self.singleSession.outputs {
-                if let conn = out.connection(with: .video), conn.isVideoOrientationSupported, conn.videoOrientation != orient {
-                    conn.videoOrientation = orient
+                if let conn = out.connection(with: .video), conn.isVideoOrientationSupported, conn.videoOrientation != effOrient {
+                    conn.videoOrientation = effOrient
                 }
             }
             if let mc = self.multiCamSession {
@@ -3124,13 +3651,14 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
-    /// Picks an exact-resolution 8-bit `420v` AVCaptureDevice.Format that genuinely supports `targetFps` (e.g. 60 fps)
+    /// Picks an exact-resolution 8-bit `420v`/`420f` AVCaptureDevice.Format that genuinely supports `targetFps` (e.g. 60 fps)
     /// without falling into Apple's 30 fps sessionPreset trap or slow-mo 240 fps narrow-FOV formats.
     private nonisolated static func selectOptimalFormat(
         for dev: AVCaptureDevice,
         targetRes: CineResolution,
         targetFps: Int,
-        targetStab: StabilizationLevel
+        targetStab: StabilizationLevel,
+        preferFullRange420f: Bool = false
     ) -> (format: AVCaptureDevice.Format, effectiveFps: Int)? {
         let reqW = targetRes.width
         let reqH = targetRes.height
@@ -3163,8 +3691,12 @@ final class CameraEngine: NSObject, ObservableObject {
             }
 
             var score = 0
-            // Strongly prefer native 420v (zero-copy VideoToolbox IOSurface match)
-            if is420v { score += 1000 }
+            // Strongly prefer native 420f for ULLC v12.2 Metal zero-copy or 420v for VideoToolbox
+            if preferFullRange420f {
+                if is420f { score += 1100 } else if is420v { score += 1000 }
+            } else {
+                if is420v { score += 1000 }
+            }
             // Prefer exact-or-closest maxFrameRate (pick 60fps normal wide-FOV format over 240fps slow-mo crop!)
             if supportsDesired {
                 let excessFps = max(0, Int(round(maxFps - desiredFps)))
@@ -3304,13 +3836,21 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     private func configureAndStartCapture(reuseIfMatching: Bool = false) {
-        let wantMultiCam = duoMode.isMultiCam && multiCamSession != nil
-        let targetRes = resolution
+        let wantUllc = (codec == .ullc)
+        let wantMultiCam = !wantUllc && duoMode.isMultiCam && multiCamSession != nil
+        let targetRes: CineResolution = (wantUllc && resolution == .uhd4k) ? .fhd1080 : resolution
         let targetLens = lens
-        let targetFps = fps
+        let targetFps: Int = wantUllc ? 60 : fps
         let targetZoom = zoomFactor
-        let targetStab = stabilizationLevel
-        let targetOrientation = currentVideoOrientation()
+        // Gate M6 §3.1: ULLC v12.2 strictly forces EIS lookahead OFF (0 ms buffer; hardware Sensor-Shift OIS active!)
+        let targetStab: StabilizationLevel = wantUllc ? .off : stabilizationLevel
+        let rawOrient = currentVideoOrientation()
+        let targetOrientation: AVCaptureVideoOrientation = wantUllc
+            ? ((rawOrient == .landscapeLeft || rawOrient == .landscapeRight) ? rawOrient : .landscapeRight)
+            : rawOrient
+        let desiredPixFmt: OSType = wantUllc
+            ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -3319,6 +3859,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
             // Avoid tearing down & flashing a running capture session if configuration already matches!
             if reuseIfMatching &&
+                wantUllc == self.configuredUllcMode &&
                 wantMultiCam == self.configuredMultiCam &&
                 wantLensKey == self.configuredLensKey &&
                 targetRes == self.configuredResolution &&
@@ -3380,6 +3921,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 self.secondaryDevice = frontCam
                 self.activePhysicalBaseZoom = 1.0
                 self.configuredMultiCam = true
+                self.configuredUllcMode = false
                 self.configuredLensKey = "wide"
                 self.configuredResolution = targetRes
                 self.configuredFps = targetFps
@@ -3403,7 +3945,7 @@ final class CameraEngine: NSObject, ObservableObject {
                     self.configuredLensKey == wantLensKey &&
                     self.singleSession.isRunning,
                    let cam = self.primaryDevice,
-                   let picked = Self.selectOptimalFormat(for: cam, targetRes: targetRes, targetFps: targetFps, targetStab: targetStab) {
+                   let picked = Self.selectOptimalFormat(for: cam, targetRes: targetRes, targetFps: targetFps, targetStab: targetStab, preferFullRange420f: wantUllc) {
                     let base = max(0.5, self.activePhysicalBaseZoom)
                     let desiredHwZoom = max(1.0, targetZoom / base)
                     let clampedHwZoom = max(cam.minAvailableVideoZoomFactor, min(min(picked.format.videoMaxZoomFactor, 10.0 / base), desiredHwZoom))
@@ -3415,23 +3957,33 @@ final class CameraEngine: NSObject, ObservableObject {
                     }
                     Self.applyFormatAndFrameRate(to: cam, format: picked.format, targetFps: picked.effectiveFps, hwZoom: clampedHwZoom)
                     for out in self.singleSession.outputs {
+                        if let vOut = out as? AVCaptureVideoDataOutput {
+                            let curPf = vOut.videoSettings[kCVPixelBufferPixelFormatTypeKey as String] as? OSType
+                            if curPf != desiredPixFmt {
+                                vOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: desiredPixFmt]
+                            }
+                        }
                         if let conn = out.connection(with: .video) {
                             if conn.isVideoOrientationSupported && conn.videoOrientation != targetOrientation {
                                 conn.videoOrientation = targetOrientation
                             }
                             if conn.isVideoStabilizationSupported {
-                                conn.preferredVideoStabilizationMode = resolvedStab.mode
+                                conn.preferredVideoStabilizationMode = wantUllc ? .off : resolvedStab.mode
+                            }
+                            if conn.isCameraIntrinsicMatrixDeliverySupported {
+                                conn.isCameraIntrinsicMatrixDeliveryEnabled = wantUllc
                             }
                         }
                     }
                     self.singleSession.commitConfiguration()
 
-                    var appliedStab: StabilizationLevel = resolvedStab.resolvedLevel
+                    var appliedStab: StabilizationLevel = wantUllc ? .off : resolvedStab.resolvedLevel
                     for out in self.singleSession.outputs {
                         if let conn = out.connection(with: .video), conn.isVideoStabilizationSupported {
-                            appliedStab = Self.level(from: conn.activeVideoStabilizationMode, fallback: resolvedStab.resolvedLevel)
+                            appliedStab = wantUllc ? .off : Self.level(from: conn.activeVideoStabilizationMode, fallback: resolvedStab.resolvedLevel)
                         }
                     }
+                    self.configuredUllcMode = wantUllc
                     self.configuredResolution = targetRes
                     self.configuredFps = targetFps
                     let supportedStab = Self.querySupportedStabilizationLevels(format: cam.activeFormat)
@@ -3454,7 +4006,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 self.singleSession.beginConfiguration()
                 for i in self.singleSession.inputs { self.singleSession.removeInput(i) }
 
-                let pickedFmt = cam.flatMap { Self.selectOptimalFormat(for: $0, targetRes: targetRes, targetFps: targetFps, targetStab: targetStab) }
+                let pickedFmt = cam.flatMap { Self.selectOptimalFormat(for: $0, targetRes: targetRes, targetFps: targetFps, targetStab: targetStab, preferFullRange420f: wantUllc) }
                 // Set .inputPriority BEFORE adding input & locking activeFormat so Apple never resets frame duration!
                 if pickedFmt != nil {
                     self.singleSession.sessionPreset = .inputPriority
@@ -3481,15 +4033,28 @@ final class CameraEngine: NSObject, ObservableObject {
 
                 if self.singleSession.outputs.isEmpty {
                     let out = AVCaptureVideoDataOutput()
-                    // Native 420v matches VtVideoEncoder's VideoToolbox IOSurface format directly (zero-copy!)
-                    out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+                    out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: desiredPixFmt]
                     out.alwaysDiscardsLateVideoFrames = true
                     out.setSampleBufferDelegate(self, queue: self.videoOutputQueue)
                     if self.singleSession.canAddOutput(out) { self.singleSession.addOutput(out) }
+                } else {
+                    for out in self.singleSession.outputs {
+                        if let vOut = out as? AVCaptureVideoDataOutput {
+                            let curPf = vOut.videoSettings[kCVPixelBufferPixelFormatTypeKey as String] as? OSType
+                            if curPf != desiredPixFmt {
+                                vOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: desiredPixFmt]
+                            }
+                        }
+                    }
                 }
                 for out in self.singleSession.outputs {
-                    if let conn = out.connection(with: .video), conn.isVideoOrientationSupported {
-                        conn.videoOrientation = targetOrientation
+                    if let conn = out.connection(with: .video) {
+                        if conn.isVideoOrientationSupported {
+                            conn.videoOrientation = targetOrientation
+                        }
+                        if conn.isCameraIntrinsicMatrixDeliverySupported {
+                            conn.isCameraIntrinsicMatrixDeliveryEnabled = wantUllc
+                        }
                     }
                 }
                 var appliedStab: StabilizationLevel = .off
@@ -3509,10 +4074,10 @@ final class CameraEngine: NSObject, ObservableObject {
                     let resolvedStab = Self.resolveAVStabilizationMode(for: targetStab, format: cam.activeFormat)
                     for out in self.singleSession.outputs {
                         if let conn = out.connection(with: .video), conn.isVideoStabilizationSupported {
-                            conn.preferredVideoStabilizationMode = resolvedStab.mode
+                            conn.preferredVideoStabilizationMode = wantUllc ? .off : resolvedStab.mode
                         }
                     }
-                    appliedStab = resolvedStab.resolvedLevel
+                    appliedStab = wantUllc ? .off : resolvedStab.resolvedLevel
                 }
                 self.singleSession.commitConfiguration()
 
@@ -3524,12 +4089,18 @@ final class CameraEngine: NSObject, ObservableObject {
                 if let cam {
                     Self.applyFormatAndFrameRate(to: cam, format: nil, targetFps: effFps, hwZoom: clampedHwZoom)
                     let resolvedStab = Self.resolveAVStabilizationMode(for: targetStab, format: cam.activeFormat)
+                    let wantMode: AVCaptureVideoStabilizationMode = wantUllc ? .off : resolvedStab.mode
                     for out in self.singleSession.outputs {
-                        if let conn = out.connection(with: .video), conn.isVideoStabilizationSupported {
-                            if conn.preferredVideoStabilizationMode != resolvedStab.mode {
-                                conn.preferredVideoStabilizationMode = resolvedStab.mode
+                        if let conn = out.connection(with: .video) {
+                            if conn.isVideoStabilizationSupported {
+                                if conn.preferredVideoStabilizationMode != wantMode {
+                                    conn.preferredVideoStabilizationMode = wantMode
+                                }
+                                appliedStab = wantUllc ? .off : Self.level(from: conn.activeVideoStabilizationMode, fallback: resolvedStab.resolvedLevel)
                             }
-                            appliedStab = Self.level(from: conn.activeVideoStabilizationMode, fallback: resolvedStab.resolvedLevel)
+                            if conn.isCameraIntrinsicMatrixDeliverySupported && conn.isCameraIntrinsicMatrixDeliveryEnabled != wantUllc {
+                                conn.isCameraIntrinsicMatrixDeliveryEnabled = wantUllc
+                            }
                         }
                     }
                 }
@@ -3538,6 +4109,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 self.secondaryDevice = nil
                 self.activePhysicalBaseZoom = baseZoom
                 self.configuredMultiCam = false
+                self.configuredUllcMode = wantUllc
                 self.configuredLensKey = wantLensKey
                 self.configuredResolution = targetRes
                 self.configuredFps = targetFps
@@ -3561,17 +4133,38 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     private func updateThermalTemperature() {
+        let thState = ProcessInfo.processInfo.thermalState
         let nextTemp: Int
-        switch ProcessInfo.processInfo.thermalState {
-        case .nominal: nextTemp = 34
-        case .fair: nextTemp = 40
-        case .serious: nextTemp = 46
-        case .critical: nextTemp = 52
-        @unknown default: nextTemp = 36
+        let rawLevel: Int32
+        switch thState {
+        case .nominal:
+            nextTemp = 34
+            rawLevel = 0
+        case .fair:
+            nextTemp = 40
+            rawLevel = 1
+        case .serious:
+            nextTemp = 46
+            rawLevel = 2
+        case .critical:
+            nextTemp = 52
+            rawLevel = 3
+        @unknown default:
+            nextTemp = 36
+            rawLevel = 0
         }
         if telemetry.tempC != nextTemp {
             telemetry.tempC = nextTemp
         }
+        let isSevere = (rawLevel >= 2)
+        if telemetry.ullcThermalSevere != isSevere {
+            telemetry.ullcThermalSevere = isSevere
+        }
+        ullcTxLock.lock()
+        if let utx = ullcTxHandle {
+            lv_ios_ullc_tx_set_thermal_state(utx, rawLevel)
+        }
+        ullcTxLock.unlock()
     }
 
     // MARK: - Telemetry Timer (Single Batched Struct Assignment at 4 Hz!)
@@ -3685,16 +4278,53 @@ final class CameraEngine: NSObject, ObservableObject {
             if chimeActive { chimeActive = false }
         }
 
+        var ust = LV_IosUllcTxStats()
+        var gotUllcStats = false
+        if codec == .ullc && ullcTxLock.try() {
+            if let utx = ullcTxHandle, lv_ios_ullc_tx_is_running(utx) != 0 {
+                gotUllcStats = (lv_ios_ullc_tx_get_stats(utx, &ust) == LV_OK.rawValue)
+            }
+            ullcTxLock.unlock()
+        }
+
         var st = LV_StreamStats()
         var gotStats = false
-        if senderLock.try() {
+        if !gotUllcStats && senderLock.try() {
             if let s = senderHandle {
                 gotStats = (lv_sender_get_stream_stats(s, &st) == LV_OK.rawValue)
             }
             senderLock.unlock()
         }
 
-        if gotStats {
+        if gotUllcStats {
+            let newTally: ProTallyState = (ust.last_tally_on_air != 0) ? .program : .preview
+            if isStreaming && tallyState != newTally {
+                tallyState = newTally
+            }
+            let localMs = ust.t_hal_p50_ms + ust.avg_b0_ready_ms
+            next.bitrateMbps = ust.inst_bitrate_mbps
+            next.latencyMs = localMs
+            next.lossPct = 0.0
+            next.actualFps = ust.sensor_fps > 1.0 ? ust.sensor_fps : 60.0
+            next.codecBackend = ust.thermal_state >= 2 ? "Apple Metal ULLC v12.2 (1/8 Thermal)" : "Apple Metal ULLC v12.2"
+            next.ullcEpochId = ust.active_epoch_id
+            next.ullcCleanSlots = Int(ust.clean_slot_count)
+            next.ullcHalP50Ms = ust.t_hal_p50_ms
+            next.ullcMetalMs = ust.avg_metal_gpu_ms
+            next.ullcQueueMs = ust.t_queue_p50_ms
+            next.ullcRttMs = ust.rtt_p50_ms
+            next.ullcAwdlSurvived = ust.awdl_excursions_observed
+            next.ullcWarmStandby = (ust.warm_standby != 0)
+            next.ullcThermalSevere = (ust.thermal_state >= 2)
+            next.history.append(TelemetrySample(bitrateMbps: ust.inst_bitrate_mbps, latencyMs: localMs, dropout: false))
+            if next.history.count > 42 { next.history.removeFirst(next.history.count - 42) }
+
+            ullcEpochTickCounter += 1
+            if ullcEpochTickCounter >= 4 {
+                ullcEpochTickCounter = 0
+                broadcastCurrentUllcEpochInfo()
+            }
+        } else if gotStats {
             captureLagLock.lock()
             let capLag = _smoothedCaptureLagMs
             captureLagLock.unlock()
@@ -3905,6 +4535,110 @@ final class CameraEngine: NSObject, ObservableObject {
                 cam.unlockForConfiguration()
             }
         }
+        // Gate M6 CLI On-Device Certification & Live Radio Harness (`xcrun devicectl device process launch --console`)
+    }
+
+    func runCliM6SelfTest(exitAfter: Bool) {
+        statusText = "Running Gate M6 Silicon T30 + AWDL T31 Self-Test…"
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            let comboUrl = docs?.appendingPathComponent("pair_combo_a15.bin")
+            let hasCombo = comboUrl.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+            let comboPath = hasCombo ? comboUrl!.path : ""
+
+            var buf = [CChar](repeating: 0, count: 16_384)
+            let rc: Int32 = comboPath.withCString { cPath in
+                lv_ios_ullc_run_m6_selftest(hasCombo ? cPath : nil, &buf, buf.count)
+            }
+            let report = String(cString: buf)
+            print("=== GATE M6 ON-DEVICE SELFTEST REPORT (rc=\(rc)) ===")
+            print(report)
+            print("=== END GATE M6 ON-DEVICE SELFTEST REPORT ===")
+            fflush(stdout)
+
+            if let docs {
+                let outUrl = docs.appendingPathComponent("m6_selftest_report.txt")
+                try? "rc=\(rc)\n\(report)".write(to: outUrl, atomically: true, encoding: .utf8)
+            }
+            Task { @MainActor [weak self] in
+                self?.statusText = (rc == 0) ? "PASS: Gate M6 T30 + T31" : "FAIL: Gate M6 T30/T31 (rc=\(rc))"
+                if exitAfter {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        Darwin.exit(rc == 0 ? 0 : 2)
+                    }
+                }
+            }
+        }
+    }
+
+    func runCliM6LiveTx(
+        dstIp: String,
+        dstPort: Int,
+        durationSec: Int,
+        auditHash: Bool,
+        lensCycle: Bool,
+        exitAfter: Bool
+    ) {
+        UIApplication.shared.isIdleTimerDisabled = true
+        ullcAuditSlotHash = auditHash
+        destIp = dstIp
+        videoPort = dstPort
+        codec = .ullc
+        resolution = .fhd1080
+        fps = 60
+        ullcBitrateProfile = .autoTally
+        tallyState = .program
+        ensureUllcCamServerStarted()
+        startLiveStreaming()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            var logLines: [String] = []
+            let totalSecs = durationSec > 0 ? durationSec : 3600
+            for sec in 1...totalSecs {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if lensCycle {
+                    if sec == 4 { self.selectLens(.ultraWide) }
+                    else if sec == 8 { self.selectLens(.front) }
+                    else if sec == 12 { self.selectLens(.wide) }
+                }
+                var sumBuf = [CChar](repeating: 0, count: 512)
+                var ust = LV_IosUllcTxStats()
+                self.ullcTxLock.lock()
+                if let utx = self.ullcTxHandle {
+                    _ = lv_ios_ullc_tx_format_summary(utx, &sumBuf, sumBuf.count)
+                    _ = lv_ios_ullc_tx_get_stats(utx, &ust)
+                }
+                self.ullcTxLock.unlock()
+                let line = String(
+                    format: "[t=%02ds] %@ | ctrl_rx=%llu (dscp48=%llu) | idr=%llu | hash_err=%llu | drop_busy=%llu | q_p95=%.3f ms | hal_p95=%.2f ms",
+                    sec,
+                    String(cString: sumBuf),
+                    ust.ctrl_cs6_rx,
+                    ust.ctrl_dscp48_rx,
+                    ust.idr_frames_sent,
+                    ust.hash_mismatches,
+                    ust.frames_dropped_busy,
+                    ust.t_queue_p95_ms,
+                    ust.t_hal_p95_ms
+                )
+                print(line)
+                fflush(stdout)
+                logLines.append(line)
+                if let docs {
+                    let logUrl = docs.appendingPathComponent("m6_live_tx_log.txt")
+                    try? logLines.joined(separator: "\n").write(to: logUrl, atomically: true, encoding: .utf8)
+                }
+            }
+            if durationSec > 0 {
+                self.stopStreaming(keepPreview: false)
+                if exitAfter {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    Darwin.exit(0)
+                }
+            }
+        }
     }
 }
 
@@ -3912,13 +4646,18 @@ private let kCVPixelBufferPixelFormatTypeKey_Default420v = kCVPixelFormatType_42
 
 extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
     nonisolated func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let hostClk = CMClockGetHostTimeClock()
+        let cbTime = CMClockGetTime(hostClk)
+        let cbHostNs: Int64 = (CMTIME_IS_VALID(cbTime) && cbTime.timescale > 0)
+            ? Int64((Double(cbTime.value) * 1_000_000_000.0) / Double(cbTime.timescale))
+            : 0
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         // Measure true AVFoundation capture-to-delegate pipeline delay (exposes Apple EIS lookahead buffer!)
         let syncClk = configuredMultiCam ? multiCamSession?.synchronizationClock : singleSession.synchronizationClock
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         if CMTIME_IS_NUMERIC(pts) {
-            let clk = syncClk ?? CMClockGetHostTimeClock()
+            let clk = syncClk ?? hostClk
             let lagMs = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(clk), pts)) * 1000.0
             if lagMs.isFinite && lagMs >= 0.0 && lagMs < 5000.0 && captureLagLock.try() {
                 _smoothedCaptureLagMs = (_smoothedCaptureLagMs <= 0.1) ? lagMs : (_smoothedCaptureLagMs * 0.82 + lagMs * 0.18)
@@ -3940,6 +4679,31 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         } else {
             UllcLabFastSink.shared.samplePreviewPhotometry(pb: pb, device: primaryDevice)
         }
+
+        // Gate M6 Zero-Copy `'420f'` `CMSampleBufferRef` -> Apple Metal ULLC v12.2 Fast Path (1-slot drop-oldest mailbox!)
+        ullcTxLock.lock()
+        let activeUllc = ullcTxHandle
+        if let utx = activeUllc {
+            let cam = primaryDevice
+            let expNs: Int64 = cam.map { Int64((CMTimeGetSeconds($0.exposureDuration) * 1e9).rounded()) } ?? 8_333_333
+            let isoVal: Float = cam?.iso ?? 100.0
+            let isFront: Int32 = (configuredLensKey == "front") ? 1 : 0
+            let sbPtr = Unmanaged.passUnretained(sampleBuffer).toOpaque()
+            let clkPtr = syncClk.map { Unmanaged.passUnretained($0).toOpaque() }
+            _ = lv_ios_ullc_tx_push_sample_buffer(
+                utx,
+                sbPtr,
+                clkPtr,
+                cbHostNs,
+                expNs,
+                isoVal,
+                0.0, 0.0, 0.0, 0.0,
+                isFront
+            )
+            ullcTxLock.unlock()
+            return
+        }
+        ullcTxLock.unlock()
 
         let w = Int32(CVPixelBufferGetWidth(pb))
         let h = Int32(CVPixelBufferGetHeight(pb))

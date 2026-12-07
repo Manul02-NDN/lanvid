@@ -39,7 +39,7 @@ final class DuoSyncBrowser: ObservableObject {
         for c in resolving.values { c.cancel() }
     }
 
-    func start(localRole: DuoRole, localLabel: String, demoMode: Bool) {
+    func start(localRole: DuoRole, localLabel: String, demoMode: Bool, enableDuoListener: Bool = false) {
         stop()
         self.localRole = localRole
         self.localLabel = localLabel
@@ -47,17 +47,17 @@ final class DuoSyncBrowser: ObservableObject {
 
         if demoMode || CommandLine.arguments.contains("-LVDemo") || CommandLine.arguments.contains("-LVFakePeers") {
             studios = [
-                DiscoveredStudio(name: "OBS Studio — LanVid", host: "192.168.1.24", videoPort: 5006, tallyPort: 5022),
-                DiscoveredStudio(name: "LanVid Monitor — Mac Studio", host: "192.168.1.24", videoPort: 5008, tallyPort: 5022),
-                DiscoveredStudio(name: "LanVid Studio — Studio PC", host: "192.168.1.40", videoPort: 5006, tallyPort: 5022)
+                DiscoveredStudio(name: "OBS Studio — LanVid", host: "198.51.100.24", videoPort: 5006, tallyPort: 5022),
+                DiscoveredStudio(name: "LanVid Monitor — Mac Studio", host: "198.51.100.24", videoPort: 5008, tallyPort: 5022),
+                DiscoveredStudio(name: "LanVid Studio — Studio PC", host: "198.51.100.40", videoPort: 5006, tallyPort: 5022)
             ]
             intercomDesks = [
-                DiscoveredIntercomDesk(name: "LanVid Intercom — Director Desk", host: "192.168.1.24", port: 5024, isDedicated: true),
-                DiscoveredIntercomDesk(name: "OBS Studio — LanVid", host: "192.168.1.24", port: 5022, isDedicated: false)
+                DiscoveredIntercomDesk(name: "LanVid Intercom — Director Desk", host: "198.51.100.24", port: 5024, isDedicated: true),
+                DiscoveredIntercomDesk(name: "OBS Studio — LanVid", host: "198.51.100.24", port: 5022, isDedicated: false)
             ]
             duoPeers = [
                 DuoPeerCamera(
-                    host: "192.168.1.62",
+                    host: "198.51.100.62",
                     name: "iPhone 16 Pro • CAM B",
                     role: .camB,
                     tally: .preview,
@@ -78,7 +78,9 @@ final class DuoSyncBrowser: ObservableObject {
         duoPeers.removeAll()
         bonjourStudioMap.removeAll()
         startBonjourBrowser()
-        startDuoListener()
+        if enableDuoListener {
+            startDuoListener()
+        }
         startSubnetSweep()
     }
 
@@ -118,7 +120,7 @@ final class DuoSyncBrowser: ObservableObject {
     }
 
     /// Resumes passive Bonjour discovery + Duo listener after live video streaming stops.
-    func resumeAfterStreaming(localRole: DuoRole, localLabel: String, demoMode: Bool) {
+    func resumeAfterStreaming(localRole: DuoRole, localLabel: String, demoMode: Bool, enableDuoListener: Bool = false) {
         guard !demoMode else { return }
         self.localRole = localRole
         self.localLabel = localLabel
@@ -126,8 +128,11 @@ final class DuoSyncBrowser: ObservableObject {
         if browser == nil {
             startBonjourBrowser()
         }
-        if listener == nil {
+        if enableDuoListener && listener == nil {
             startDuoListener()
+        } else if !enableDuoListener && listener != nil {
+            listener?.cancel()
+            listener = nil
         }
     }
 

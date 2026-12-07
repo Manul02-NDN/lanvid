@@ -47,6 +47,7 @@ private:
     std::atomic<uint16_t> bound_port_{0u};
     intptr_t              listen_sock_ = -1;
     intptr_t              disc_sock_   = -1;
+    void*                 dnssd_ref_   = nullptr;
     std::thread           accept_thread_;
     std::thread           disc_thread_;
 

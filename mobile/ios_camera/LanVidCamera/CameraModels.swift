@@ -412,9 +412,12 @@ struct CameraTelemetry {
     var tempC: Int = 34
     var ullcEpochId: UInt8 = 1
     var ullcCleanSlots: Int = 5
-    var ullcHalP50Ms: Double = 36.2
+    var ullcHalP50Ms: Double = 11.4
+    var ullcMetalMs: Double = 2.4
+    var ullcQueueMs: Double = 0.22
     var ullcGpuFreqMhz: Double = 850.0
-    var ullcRttMs: Double = 5.2
+    var ullcRttMs: Double = 3.1
+    var ullcAwdlSurvived: UInt64 = 0
     var ullcWarmStandby: Bool = false
     var ullcThermalSevere: Bool = false
     var history: [TelemetrySample] = (0..<36).map { i in

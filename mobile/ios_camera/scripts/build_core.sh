@@ -20,25 +20,37 @@ slice() {  # name sysroot archs neon
   cmake -S "$ROOT" -B "$b" -G "$GEN" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$2" \
     -DCMAKE_OSX_ARCHITECTURES="$3" -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOY" \
-    -DLANVID_SDK_COMPONENTS=VIDEO -DLANVID_SDK_CORE_ONLY=ON -DLANVID_ULLC_LAB=ON -DLANVID_BUILD_SHARED=OFF \
-    -DLANVID_BUILD_TESTS=OFF ${OPUS_SRC:+"-DFETCHCONTENT_SOURCE_DIR_OPUS=$OPUS_SRC"} -DLANVID_ENABLE_AVX2=OFF -DLANVID_ENABLE_NEON="$4" >/dev/null
-  cmake --build "$b" --target lanvid_core lanvid_ullc_lab --parallel "$(sysctl -n hw.ncpu)"
-  merge_opus "$b"
+    -DLANVID_SDK_COMPONENTS=VIDEO -DLANVID_SDK_CORE_ONLY=ON -DLANVID_ULLC_LAB=ON -DLANVID_ULLC_IOS_TX=ON \
+    -DLANVID_BUILD_SHARED=OFF -DLANVID_BUILD_TESTS=OFF \
+    ${OPUS_SRC:+"-DFETCHCONTENT_SOURCE_DIR_OPUS=$OPUS_SRC"} -DLANVID_ENABLE_AVX2=OFF -DLANVID_ENABLE_NEON="$4" >/dev/null
+  local extra_targets=(lanvid_core lanvid_ullc_lab)
+  if [ -d "$ROOT/../ullc-codec" ]; then
+    extra_targets+=(lanvid_ullc_ios)
+  fi
+  cmake --build "$b" --target "${extra_targets[@]}" --parallel "$(sysctl -n hw.ncpu)"
+  merge_static_libs "$b"
   # Reuse the first slice's libopus checkout instead of git-cloning it again for every slice.
   if [ -z "$OPUS_SRC" ] && [ -f "$b/_deps/opus-src/CMakeLists.txt" ]; then OPUS_SRC="$b/_deps/opus-src"; fi
 }
 
-merge_opus() {
-  local b="$1" opus lab_a
+merge_static_libs() {
+  local b="$1" opus
   opus="$(find "$b" -name 'libopus.a' | head -n 1)"
   [ -n "$opus" ] || { echo "libopus.a not found in $b" >&2; exit 1; }
-  lab_a="$b/liblanvid_ullc_lab.a"
-  if [ -f "$lab_a" ]; then
-    libtool -static -o "$b/liblanvid_core_opus.a" "$b/liblanvid_core.a" "$lab_a" "$opus"
-  else
-    libtool -static -o "$b/liblanvid_core_opus.a" "$b/liblanvid_core.a" "$opus"
-  fi
-  mv "$b/liblanvid_core_opus.a" "$b/liblanvid_core.a"
+  local libs=("$b/liblanvid_core.a" "$opus")
+  for cand in \
+    "$b/liblanvid_ullc_lab.a" \
+    "$b/liblanvid_ullc_ios.a" \
+    "$b/ullc_codec_build/libullc_ios_tx.a" \
+    "$b/ullc_codec_build/libullc_metal_encoder.a" \
+    "$b/ullc_codec_build/libullc.a" \
+    "$b/ullc_codec_build/libullc_normative.a"; do
+    if [ -f "$cand" ]; then
+      libs+=("$cand")
+    fi
+  done
+  libtool -static -o "$b/liblanvid_core_merged.a" "${libs[@]}"
+  mv "$b/liblanvid_core_merged.a" "$b/liblanvid_core.a"
 }
 
 make_ios_fw() {

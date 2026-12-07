@@ -115,10 +115,26 @@ build_protocol_xcframework() {
       -DLANVID_ENABLE_NEON="$neon_flag"
     cmake --build "$bdir" --target "$target_name" --parallel "$NCPU"
 
+    local libs=("$bdir/lib${target_name}.a")
     local opus_lib
     opus_lib="$(find "$bdir" -name 'libopus.a' | head -n 1 || true)"
     if [ -n "$opus_lib" ]; then
-      libtool -static -o "$bdir/lib${target_name}_merged.a" "$bdir/lib${target_name}.a" "$opus_lib"
+      libs+=("$opus_lib")
+    fi
+    if [ "$proto_key" = "VIDEO" ]; then
+      for cand in \
+        "$bdir/liblanvid_ullc_ios.a" \
+        "$bdir/ullc_codec_build/libullc_ios_tx.a" \
+        "$bdir/ullc_codec_build/libullc_metal_encoder.a" \
+        "$bdir/ullc_codec_build/libullc.a" \
+        "$bdir/ullc_codec_build/libullc_normative.a"; do
+        if [ -f "$cand" ]; then
+          libs+=("$cand")
+        fi
+      done
+    fi
+    if [ "${#libs[@]}" -gt 1 ]; then
+      libtool -static -o "$bdir/lib${target_name}_merged.a" "${libs[@]}"
       mv "$bdir/lib${target_name}_merged.a" "$bdir/lib${target_name}.a"
     fi
   }

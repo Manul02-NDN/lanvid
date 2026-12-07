@@ -229,3 +229,55 @@ TEST(ullc_lvsp_tcp_start_reconfig_epoch_stop_and_discovery) {
 
     lv_ullc_cam_server_destroy(srv);
 }
+
+#if defined(__APPLE__)
+TEST(ullc_ios_c_api_m6_metal_tx_and_selftest) {
+    LV_IosUllcTxConfig cfg{};
+    lv_ios_ullc_tx_config_default(&cfg);
+    CHECK(cfg.dst_port == 51220u);
+    CHECK(cfg.width == 1920u);
+    CHECK(cfg.height == 1080u);
+    CHECK(cfg.on_air_kbps == 35000u);
+
+    LvIosUllcTxHandle* tx = lv_ios_ullc_tx_create();
+    if (tx != nullptr) {
+        cfg.dst_port           = 51298u;
+        cfg.stream_id          = 42u;
+        cfg.enable_core_motion = 0u;
+        REQUIRE(lv_ios_ullc_tx_start(tx, &cfg) == LV_OK);
+        CHECK(lv_ios_ullc_tx_is_running(tx) == 1);
+        CHECK(lv_ios_ullc_tx_canonical_ctrl_port(tx) > 0u);
+        CHECK(lv_ios_ullc_tx_cs4_video_port(tx) > 0u);
+        CHECK(lv_ios_ullc_tx_cs4_video_port(tx) != lv_ios_ullc_tx_canonical_ctrl_port(tx));
+
+        std::vector<uint8_t> py(1920 * 1080, 120u), pcb(960 * 540, 128u), pcr(960 * 540, 128u);
+        for (int f = 0; f < 4; ++f) {
+            py[size_t(f * 64)] = static_cast<uint8_t>(140 + f);
+            CHECK(lv_ios_ullc_tx_push_planar_yuv420(
+                      tx, py.data(), 1920, pcb.data(), pcr.data(), 960, 1920, 1080, 100'000'000LL + f * 16'666'667LL, 8'333'333LL) == LV_OK);
+            std::this_thread::sleep_for(std::chrono::milliseconds(14));
+        }
+
+        const uint8_t ep2 = lv_ios_ullc_tx_bump_epoch_lens(tx, 760.0f, 760.0f, 960.0f, 540.0f, 0);
+        CHECK(ep2 == 2u);
+        lv_ios_ullc_tx_set_thermal_state(tx, 2); // .serious -> 1/8 probe
+
+        LV_IosUllcTxStats st{};
+        REQUIRE(lv_ios_ullc_tx_get_stats(tx, &st) == LV_OK);
+        CHECK(st.metal_active == 1u);
+        CHECK(st.frames_encoded >= 2ull);
+        CHECK(st.pkts_sent > 20ull);
+        CHECK(st.active_epoch_id == 2u);
+        CHECK(st.thermal_state == 2u);
+
+        lv_ios_ullc_tx_stop(tx);
+        CHECK(lv_ios_ullc_tx_is_running(tx) == 0);
+        lv_ios_ullc_tx_destroy(tx);
+
+        char report[4096]{};
+        REQUIRE(lv_ios_ullc_run_m6_selftest(nullptr, report, sizeof(report)) == LV_OK);
+        CHECK(std::strstr(report, "[PASS] T30") != nullptr);
+        CHECK(std::strstr(report, "[PASS] T31") != nullptr);
+    }
+}
+#endif

@@ -527,3 +527,5 @@ LV_API int  lv_camera_query_ip(const char* camera_ip, uint16_t lvsp_port,
 #ifdef __cplusplus
 }
 #endif
+
+#include "ullc_ios_c_api.h"

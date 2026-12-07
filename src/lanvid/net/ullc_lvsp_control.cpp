@@ -14,6 +14,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -26,6 +29,9 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <dns_sd.h>
+#endif
 #endif
 
 namespace lv {
@@ -698,6 +704,43 @@ UllcCamServer::UllcCamServer(const char* uuid, const char* name, const char* cod
     }
 
     running_.store(true, std::memory_order_release);
+#if defined(__APPLE__)
+    {
+        // Register native Bonjour `_lanvid._tcp` service on the bound LVSP TCP port (`chosen`)
+        // using public `<dns_sd.h>` (libSystem) so Windows `obs-lanvid` & `LanVid Monitor` auto-discover
+        // iOS/macOS cameras without opening a duplicate `NWListener` socket on the same TCP port!
+        TXTRecordRef txt{};
+        uint8_t txt_storage[256]{};
+        TXTRecordCreate(&txt, sizeof(txt_storage), txt_storage);
+        auto set_kv = [&](const char* k, const std::string& v) {
+            const uint8_t vlen = static_cast<uint8_t>(std::min<size_t>(v.size(), 200u));
+            (void)TXTRecordSetValue(&txt, k, vlen, v.data());
+        };
+        set_kv("uuid", uuid_);
+        set_kv("name", name_);
+        set_kv("codecs", codecs_);
+        set_kv("lvsp", std::to_string(chosen));
+
+        DNSServiceRef sd = nullptr;
+        const DNSServiceErrorType err = DNSServiceRegister(
+            &sd,
+            0,
+            0, // all network interfaces (excluding P2P AWDL by default unless kDNSServiceFlagsIncludeAWDL is passed!)
+            name_.c_str(),
+            "_lanvid._tcp",
+            nullptr,
+            nullptr,
+            htons(chosen),
+            TXTRecordGetLength(&txt),
+            TXTRecordGetBytesPtr(&txt),
+            nullptr,
+            nullptr);
+        TXTRecordDeallocate(&txt);
+        if (err == kDNSServiceErr_NoError && sd != nullptr) {
+            dnssd_ref_ = static_cast<void*>(sd);
+        }
+    }
+#endif
     accept_thread_ = std::thread(&UllcCamServer::tcp_accept_loop, this);
     if (disc_sock_ >= 0) {
         disc_thread_ = std::thread(&UllcCamServer::udp_discovery_loop, this);
@@ -706,6 +749,12 @@ UllcCamServer::UllcCamServer(const char* uuid, const char* name, const char* cod
 
 UllcCamServer::~UllcCamServer() {
     running_.store(false, std::memory_order_release);
+#if defined(__APPLE__)
+    if (dnssd_ref_ != nullptr) {
+        DNSServiceRefDeallocate(static_cast<DNSServiceRef>(dnssd_ref_));
+        dnssd_ref_ = nullptr;
+    }
+#endif
     if (listen_sock_ >= 0) {
         close_sock(from_raw(listen_sock_));
         listen_sock_ = -1;

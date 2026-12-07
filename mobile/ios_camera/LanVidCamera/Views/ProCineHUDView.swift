@@ -160,6 +160,10 @@ struct ProCineHUDView: View {
                     }
                 } label: {
                     let pillLabel: String = {
+                        if engine.codec == .ullc && engine.isStreaming {
+                            let tallyBadge = engine.tallyState == .program ? "ON AIR" : "PREVIEW"
+                            return "\(engine.displayBadgeTag) · \(tallyBadge)"
+                        }
                         if engine.tallyState != .standby {
                             return "\(engine.displayBadgeTag) · \(engine.tallyState.shortCode)"
                         }
@@ -171,9 +175,25 @@ struct ProCineHUDView: View {
                         }
                         return engine.displayBadgeTag
                     }()
-                    let detailText: String? = isLandscape
-                        ? String(format: "%@ %dp · %.1f Мбіт/с · %.0f мс", engine.resolution.rawValue, engine.fps, engine.telemetry.bitrateMbps, engine.telemetry.latencyMs)
-                        : nil
+                    let detailText: String? = {
+                        guard isLandscape else { return nil }
+                        if engine.codec == .ullc {
+                            let resTag = engine.resolution == .hd720 ? "720p60" : "1080p60"
+                            return String(
+                                format: "%@ • %.1f %@ • Metal %.1f %@ • RTT %.1f %@ • %@ %d/5",
+                                resTag,
+                                engine.telemetry.bitrateMbps,
+                                tr("Мбіт/с", "Mbps"),
+                                engine.telemetry.ullcMetalMs,
+                                tr("мс", "ms"),
+                                engine.telemetry.ullcRttMs,
+                                tr("мс", "ms"),
+                                tr("слоти", "slots"),
+                                engine.telemetry.ullcCleanSlots
+                            )
+                        }
+                        return String(format: "%@ %dp · %.1f Мбіт/с · %.0f мс", engine.resolution.rawValue, engine.fps, engine.telemetry.bitrateMbps, engine.telemetry.latencyMs)
+                    }()
                     StudioStatusPill(dotColor: tallyColor, title: pillLabel, detail: detailText)
                 }
                 .buttonStyle(.plain)
@@ -250,13 +270,26 @@ struct ProCineHUDView: View {
 
                     Text("·").foregroundColor(s.text3)
 
-                    Text(String(format: "%@ %dp · %.1fM · %.0f%@",
-                                engine.resolution.rawValue, engine.fps,
-                                engine.telemetry.bitrateMbps, engine.telemetry.latencyMs,
-                                tr("мс", "ms")))
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                        .foregroundColor(s.text2)
-                        .lineLimit(1)
+                    if engine.codec == .ullc {
+                        let resTag = engine.resolution == .hd720 ? "720p60" : "1080p60"
+                        Text(String(format: "%@ • %.1fM • Metal %.1f%@ • RTT %.1f%@ • %d/5",
+                                    resTag,
+                                    engine.telemetry.bitrateMbps,
+                                    engine.telemetry.ullcMetalMs, tr("мс", "ms"),
+                                    engine.telemetry.ullcRttMs, tr("мс", "ms"),
+                                    engine.telemetry.ullcCleanSlots))
+                            .font(.system(size: 10.2, weight: .medium).monospacedDigit())
+                            .foregroundColor(s.text2)
+                            .lineLimit(1)
+                    } else {
+                        Text(String(format: "%@ %dp · %.1fM · %.0f%@",
+                                    engine.resolution.rawValue, engine.fps,
+                                    engine.telemetry.bitrateMbps, engine.telemetry.latencyMs,
+                                    tr("мс", "ms")))
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .foregroundColor(s.text2)
+                            .lineLimit(1)
+                    }
 
                     if engine.directorSpeaking {
                         HStack(spacing: 3) {
@@ -909,7 +942,14 @@ struct ProCineHUDView: View {
                             .foregroundColor(s.text3)
                     }
                     Spacer()
-                    StudioBadge(text: "Zero B-Frames", tone: .green)
+                    if engine.codec == .ullc {
+                        StudioBadge(
+                            text: engine.telemetry.ullcThermalSevere ? "Zero-IDR • 1/8 Thermal" : "Zero-IDR • OIS 0 ms",
+                            tone: engine.telemetry.ullcThermalSevere ? .amber : .green
+                        )
+                    } else {
+                        StudioBadge(text: "Zero B-Frames", tone: .green)
+                    }
                 }
                 StudioSegmentedControl(
                     items: CineCodec.allCases,
@@ -926,75 +966,147 @@ struct ProCineHUDView: View {
                 Text(tr("Роздільна здатність і частота кадрів", "Resolution & Frame Rate"))
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundColor(s.text)
-                HStack(spacing: 8) {
-                    StudioSegmentedControl(
-                        items: CineResolution.allCases,
-                        selection: $engine.resolution,
-                        title: { $0.rawValue },
-                        compact: true
-                    )
-                    StudioSegmentedControl(
-                        items: [FpsOption(24), FpsOption(30), FpsOption(60)],
-                        selection: Binding(
-                            get: { FpsOption(engine.fps) },
-                            set: { engine.fps = $0.value }
-                        ),
-                        title: { "\($0.value)p" },
-                        compact: true
-                    )
+                if engine.codec == .ullc {
+                    HStack(spacing: 8) {
+                        StudioSegmentedControl(
+                            items: [CineResolution.fhd1080, CineResolution.hd720],
+                            selection: $engine.resolution,
+                            title: { $0.rawValue },
+                            compact: true
+                        )
+                        StudioBadge(text: "60 fps • '420f'", tone: .neutral)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        StudioSegmentedControl(
+                            items: CineResolution.allCases,
+                            selection: $engine.resolution,
+                            title: { $0.rawValue },
+                            compact: true
+                        )
+                        StudioSegmentedControl(
+                            items: [FpsOption(24), FpsOption(30), FpsOption(60)],
+                            selection: Binding(
+                                get: { FpsOption(engine.fps) },
+                                set: { engine.fps = $0.value }
+                            ),
+                            title: { "\($0.value)p" },
+                            compact: true
+                        )
+                    }
                 }
             }
 
             Divider().overlay(s.border)
 
-            // Bitrate slider + stepper value pill (exact match to "Затримка буфера" in ref4!)
-            VStack(alignment: .leading, spacing: 7) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(tr("Бітрейт потоку", "Stream Bitrate"))
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundColor(s.text)
-                        Text(String(format: "%d×%d · %d fps · %@", engine.resolution.width, engine.resolution.height, engine.fps, engine.colorProfile))
-                            .font(.system(size: 11, design: .monospaced))
+            if engine.codec == .ullc {
+                // Gate M6 ULLC v12.2 Apple Metal Profile & Live Subframe Telemetry Card
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(tr("Профіль ULLC v12.2 (Apple Metal)", "ULLC v12.2 Profile (Apple Metal)"))
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(s.text)
+                            Text(String(
+                                format: "HAL %.1f %@ · Metal %.2f %@ · RTT %.1f %@ · %@ %d/5 · ep %u",
+                                engine.telemetry.ullcHalP50Ms, tr("мс", "ms"),
+                                engine.telemetry.ullcMetalMs, tr("мс", "ms"),
+                                engine.telemetry.ullcRttMs, tr("мс", "ms"),
+                                tr("слоти", "slots"), engine.telemetry.ullcCleanSlots,
+                                engine.telemetry.ullcEpochId
+                            ))
+                            .font(.system(size: 10.5, design: .monospaced))
                             .foregroundColor(s.text3)
+                            .lineLimit(1)
+                        }
+                        Spacer()
+                        StudioBadge(
+                            text: engine.tallyState == .program ? "ON AIR" : "PREVIEW",
+                            tone: engine.tallyState == .program ? .red : .green
+                        )
                     }
-                    Spacer()
-                    // Numeric stepper box (.lat-stepper)
-                    HStack(spacing: 6) {
-                        Text("\(Int(engine.bitrateMbps)) \(tr("Мбіт/с", "Mbps"))")
-                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                            .foregroundColor(s.text)
-                        VStack(spacing: 2) {
-                            Button { engine.bitrateMbps = min(100, engine.bitrateMbps + 5) } label: {
-                                Image(systemName: "chevron.up").font(.system(size: 8, weight: .bold))
-                                    .foregroundColor(s.text2)
-                                    .frame(width: 18, height: 11)
-                                    .background(RoundedRectangle(cornerRadius: 3).fill(s.surface))
-                            }.buttonStyle(.plain)
-                            Button { engine.bitrateMbps = max(5, engine.bitrateMbps - 5) } label: {
-                                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
-                                    .foregroundColor(s.text2)
-                                    .frame(width: 18, height: 11)
-                                    .background(RoundedRectangle(cornerRadius: 3).fill(s.surface))
-                            }.buttonStyle(.plain)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(UllcBitrateProfile.allCases) { prof in
+                                let shortSub: String = {
+                                    switch prof {
+                                    case .autoTally: return "35/12M"
+                                    case .mbps25: return "25M"
+                                    case .mbps35: return "35M"
+                                    case .mbps50: return "50M"
+                                    case .mbps65: return "65M"
+                                    }
+                                }()
+                                let shortTitle: String = {
+                                    switch prof {
+                                    case .autoTally: return tr("Авто Tally", "Auto Tally")
+                                    case .mbps25: return "Wi-Fi"
+                                    case .mbps35: return tr("Студія", "Studio")
+                                    case .mbps50: return "HQ"
+                                    case .mbps65: return tr("Макс", "Max")
+                                    }
+                                }()
+                                StudioPresetChip(
+                                    title: shortTitle,
+                                    subtitle: shortSub,
+                                    active: engine.ullcBitrateProfile == prof
+                                ) {
+                                    engine.ullcBitrateProfile = prof
+                                }
+                            }
                         }
                     }
-                    .padding(.leading, 9)
-                    .padding(.trailing, 4)
-                    .padding(.vertical, 3)
-                    .background(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).fill(s.surface2))
-                    .overlay(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).stroke(s.borderStrong, lineWidth: 0.75))
                 }
+            } else {
+                // Bitrate slider + stepper value pill (exact match to "Затримка буфера" in ref4!)
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(tr("Бітрейт потоку", "Stream Bitrate"))
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(s.text)
+                            Text(String(format: "%d×%d · %d fps · %@", engine.resolution.width, engine.resolution.height, engine.fps, engine.colorProfile))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(s.text3)
+                        }
+                        Spacer()
+                        // Numeric stepper box (.lat-stepper)
+                        HStack(spacing: 6) {
+                            Text("\(Int(engine.bitrateMbps)) \(tr("Мбіт/с", "Mbps"))")
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                .foregroundColor(s.text)
+                            VStack(spacing: 2) {
+                                Button { engine.bitrateMbps = min(100, engine.bitrateMbps + 5) } label: {
+                                    Image(systemName: "chevron.up").font(.system(size: 8, weight: .bold))
+                                        .foregroundColor(s.text2)
+                                        .frame(width: 18, height: 11)
+                                        .background(RoundedRectangle(cornerRadius: 3).fill(s.surface))
+                                }.buttonStyle(.plain)
+                                Button { engine.bitrateMbps = max(5, engine.bitrateMbps - 5) } label: {
+                                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+                                        .foregroundColor(s.text2)
+                                        .frame(width: 18, height: 11)
+                                        .background(RoundedRectangle(cornerRadius: 3).fill(s.surface))
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.leading, 9)
+                        .padding(.trailing, 4)
+                        .padding(.vertical, 3)
+                        .background(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).fill(s.surface2))
+                        .overlay(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).stroke(s.borderStrong, lineWidth: 0.75))
+                    }
 
-                Slider(value: $engine.bitrateMbps, in: 5...100, step: 5)
-                    .tint(s.accent)
+                    Slider(value: $engine.bitrateMbps, in: 5...100, step: 5)
+                        .tint(s.accent)
 
-                // Bitrate presets (exact .lat-preset-chip style from ref4!)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        StudioPresetChip(title: "Wi-Fi", subtitle: "15M", active: Int(engine.bitrateMbps) == 15) { engine.bitrateMbps = 15 }
-                        StudioPresetChip(title: tr("Студія (LAN)", "Studio (LAN)"), subtitle: "35M", active: Int(engine.bitrateMbps) == 35) { engine.bitrateMbps = 35 }
-                        StudioPresetChip(title: tr("Майстер", "Master"), subtitle: "80M", active: Int(engine.bitrateMbps) == 80) { engine.bitrateMbps = 80 }
+                    // Bitrate presets (exact .lat-preset-chip style from ref4!)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            StudioPresetChip(title: "Wi-Fi", subtitle: "15M", active: Int(engine.bitrateMbps) == 15) { engine.bitrateMbps = 15 }
+                            StudioPresetChip(title: tr("Студія (LAN)", "Studio (LAN)"), subtitle: "35M", active: Int(engine.bitrateMbps) == 35) { engine.bitrateMbps = 35 }
+                            StudioPresetChip(title: tr("Майстер", "Master"), subtitle: "80M", active: Int(engine.bitrateMbps) == 80) { engine.bitrateMbps = 80 }
+                        }
                     }
                 }
             }

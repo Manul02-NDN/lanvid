@@ -30,6 +30,7 @@ targets:
       - sdk: CoreVideo.framework
       - sdk: CoreImage.framework
       - sdk: CoreMotion.framework
+      - sdk: Metal.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.manul02.lanvid.camera
@@ -56,7 +57,7 @@ targets:
         NSCameraUsageDescription: "LanVid Camera uses your iPhone camera for professional cinema video capture and low-latency streaming to LanVid Video / Studio on your local network."
         NSMicrophoneUsageDescription: "LanVid Camera uses your microphone to record program audio and enable full-duplex studio intercom (IFB / PTT) with the director."
         NSLocalNetworkUsageDescription: "LanVid Camera discovers and connects to LanVid Video / Studio and paired iPhone Duo cameras on your local Wi-Fi network."
-        NSBonjourServices: [_lanvid._udp]
+        NSBonjourServices: [_lanvid._udp, _lanvid._tcp]
         CFBundleURLTypes:
           - CFBundleURLName: com.manul02.lanvid.camera
             CFBundleURLSchemes: [lanvid]
