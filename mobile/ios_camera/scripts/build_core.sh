@@ -17,6 +17,7 @@ mkdir -p "$OUT"
 OPUS_SRC=""
 slice() {  # name sysroot archs neon
   local b="$OUT/core-$1"
+  rm -f "$b/liblanvid_core.a" "$b/liblanvid_core_merged.a"
   cmake -S "$ROOT" -B "$b" -G "$GEN" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$2" \
     -DCMAKE_OSX_ARCHITECTURES="$3" -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOY" \

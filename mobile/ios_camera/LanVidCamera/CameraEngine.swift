@@ -2285,9 +2285,10 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     private func updateIdleTimerAndTelemetry() {
-        let keepAlive = isStreaming || isIntercomActive || isDemoMode
-        UIApplication.shared.isIdleTimerDisabled = keepAlive
-        if keepAlive {
+        let keepTelemetry = isStreaming || isIntercomActive || isDemoMode
+        let keepScreenAwake = keepTelemetry || isPreviewActive || (ullcCamServerHandle != nil)
+        UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
+        if keepTelemetry {
             if tickTimer == nil {
                 startTelemetryTimer()
             }
@@ -4582,6 +4583,7 @@ final class CameraEngine: NSObject, ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = true
         ullcAuditSlotHash = auditHash
         destIp = dstIp
+        userManuallyPickedIp = true
         videoPort = dstPort
         codec = .ullc
         resolution = .fhd1080
@@ -4590,6 +4592,10 @@ final class CameraEngine: NSObject, ObservableObject {
         tallyState = .program
         ensureUllcCamServerStarted()
         startLiveStreaming()
+        if ullcTxHandle == nil {
+            print("[WARN] runCliM6LiveTx startLiveStreaming did not attach ullcTxHandle (status=\(statusText), dst=\(dstIp):\(dstPort))")
+            fflush(stdout)
+        }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
