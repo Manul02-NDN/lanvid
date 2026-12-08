@@ -103,7 +103,7 @@ final class IntercomAudioController {
 final class CameraSessionController: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published var isStreaming = false
     @Published var peers: [LanVidPeer] = []
-    @Published var destIp = "192.168.1.100"
+    @Published var destIp = "198.51.100.10"
     @Published var statusText = "Ready (NEON: \(LanVidRuntime.simdInfo))"
 
     // Tally & Duplex Intercom state

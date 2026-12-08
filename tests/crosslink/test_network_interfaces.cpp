@@ -122,7 +122,7 @@ TEST(network_dual_nic_1plus1_failover_zero_dropouts) {
             wire_q.insert({now + 1600, std::vector<uint8_t>(d, d + n)});
             return true;
         });
-        tx.set_network_interfaces("192.168.50.10", "192.168.51.20");
+        tx.set_network_interfaces("198.51.100.10", "203.0.113.20");
         tx.set_wifi_redundancy(true, 0);  // Dual-NIC immediate 1+1 copy
         tx.set_latency_ms(10);
         tx.set_codec_profile(cl::AudioCodecProfile::kPcm24);

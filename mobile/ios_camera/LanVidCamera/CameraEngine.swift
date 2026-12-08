@@ -830,6 +830,12 @@ final class CameraEngine: NSObject, ObservableObject {
     private var destLastSeenAt: Date?
     private static let destSwitchGrace: TimeInterval = 8
 
+    /// RFC 5737 documentation addresses (incl. the `198.51.100.24` first-launch default) are never real
+    /// studio PCs: treat them as "no destination yet" so Bonjour discovery may replace them.
+    nonisolated static func isDocumentationPlaceholderIp(_ ip: String) -> Bool {
+        ip.hasPrefix("192.0.2.") || ip.hasPrefix("198.51.100.") || ip.hasPrefix("203.0.113.")
+    }
+
     private func currentDestinationIsOnline(_ studios: [DiscoveredStudio], cleanIp: String) -> Bool {
         let online = studios.contains { $0.host == cleanIp && Int($0.videoPort) == videoPort }
         if online { destLastSeenAt = Date() }
@@ -2302,7 +2308,7 @@ final class CameraEngine: NSObject, ObservableObject {
         var cleanIp = destIp.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentGone = currentDestinationIsGone(browser.studios, cleanIp: cleanIp)
         if let discovered = browser.studios.first,
-           (cleanIp.isEmpty || cleanIp == "192.168.1.24" || (!userManuallyPickedIp && currentGone)) {
+           (cleanIp.isEmpty || Self.isDocumentationPlaceholderIp(cleanIp) || (!userManuallyPickedIp && currentGone)) {
             isAutoUpdatingDestIp = true
             defer { isAutoUpdatingDestIp = false }
             cleanIp = discovered.host

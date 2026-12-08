@@ -28,9 +28,9 @@ struct NetworkInterfaceInfo {
     std::string system_name;       // Raw OS name (Windows AdapterName GUID, macOS en0, Linux eth0/wlan0)
     std::string friendly_name;     // Human-readable name (e.g. "Ethernet (Realtek PCIe GbE)")
     NetworkInterfaceType type = NetworkInterfaceType::kOther;
-    std::string ipv4_address;      // Dotted IPv4 (e.g. "192.168.50.226")
+    std::string ipv4_address;      // Dotted IPv4 (e.g. "198.51.100.226")
     std::string subnet_mask;       // Dotted IPv4 netmask (e.g. "255.255.255.0")
-    std::string broadcast_address; // Subnet broadcast IPv4 (e.g. "192.168.50.255")
+    std::string broadcast_address; // Subnet broadcast IPv4 (e.g. "198.51.100.255")
     std::string mac_address;       // "AA:BB:CC:DD:EE:FF"
     uint32_t link_speed_mbps = 0;  // 100 / 1000 / 2500 / 866 / ...
     uint32_t if_index = 0;         // OS interface index (for IP_UNICAST_IF / IP_BOUND_IF)

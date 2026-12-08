@@ -109,6 +109,13 @@ private data class TrafficState(
         }
 }
 
+/** RFC 5737 documentation addresses (192.0.2/24, 198.51.100/24, 203.0.113/24) are never real studio PCs:
+ *  treat them as "no destination yet" so mDNS auto-discovery may replace them. */
+private fun isDocumentationPlaceholderIp(ip: String): Boolean {
+    val t = ip.trim()
+    return t.startsWith("192.0.2.") || t.startsWith("198.51.100.") || t.startsWith("203.0.113.")
+}
+
 private fun getDisplayRotation(context: Context): Int {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         runCatching { context.display.rotation }.getOrDefault(Surface.ROTATION_0)
@@ -597,7 +604,7 @@ fun BroadcastScreen(
             ?: videoPeers.firstOrNull()
             ?: return@LaunchedEffect
         val currentStillOnline = videoPeers.any { it.ip == ui.destIp && it.port == ui.destPort }
-        if (ui.destIp.isBlank() || ui.destIp == "192.168.1.100" || (!userManuallyPickedIp && !currentStillOnline)) {
+        if (ui.destIp.isBlank() || isDocumentationPlaceholderIp(ui.destIp) || (!userManuallyPickedIp && !currentStillOnline)) {
             val tp = if (preferred.tallyPort > 0) preferred.tallyPort else 5022
             ui = ui.copy(destIp = preferred.ip, destPort = preferred.port, destTallyPort = tp, destName = preferred.name)
             saveTargetPc(preferred.ip, preferred.port, tp, preferred.name)
