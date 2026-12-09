@@ -4546,6 +4546,8 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     func runCliM6SelfTest(exitAfter: Bool) {
+        // Long GPU metrology runs: keep the screen awake so iOS auto-lock does not drop the devicectl tunnel (4016).
+        UIApplication.shared.isIdleTimerDisabled = true
         statusText = "Running Gate M6 Silicon T30 + AWDL T31 Self-Test…"
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -4594,7 +4596,8 @@ final class CameraEngine: NSObject, ObservableObject {
         codec = .ullc
         resolution = .fhd1080
         fps = 60
-        ullcBitrateProfile = .autoTally
+        // `--fixed-35m`: plain 35 Mbps profile (no Auto-Tally 35/12 switching) for Gate M6.2 Mode C metrology.
+        ullcBitrateProfile = CommandLine.arguments.contains("--fixed-35m") ? .mbps35 : .autoTally
         tallyState = .program
         ensureUllcCamServerStarted()
         startLiveStreaming()
