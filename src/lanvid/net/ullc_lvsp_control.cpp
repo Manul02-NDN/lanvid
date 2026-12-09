@@ -30,6 +30,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <dns_sd.h>
 #endif
 #endif
@@ -132,6 +133,22 @@ constexpr uint8_t  kMsgUllcStop            = 0x55u;
 constexpr uint8_t  kMsgCameraQuery         = 0x56u;
 constexpr uint8_t  kMsgCameraInfo          = 0x57u;
 constexpr size_t   kLvspFrameHdrBytes      = 8u;
+// Platform of the process running `UllcCamServer` (= the camera), advertised as TXT `os=`, in the UDP
+// discovery reply (`os:<platform>|` before the name) and in `CameraInfo` bytes 168..183.
+constexpr const char* camera_platform_name() noexcept {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    return "ios";
+#elif defined(__APPLE__)
+    return "macos";
+#elif defined(__ANDROID__)
+    return "android";
+#elif defined(_WIN32)
+    return "windows";
+#else
+    return "linux";
+#endif
+}
+constexpr const char* kCamDiscOsTag         = "os:";
 constexpr const char* kCamDiscProbePrefix  = "LVCAM_PRB|";
 constexpr const char* kCamDiscRespPrefix   = "LVCAM_RSP|";
 
@@ -332,7 +349,8 @@ constexpr size_t kWireStartAckBytes = 128u;
 constexpr size_t kWireReconfigBytes = 24u;
 constexpr size_t kWireEpochBytes    = 36u;
 constexpr size_t kWireStopBytes     = 4u;
-constexpr size_t kWireCamInfoBytes  = 168u;
+constexpr size_t kWireCamInfoBytes  = 184u; // v1 cameras send 168 B (no `os` field)
+constexpr size_t kWireCamInfoMinBytes = 168u;
 
 void pack_start_cmd(const LV_UllcStartCmd& c, uint8_t out[kWireStartBytes]) noexcept {
     std::memset(out, 0, kWireStartBytes);
@@ -512,6 +530,7 @@ void merge_camera(std::vector<LV_DiscoveredCamera>& list, int max_cams, const LV
             (std::strcmp(existing.ip, cand.ip) == 0 && existing.lvsp_port == cand.lvsp_port)) {
             if (cand.name[0]) copy_cstr(existing.name, sizeof(existing.name), cand.name);
             if (cand.codecs[0]) copy_cstr(existing.codecs, sizeof(existing.codecs), cand.codecs);
+            if (cand.os[0]) copy_cstr(existing.os, sizeof(existing.os), cand.os);
             if (cand.lvsp_port != 0u) existing.lvsp_port = cand.lvsp_port;
             existing.supports_ullc = existing.supports_ullc || cand.supports_ullc;
             existing.tally_state   = std::max(existing.tally_state, cand.tally_state);
@@ -564,7 +583,7 @@ bool parse_mdns_lanvid_response(const uint8_t* pkt, size_t len, const char* fall
     std::string srv_instance_label;
     std::string ipv4_a;
     uint16_t srv_port = 0u;
-    std::string txt_uuid, txt_name, txt_codecs, txt_lvsp;
+    std::string txt_uuid, txt_name, txt_codecs, txt_lvsp, txt_os;
 
     for (uint32_t rr = 0u; rr < total_rr && off < len; ++rr) {
         std::string rr_name;
@@ -611,6 +630,7 @@ bool parse_mdns_lanvid_response(const uint8_t* pkt, size_t len, const char* fall
                     if (k == "name")   txt_name   = v;
                     if (k == "codecs") txt_codecs = v;
                     if (k == "lvsp")   txt_lvsp   = v;
+                    if (k == "os")     txt_os     = v;
                 }
             }
         } else if (rtype == 1u && rdlen == 4u) { // A (IPv4)
@@ -642,6 +662,7 @@ bool parse_mdns_lanvid_response(const uint8_t* pkt, size_t len, const char* fall
     copy_cstr(out_cam.name,   sizeof(out_cam.name),   eff_name.c_str());
     copy_cstr(out_cam.ip,     sizeof(out_cam.ip),     eff_ip.c_str());
     copy_cstr(out_cam.codecs, sizeof(out_cam.codecs), eff_codecs.c_str());
+    copy_cstr(out_cam.os,     sizeof(out_cam.os),     txt_os.c_str());
     out_cam.lvsp_port     = eff_port;
     out_cam.stream_id     = fnv1a_16_nonzero_uuid(out_cam.uuid);
     out_cam.supports_ullc = contains_icase(out_cam.codecs, "ullc") ? 1u : 0u;
@@ -655,6 +676,7 @@ UllcCamServer::UllcCamServer(const char* uuid, const char* name, const char* cod
     : uuid_(uuid && *uuid ? uuid : "00000000-0000-0000-0000-lanvidcam001"),
       name_(name && *name ? name : "LanVid Camera"),
       codecs_(codecs_csv && *codecs_csv ? codecs_csv : "ullc12.2,hevc,h264"),
+      os_(camera_platform_name()),
       stream_id_(fnv1a_16_nonzero_uuid(uuid_.c_str())) {
     ensure_sockets_init();
 
@@ -720,6 +742,7 @@ UllcCamServer::UllcCamServer(const char* uuid, const char* name, const char* cod
         set_kv("name", name_);
         set_kv("codecs", codecs_);
         set_kv("lvsp", std::to_string(chosen));
+        set_kv("os", os_);
 
         DNSServiceRef sd = nullptr;
         const DNSServiceErrorType err = DNSServiceRegister(
@@ -926,6 +949,7 @@ void UllcCamServer::handle_client_socket(intptr_t raw_sock) {
             std::memcpy(wire + 8u,   uuid_.c_str(),   std::min<size_t>(47u, uuid_.size()));
             std::memcpy(wire + 56u,  name_.c_str(),   std::min<size_t>(63u, name_.size()));
             std::memcpy(wire + 120u, codecs_.c_str(), std::min<size_t>(47u, codecs_.size()));
+            std::memcpy(wire + 168u, os_.c_str(),     std::min<size_t>(15u, os_.size()));
             (void)send_lvsp_frame(s, kMsgCameraInfo, wire, kWireCamInfoBytes, 200);
         }
     }
@@ -969,13 +993,15 @@ void UllcCamServer::udp_discovery_loop() {
             tally = tally_state_;
         }
         char resp[384]{};
-        const int rlen = std::snprintf(resp, sizeof(resp), "%s%s|%u|%s|%s|%u|%s",
+        const int rlen = std::snprintf(resp, sizeof(resp), "%s%s|%u|%s|%s|%u|%s%s|%s",
                                        kCamDiscRespPrefix,
                                        token,
                                        unsigned(bound_port_.load(std::memory_order_acquire)),
                                        uuid_.c_str(),
                                        codecs_.c_str(),
                                        unsigned(tally),
+                                       kCamDiscOsTag,
+                                       os_.c_str(),
                                        name_.c_str());
         if (rlen > 0) {
             (void)::sendto(ds, resp, std::min<int>(rlen, int(sizeof(resp) - 1)), 0,
@@ -1257,7 +1283,7 @@ int discover_lanvid_cameras(int timeout_ms, LV_DiscoveredCamera* out_cams, int m
                 buf[n] = '\0';
                 if (std::strncmp(buf, kCamDiscRespPrefix, rsp_pfx_len) != 0) continue;
 
-                // Format: LVCAM_RSP|<token>|<lvsp_port>|<uuid>|<codecs>|<tally>|<name>
+                // Format: LVCAM_RSP|<token>|<lvsp_port>|<uuid>|<codecs>|<tally>|[os:<platform>|]<name>
                 std::vector<std::string> parts;
                 const char* p = buf + rsp_pfx_len;
                 while (parts.size() < 5u) {
@@ -1274,7 +1300,16 @@ int discover_lanvid_cameras(int timeout_ms, LV_DiscoveredCamera* out_cams, int m
                     copy_cstr(cam.ip,     sizeof(cam.ip),     ip_s);
                     copy_cstr(cam.uuid,   sizeof(cam.uuid),   parts[2].c_str());
                     copy_cstr(cam.codecs, sizeof(cam.codecs), parts[3].c_str());
-                    copy_cstr(cam.name,   sizeof(cam.name),   parts[5].c_str());
+                    std::string nm = parts[5];
+                    const size_t tag_len = std::strlen(kCamDiscOsTag);
+                    if (nm.compare(0, tag_len, kCamDiscOsTag) == 0) {
+                        const size_t bar = nm.find('|', tag_len);
+                        if (bar != std::string::npos) {
+                            copy_cstr(cam.os, sizeof(cam.os), nm.substr(tag_len, bar - tag_len).c_str());
+                            nm.erase(0, bar + 1);
+                        }
+                    }
+                    copy_cstr(cam.name,   sizeof(cam.name),   nm.c_str());
                     const int lp = std::atoi(parts[1].c_str());
                     cam.lvsp_port     = static_cast<uint16_t>((lp > 0 && lp < 65536) ? lp : LV_DEFAULT_LVSP_CTRL_PORT);
                     cam.stream_id     = fnv1a_16_nonzero_uuid(cam.uuid);
@@ -1334,7 +1369,7 @@ int query_lanvid_camera_ip(const char* camera_ip, uint16_t lvsp_port,
     std::vector<uint8_t> pay;
     const bool ok = recv_lvsp_frame_blocking(s, mtype, pay, timeout_ms);
     close_sock(s);
-    if (!ok || mtype != kMsgCameraInfo || pay.size() < kWireCamInfoBytes) {
+    if (!ok || mtype != kMsgCameraInfo || pay.size() < kWireCamInfoMinBytes) {
         return LV_ERR_SOCKET;
     }
 
@@ -1347,6 +1382,9 @@ int query_lanvid_camera_ip(const char* camera_ip, uint16_t lvsp_port,
     std::memcpy(out_cam->uuid,   pay.data() + 8u,   47u); out_cam->uuid[47]   = '\0';
     std::memcpy(out_cam->name,   pay.data() + 56u,  63u); out_cam->name[63]   = '\0';
     std::memcpy(out_cam->codecs, pay.data() + 120u, 47u); out_cam->codecs[47] = '\0';
+    if (pay.size() >= kWireCamInfoBytes) {
+        std::memcpy(out_cam->os, pay.data() + 168u, 15u); out_cam->os[15] = '\0';
+    }
     if (out_cam->stream_id == 0u) {
         out_cam->stream_id = fnv1a_16_nonzero_uuid(out_cam->uuid);
     }

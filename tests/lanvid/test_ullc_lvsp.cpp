@@ -51,7 +51,8 @@ TEST(ullc_lvsp_stream_id_and_mdns_txt_parser) {
         "uuid=9f4a8b12-40c1-4e77-92d0-pixel8pro001",
         "name=Pixel 8 Pro",
         "codecs=ullc12.2,hevc,h264",
-        "lvsp=5029"
+        "lvsp=5029",
+        "os=android"
     };
     std::vector<uint8_t> txt_rdata;
     for (const auto& kv : kvs) {
@@ -84,6 +85,7 @@ TEST(ullc_lvsp_stream_id_and_mdns_txt_parser) {
     REQUIRE(lv::parse_mdns_lanvid_response(pkt.data(), pkt.size(), "127.0.0.1", cam));
     CHECK(std::strcmp(cam.uuid, "9f4a8b12-40c1-4e77-92d0-pixel8pro001") == 0);
     CHECK(std::strcmp(cam.name, "Pixel 8 Pro") == 0);
+    CHECK(std::strcmp(cam.os, "android") == 0);
     CHECK(std::strcmp(cam.ip, "10.20.30.40") == 0);
     CHECK(cam.lvsp_port == 5029u);
     CHECK(cam.supports_ullc == 1u);
@@ -140,10 +142,25 @@ TEST(ullc_lvsp_tcp_start_reconfig_epoch_stop_and_discovery) {
     REQUIRE(lv_camera_query_ip("127.0.0.1", cam_port, &qcam, 500) == LV_OK);
     CHECK(std::strcmp(qcam.name, "Pixel 8 Pro Test") == 0);
     CHECK(qcam.supports_ullc == 1u);
+#if defined(__APPLE__)
+    const char* host_os = "macos";
+#elif defined(_WIN32)
+    const char* host_os = "windows";
+#else
+    const char* host_os = "linux";
+#endif
+    CHECK(std::strcmp(qcam.os, host_os) == 0);
 
     LV_DiscoveredCamera dcams[8]{};
     const int dcnt = lv_camera_discover(120, dcams, 8);
     CHECK(dcnt >= 1);
+    bool udp_os_ok = false;
+    for (int i = 0; i < dcnt; ++i) {
+        if (std::strcmp(dcams[i].name, "Pixel 8 Pro Test") == 0) {
+            udp_os_ok = (std::strcmp(dcams[i].os, host_os) == 0);
+        }
+    }
+    CHECK(udp_os_ok);
 
     // 2) Multi-NIC safe getsockname() TCP connect + LVSP_ULLC_START
     LvUllcPcClientHandle* cli = lv_ullc_pc_client_create();

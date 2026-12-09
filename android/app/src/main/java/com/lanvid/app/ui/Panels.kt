@@ -12,6 +12,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -843,7 +844,15 @@ fun ToolPanel(
                             Chip("Втрати %.2f%%".format(rxStats.lossPct), if (rxStats.lossPct > 0.5) Studio.amber else Studio.text)
                         }
                     }
-                    ullcLabSlot?.invoke(this)
+                    if (ullcLabSlot != null) {
+                        // Developer tools (lab capture, y4m dumps, selftests) stay collapsed by default.
+                        var devToolsOpen by rememberSaveable { mutableStateOf(false) }
+                        HorizontalDivider(color = Studio.border)
+                        Row2("Інструменти розробника", if (devToolsOpen) "відкрито" else "приховано") {
+                            StudioPill(if (devToolsOpen) "Сховати" else "Показати", devToolsOpen) { devToolsOpen = !devToolsOpen }
+                        }
+                        if (devToolsOpen) ullcLabSlot.invoke(this)
+                    }
                 }
             }
         }

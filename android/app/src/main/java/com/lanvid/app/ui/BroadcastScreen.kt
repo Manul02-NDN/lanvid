@@ -280,6 +280,7 @@ fun BroadcastScreen(
                     setAttribute("name", camName)
                     setAttribute("codecs", "ullc12.2,hevc,h264")
                     setAttribute("lvsp", lvspPort.toString())
+                    setAttribute("os", "android")
                 }
             }
             val rl = object : NsdManager.RegistrationListener {

@@ -232,6 +232,7 @@ typedef struct LV_DiscoveredCamera {
     uint8_t  supports_ullc;     /* 1 if "ullc12.2" present in codecs */
     uint8_t  tally_state;       /* 0 = Standby/Ready, 1 = Preview, 2 = Program ON AIR */
     uint16_t rtt_ms;            /* Discovery round-trip time in ms */
+    char     os[16];            /* Camera platform: "ios", "android", "macos", ... ("" = unknown / older camera) */
 } LV_DiscoveredCamera;
 
 typedef struct LV_UllcStartCmd {

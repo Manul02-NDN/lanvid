@@ -41,6 +41,7 @@ private:
     std::string uuid_;
     std::string name_;
     std::string codecs_;
+    std::string os_;
     uint16_t    stream_id_ = 1u;
 
     std::atomic<bool>     running_{false};

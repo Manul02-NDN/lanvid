@@ -3,6 +3,7 @@ import SwiftUI
 struct CameraSettingsView: View {
     @EnvironmentObject var engine: CameraEngine
     @ObservedObject private var ullcLab = UllcLabController.shared
+    @AppStorage("lanvid.devTools.expanded") private var devToolsExpanded = false
     @Environment(\.studio) private var s
     @Environment(\.dismiss) private var dismiss
     @State private var newExtraIp: String = ""
@@ -374,110 +375,131 @@ struct CameraSettingsView: View {
                         }
                     }
 
-                    // Section 7: ULLC Lab (Gate M1 — 1080p60 420f Raw Capture & VideoToolbox Replay)
-                    sectionBlock(title: tr("ULLC Lab (Ворота M1 — 1080p60 420f + ASIC Replay)",
-                                           "ULLC Lab (Gate M1 — 1080p60 420f + ASIC Replay)")) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 6) {
-                                    ForEach(ullcLab.scenes, id: \.id) { sc in
-                                        let active = (ullcLab.selectedScene == sc.id)
-                                        Button {
-                                            ullcLab.selectScene(sc.id)
-                                        } label: {
-                                            Text(tr(sc.titleUk, sc.titleEn))
-                                                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-                                                .foregroundColor(active ? .white : s.text2)
-                                                .padding(.horizontal, 10)
-                                                .padding(.vertical, 6)
-                                                .background(
-                                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                        .fill(active ? s.accent : s.surface2)
-                                                )
+                    // Developer tools (lab capture / replay / selftests) stay collapsed by default.
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) { devToolsExpanded.toggle() }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "hammer")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(tr("Інструменти розробника", "Developer Tools"))
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Spacer()
+                            Image(systemName: devToolsExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundColor(s.text3)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(Capsule().fill(s.surface2.opacity(0.6)))
+                    }
+                    .buttonStyle(.plain)
+                    if devToolsExpanded {
+                        // Section 7: ULLC Lab (Gate M1 — 1080p60 420f Raw Capture & VideoToolbox Replay)
+                        sectionBlock(title: tr("ULLC Lab (Ворота M1 — 1080p60 420f + ASIC Replay)",
+                                               "ULLC Lab (Gate M1 — 1080p60 420f + ASIC Replay)")) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(ullcLab.scenes, id: \.id) { sc in
+                                            let active = (ullcLab.selectedScene == sc.id)
+                                            Button {
+                                                ullcLab.selectScene(sc.id)
+                                            } label: {
+                                                Text(tr(sc.titleUk, sc.titleEn))
+                                                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                                                    .foregroundColor(active ? .white : s.text2)
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 6)
+                                                    .background(
+                                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                            .fill(active ? s.accent : s.surface2)
+                                                    )
+                                            }
+                                            .disabled(ullcLab.isCapturing || ullcLab.isReplaying)
                                         }
-                                        .disabled(ullcLab.isCapturing || ullcLab.isReplaying)
                                     }
                                 }
-                            }
-                            Divider().overlay(s.border)
-                            // Live photometric & AE->10ms exposure invariant chips (prevents under-exposure / maxISO clipping!)
-                            let yOk = (ullcLab.liveMeanY >= 92.0 && ullcLab.liveMeanY <= 132.0)
-                            let isoOk = !ullcLab.lockShutter10ms || (ullcLab.liveIsoAt10ms <= ullcLab.liveMaxIso * 1.02)
-                            HStack(spacing: 6) {
-                                Text(String(format: "Ȳ = %.1f [95..125]", ullcLab.liveMeanY))
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(yOk ? .green : .orange)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(s.surface2))
-                                Text(String(format: "ISO@10мс = %.0f / max %.0f%@",
-                                            ullcLab.liveIsoAt10ms,
-                                            ullcLab.liveMaxIso,
-                                            isoOk ? "" : " (!)" ))
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(isoOk ? .green : .orange)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(s.surface2))
-                            }
-                            Toggle(tr("Ручна витримка 10 мс (1/100с, AE Lock)", "10 ms Manual Shutter (1/100s)"),
-                                   isOn: $ullcLab.lockShutter10ms)
-                                .font(.system(size: 13))
-                                .foregroundColor(s.text)
-                                .tint(s.accent)
-                                .disabled(ullcLab.isCapturing || ullcLab.isReplaying)
-                            Toggle(tr("Включити HEVC у прогін VideoToolbox", "Include HEVC in VideoToolbox Suite"),
-                                   isOn: $ullcLab.includeHevc)
-                                .font(.system(size: 13))
-                                .foregroundColor(s.text)
-                                .tint(s.accent)
-                                .disabled(ullcLab.isCapturing || ullcLab.isReplaying)
+                                Divider().overlay(s.border)
+                                // Live photometric & AE->10ms exposure invariant chips (prevents under-exposure / maxISO clipping!)
+                                let yOk = (ullcLab.liveMeanY >= 92.0 && ullcLab.liveMeanY <= 132.0)
+                                let isoOk = !ullcLab.lockShutter10ms || (ullcLab.liveIsoAt10ms <= ullcLab.liveMaxIso * 1.02)
+                                HStack(spacing: 6) {
+                                    Text(String(format: "Ȳ = %.1f [95..125]", ullcLab.liveMeanY))
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(yOk ? .green : .orange)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(s.surface2))
+                                    Text(String(format: "ISO@10мс = %.0f / max %.0f%@",
+                                                ullcLab.liveIsoAt10ms,
+                                                ullcLab.liveMaxIso,
+                                                isoOk ? "" : " (!)" ))
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(isoOk ? .green : .orange)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 5)
+                                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(s.surface2))
+                                }
+                                Toggle(tr("Ручна витримка 10 мс (1/100с, AE Lock)", "10 ms Manual Shutter (1/100s)"),
+                                       isOn: $ullcLab.lockShutter10ms)
+                                    .font(.system(size: 13))
+                                    .foregroundColor(s.text)
+                                    .tint(s.accent)
+                                    .disabled(ullcLab.isCapturing || ullcLab.isReplaying)
+                                Toggle(tr("Включити HEVC у прогін VideoToolbox", "Include HEVC in VideoToolbox Suite"),
+                                       isOn: $ullcLab.includeHevc)
+                                    .font(.system(size: 13))
+                                    .foregroundColor(s.text)
+                                    .tint(s.accent)
+                                    .disabled(ullcLab.isCapturing || ullcLab.isReplaying)
 
-                            HStack(spacing: 8) {
-                                Button {
-                                    if ullcLab.isCapturing {
-                                        ullcLab.stopRawCapture(using: engine)
-                                    } else {
-                                        ullcLab.startRawCapture(using: engine)
+                                HStack(spacing: 8) {
+                                    Button {
+                                        if ullcLab.isCapturing {
+                                            ullcLab.stopRawCapture(using: engine)
+                                        } else {
+                                            ullcLab.startRawCapture(using: engine)
+                                        }
+                                    } label: {
+                                        Text(ullcLab.isCapturing
+                                             ? tr("Стоп (\(ullcLab.capturedFrames)/\(ullcLab.maxFrames))",
+                                                  "Stop (\(ullcLab.capturedFrames)/\(ullcLab.maxFrames))")
+                                             : tr("1. Запис 6с 420f + IMU", "1. Record 6s 420f + IMU"))
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundColor(.white)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 9)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                    .fill(ullcLab.isCapturing ? s.red : s.accent)
+                                            )
                                     }
-                                } label: {
-                                    Text(ullcLab.isCapturing
-                                         ? tr("Стоп (\(ullcLab.capturedFrames)/\(ullcLab.maxFrames))",
-                                              "Stop (\(ullcLab.capturedFrames)/\(ullcLab.maxFrames))")
-                                         : tr("1. Запис 6с 420f + IMU", "1. Record 6s 420f + IMU"))
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundColor(.white)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 9)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                                .fill(ullcLab.isCapturing ? s.red : s.accent)
-                                        )
-                                }
-                                .disabled(ullcLab.isReplaying)
+                                    .disabled(ullcLab.isReplaying)
 
-                                let canReplay = !ullcLab.isCapturing && !ullcLab.isReplaying && (ullcLab.lastY4mURL != nil)
-                                Button {
-                                    ullcLab.runReplaySuite()
-                                } label: {
-                                    Text(ullcLab.isReplaying
-                                         ? tr("Прогін VT...", "Running VT...")
-                                         : tr("2. Прогін 20..65M", "2. Replay 20..65M"))
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundColor(canReplay ? s.text : s.text3)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 9)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                                .fill(s.surface2)
-                                        )
+                                    let canReplay = !ullcLab.isCapturing && !ullcLab.isReplaying && (ullcLab.lastY4mURL != nil)
+                                    Button {
+                                        ullcLab.runReplaySuite()
+                                    } label: {
+                                        Text(ullcLab.isReplaying
+                                             ? tr("Прогін VT...", "Running VT...")
+                                             : tr("2. Прогін 20..65M", "2. Replay 20..65M"))
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundColor(canReplay ? s.text : s.text3)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 9)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                    .fill(s.surface2)
+                                            )
+                                    }
+                                    .disabled(!canReplay)
                                 }
-                                .disabled(!canReplay)
+
+                                Text(ullcLab.statusLine)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundColor(s.text2)
                             }
-
-                            Text(ullcLab.statusLine)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(s.text2)
                         }
                     }
                 }
