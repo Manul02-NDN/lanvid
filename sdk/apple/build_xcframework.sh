@@ -27,6 +27,9 @@ DIST_APPLE="$ROOT/dist/apple"
 mkdir -p "$BUILD_ROOT" "$DIST_APPLE"
 
 NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+# libopus is git-cloned by FetchContent on the first slice only; every later slice (10 in `--protocol all`)
+# reuses that checkout instead of cloning again.
+OPUS_SRC="${OPUS_SRC:-}"
 GEN="Unix Makefiles"
 if command -v ninja >/dev/null 2>&1; then GEN="Ninja"; fi
 
@@ -112,8 +115,14 @@ build_protocol_xcframework() {
       -DLANVID_BUILD_SHARED=OFF \
       -DLANVID_BUILD_TESTS=OFF \
       -DLANVID_ENABLE_AVX2="$avx2_flag" \
-      -DLANVID_ENABLE_NEON="$neon_flag"
+      -DLANVID_ENABLE_NEON="$neon_flag" \
+      ${OPUS_SRC:+"-DFETCHCONTENT_SOURCE_DIR_OPUS=$OPUS_SRC"}
     cmake --build "$bdir" --target "$target_name" --parallel "$NCPU"
+    if [ -z "$OPUS_SRC" ] && [ -f "$bdir/_deps/opus-src/CMakeLists.txt" ]; then
+      rm -rf "$BUILD_ROOT/_opus-src"
+      cp -R "$bdir/_deps/opus-src" "$BUILD_ROOT/_opus-src"
+      OPUS_SRC="$BUILD_ROOT/_opus-src"
+    fi
 
     local libs=("$bdir/lib${target_name}.a")
     local opus_lib

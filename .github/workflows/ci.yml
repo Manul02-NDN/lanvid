@@ -74,14 +74,15 @@ jobs:
           python3 sdk/build_sdk.py --protocol audio --verify-client
           python3 sdk/build_sdk.py --protocol all --verify-client
 
-  core-macos-and-camera-ios:
-    name: Core SDK - macOS + LanVid Camera iOS
-    runs-on: macos-15
+  # macOS arm64 work is split into 3 parallel jobs (each <= ~5 min instead of one ~10 min job) and runs on the
+  # `macos-26` arm64 pool: since 2026-12-07 GitHub could not acquire `macos-15` arm64 runners for most jobs
+  # ("The job was not acquired by Runner of type hosted even after multiple attempts" -> cancelled at 15 min).
+  core-macos:
+    name: Core SDK - macOS (arm64 NEON)
+    runs-on: macos-26
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install build tools
-        run: brew install cmake ninja xcodegen
 
       - name: Configure, Build & Run Both Test Suites (arm64 NEON)
         run: |
@@ -97,6 +98,13 @@ jobs:
           python3 sdk/build_sdk.py --protocol audio --no-macos-pkg --verify-client
           python3 sdk/build_sdk.py --protocol all --no-macos-pkg --verify-client
 
+  apple-xcframeworks:
+    name: Apple XCFrameworks + Swift Package
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Build Both Apple XCFrameworks (LanVidCore + CrossLinkCore)
         run: |
           chmod +x sdk/apple/build_xcframework.sh
@@ -107,14 +115,6 @@ jobs:
           cd sdk/apple
           swift build
 
-      - name: Build LanVid Camera (mobile/ios_camera) for iOS
-        run: |
-          cd mobile/ios_camera
-          ./scripts/build_core.sh
-          xcodegen generate
-          xcodebuild -project LanVidCamera.xcodeproj -scheme LanVidCamera -configuration Release \
-            -destination 'generic/platform=iOS' -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO build
-
       - name: Upload Apple Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -123,6 +123,28 @@ jobs:
             dist/apple/LanVidCore.xcframework/
             dist/apple/CrossLinkCore.xcframework/
           if-no-files-found: error
+
+  camera-ios:
+    name: LanVid Camera iOS
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen (cmake + ninja are preinstalled)
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      - name: Build LanVid Camera (mobile/ios_camera) for iOS
+        run: |
+          cd mobile/ios_camera
+          ./scripts/build_core.sh
+          xcodegen generate
+          xcodebuild -project LanVidCamera.xcodeproj -scheme LanVidCamera -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO build
 
   camera-android:
     name: LanVid Camera Android + Split SDK AARs (ARM64 NEON)
