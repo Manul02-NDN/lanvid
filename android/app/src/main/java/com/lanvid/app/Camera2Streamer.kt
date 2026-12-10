@@ -56,8 +56,8 @@ enum class StabilizationLevel(
  */
 class Camera2Streamer(private val context: Context) {
     companion object {
-        /** Gate M7 A/B switch for the ISP noise reduction mode ("fast" default, "minimal"); set from an intent extra. */
-        @Volatile @JvmStatic var nrModeOverride: String = "fast"
+        /** ISP noise reduction mode: "" = per-device default (MINIMAL on Pixel), "minimal" or "fast" from `--es ullc_nr`. */
+        @Volatile @JvmStatic var nrModeOverride: String = ""
     }
 
     private val cameraLock = Any()
@@ -717,10 +717,14 @@ class Camera2Streamer(private val context: Context) {
                             }
                             // 2) Force-disable multi-frame temporal denoisers (MCTF), HQ edge, and HQ chromatic aberration buffers
                             val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
-                            // Gate M7: single-frame spatial ISP denoise (FAST, no VDIS buffer) on every device by default.
-                            // MINIMAL left night-ISO sensor noise in the residual (Pixel 8 Pro Preview ~26 Mbit/s at
-                            // Δ = 768). `adb shell am start ... --es ullc_nr minimal` restores it for A/B measurements.
-                            val preferMinimalNr = nrModeOverride.equals("minimal", ignoreCase = true)
+                            // Google Pixel Tensor ISP: MINIMAL (pure spatial, no multi-frame buffer) keeps t_hal P95 near
+                            // 44 ms; FAST measured 55-58 ms (Gate M7) and saved only ~1 Mbit/s once Preview runs at 30 fps.
+                            // `adb shell am start ... --es ullc_nr fast|minimal` overrides it for A/B measurements.
+                            val preferMinimalNr = when {
+                                nrModeOverride.equals("fast", ignoreCase = true) -> false
+                                nrModeOverride.equals("minimal", ignoreCase = true) -> true
+                                else -> Build.MANUFACTURER.equals("Google", ignoreCase = true)
+                            }
                             when {
                                 preferMinimalNr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
                                     nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) ->

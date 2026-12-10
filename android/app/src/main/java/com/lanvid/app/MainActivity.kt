@@ -228,7 +228,8 @@ class MainActivity : ComponentActivity() {
         ullcStopRunnable?.let { ullcHandler.removeCallbacks(it) }
         ullcTxTelemetryRunnable?.let { ullcHandler.removeCallbacks(it) }
         // Gate M7 bench extras: ullc_width=1280 starts at 720p; ullc_thermal_at_sec/ullc_thermal_status inject a
-        // PowerManager thermal status after N s (thermal guard test without heating the phone).
+        // PowerManager thermal status after N s (thermal guard test without heating the phone); ullc_thermal_seq is a
+        // list of "second:status" steps, e.g. "10:4,20:3,30:0".
         val reqWidth = it.getIntExtra("ullc_width", 1920)
         val ok = if (reqWidth <= 1280) {
             LanVidNative.nativeUllcTxStartEx(dst, port, sid, 1280, 720, mbps * 1000, 12000, true, true, false)
@@ -241,6 +242,15 @@ class MainActivity : ComponentActivity() {
             ullcHandler.postDelayed({ LanVidNative.nativeUllcTxSetThermalStatus(thermSt) }, thermAt * 1000L)
             val thermOff = it.getIntExtra("ullc_thermal_off_sec", -1)
             if (thermOff > thermAt) ullcHandler.postDelayed({ LanVidNative.nativeUllcTxSetThermalStatus(0) }, thermOff * 1000L)
+        }
+        if (ok) {
+            it.getStringExtra("ullc_thermal_seq")?.split(',')?.forEach { step ->
+                val sec = step.substringBefore(':').trim().toLongOrNull()
+                val status = step.substringAfter(':', "").trim().toIntOrNull()
+                if (sec != null && status != null) {
+                    ullcHandler.postDelayed({ LanVidNative.nativeUllcTxSetThermalStatus(status) }, sec * 1000L)
+                }
+            }
         }
         cameraStreamer.ullcLiveTxActive = ok
         cameraStreamer.applyManualControls(

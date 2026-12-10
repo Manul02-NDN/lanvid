@@ -991,6 +991,13 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabGetStatu
 #if defined(LANVID_HAS_ULLC_ANDROID_TX)
 static std::shared_mutex g_ullc_tx_mu;
 static std::unique_ptr<ullc::UllcAndroidLiveTransmitter> g_ullc_tx;
+static std::atomic<int> g_ullc_thermal_status{0};  // last PowerManager status, kept for a transmitter created later
+
+static void ensure_ullc_tx_locked() {
+    if (g_ullc_tx) return;
+    g_ullc_tx = std::make_unique<ullc::UllcAndroidLiveTransmitter>();
+    g_ullc_tx->set_thermal_status(g_ullc_thermal_status.load(std::memory_order_acquire));
+}
 #endif
 
 static std::mutex g_ullc_srv_mu;
@@ -1068,7 +1075,7 @@ static int on_lvsp_ullc_start_cb(const LV_UllcStartCmd* cmd, LV_UllcStartAck* ou
     uint16_t ctrl_port = 0u;
     {
         std::unique_lock<std::shared_mutex> lk(g_ullc_tx_mu);
-        if (!g_ullc_tx) g_ullc_tx = std::make_unique<ullc::UllcAndroidLiveTransmitter>();
+        ensure_ullc_tx_locked();
         ok = g_ullc_tx->start(cfg);
         if (ok) ctrl_port = g_ullc_tx->canonical_ctrl_port();
     }
@@ -1220,7 +1227,7 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxStart(
     if (dst_ip) env->ReleaseStringUTFChars(dst_ip, c_ip);
 
     std::unique_lock<std::shared_mutex> lk(g_ullc_tx_mu);
-    if (!g_ullc_tx) g_ullc_tx = std::make_unique<ullc::UllcAndroidLiveTransmitter>();
+    ensure_ullc_tx_locked();
     return g_ullc_tx->start(cfg) ? JNI_TRUE : JNI_FALSE;
 #else
     (void)env; (void)dst_ip; (void)dst_port; (void)stream_id; (void)target_mbps; (void)loss_inject_pct; (void)audit_hash;
@@ -1251,7 +1258,7 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxStartEx(
     bool ok = false;
     {
         std::unique_lock<std::shared_mutex> lk(g_ullc_tx_mu);
-        if (!g_ullc_tx) g_ullc_tx = std::make_unique<ullc::UllcAndroidLiveTransmitter>();
+        ensure_ullc_tx_locked();
         ok = g_ullc_tx->start(cfg);
     }
     if (ok) {
@@ -1339,6 +1346,7 @@ JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxSetThermalSt
     JNIEnv*, jclass, jint thermal_status) {
 #if defined(LANVID_HAS_ULLC_ANDROID_TX)
     std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+    g_ullc_thermal_status.store(int(thermal_status), std::memory_order_release);
     if (g_ullc_tx) g_ullc_tx->set_thermal_status(int(thermal_status));
 #else
     (void)thermal_status;
