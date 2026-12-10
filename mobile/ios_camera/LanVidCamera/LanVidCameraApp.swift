@@ -36,6 +36,7 @@ struct LanVidCameraApp: App {
                     if !args.contains("-LVDemo") && !args.contains("-LVShot") {
                         engine.startDiscovery()
                         engine.startLocalPreviewIfAuthorized()
+                        engine.startExamTelemetryIfRequested()
                     }
                 }
                 .onOpenURL { url in

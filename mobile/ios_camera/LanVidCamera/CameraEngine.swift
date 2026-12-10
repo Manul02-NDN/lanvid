@@ -4580,6 +4580,69 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
 
+    /// Live-exam telemetry for OBS/LVSP-driven ULLC (Gate M5.2): with `--ullc-telemetry-log` the app appends one
+    /// line per second (wall clock + TX summary) to Documents/ullc_live_tx_log.txt while a ULLC TX runs.
+    /// `--lens-cycle-at HH:mm:ss` switches 0.5x, Front and back to 1x at that local time (+0 / +5 / +10 s), so a
+    /// scripted exam can check epoch_id without anyone touching the phone. Never active without the arguments.
+    func startExamTelemetryIfRequested() {
+        let args = CommandLine.arguments
+        guard args.contains("--ullc-telemetry-log") else { return }
+        var lensAt: Date?
+        if let i = args.firstIndex(of: "--lens-cycle-at"), i + 1 < args.count {
+            let f = DateFormatter()
+            f.dateFormat = "HH:mm:ss"
+            if let t = f.date(from: args[i + 1]) {
+                let cal = Calendar.current
+                let hms = cal.dateComponents([.hour, .minute, .second], from: t)
+                lensAt = cal.date(bySettingHour: hms.hour ?? 0, minute: hms.minute ?? 0, second: hms.second ?? 0, of: Date())
+            }
+        }
+        UIApplication.shared.isIdleTimerDisabled = true
+        Task { @MainActor [weak self] in
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            let logUrl = docs?.appendingPathComponent("ullc_live_tx_log.txt")
+            if let logUrl { try? Data().write(to: logUrl) }
+            let tf = DateFormatter()
+            tf.dateFormat = "HH:mm:ss.SSS"
+            var lensStep = 0
+            while true {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self else { return }
+                if let lensAt {
+                    let dt = Date().timeIntervalSince(lensAt)
+                    if lensStep == 0 && dt >= 0 { self.selectLens(.ultraWide); lensStep = 1 }
+                    else if lensStep == 1 && dt >= 5 { self.selectLens(.front); lensStep = 2 }
+                    else if lensStep == 2 && dt >= 10 { self.selectLens(.wide); lensStep = 3 }
+                }
+                var sumBuf = [CChar](repeating: 0, count: 512)
+                var ust = LV_IosUllcTxStats()
+                var have = false
+                self.ullcTxLock.lock()
+                if let utx = self.ullcTxHandle, lv_ios_ullc_tx_is_running(utx) != 0 {
+                    _ = lv_ios_ullc_tx_format_summary(utx, &sumBuf, sumBuf.count)
+                    have = (lv_ios_ullc_tx_get_stats(utx, &ust) == LV_OK.rawValue)
+                }
+                self.ullcTxLock.unlock()
+                guard have, let logUrl else { continue }
+                let line = String(
+                    format: "%@ %@ | ctrl_rx=%llu (dscp48=%llu) | idr=%llu | drop_busy=%llu | lens=%d\n",
+                    tf.string(from: Date()),
+                    String(cString: sumBuf),
+                    ust.ctrl_cs6_rx,
+                    ust.ctrl_dscp48_rx,
+                    ust.idr_frames_sent,
+                    ust.frames_dropped_busy,
+                    lensStep
+                )
+                if let h = try? FileHandle(forWritingTo: logUrl) {
+                    h.seekToEndOfFile()
+                    h.write(Data(line.utf8))
+                    try? h.close()
+                }
+            }
+        }
+    }
+
     func runCliM6LiveTx(
         dstIp: String,
         dstPort: Int,

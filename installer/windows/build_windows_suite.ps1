@@ -269,6 +269,7 @@ try {
 }
 
 Copy-Item (Join-Path $PSScriptRoot "lanvid-doctor.ps1") "$Stage\Bin\lanvid-doctor.ps1"
+Copy-Item (Join-Path $PSScriptRoot "..\..\scripts\setup_windows_qos_firewall.ps1") "$Stage\Bin\setup_windows_qos_firewall.ps1"
 @"
 @echo off
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0lanvid-doctor.ps1" %*

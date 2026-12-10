@@ -249,6 +249,9 @@ class Camera2Streamer(private val context: Context) {
         return ranges.firstOrNull { it.lower == desired && it.upper == desired }
             ?: ranges.firstOrNull { it.upper == desired && it.lower >= (desired / 2) }
             ?: ranges.firstOrNull { it.lower <= desired && it.upper >= desired }
+            // No range reaches the target (e.g. Galaxy S21 public Camera2: max 30 fps): take the fastest FIXED-rate
+            // range ([30,30], not [8,30]) so auto-exposure cannot stretch frames to 25..8 fps in a dark room.
+            ?: ranges.filter { it.upper <= desired }.maxWithOrNull(compareBy<Range<Int>>({ it.upper }, { it.lower }))
             ?: ranges.minByOrNull { abs(it.upper - desired) }
     }
 

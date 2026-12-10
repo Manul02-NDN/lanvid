@@ -130,6 +130,10 @@ Filename: "{app}\Redist\vc_redist.x64.exe"; Parameters: "/install /quiet /norest
 ; 2. Remove any duplicate legacy obs-lanvid.dll in Program Files\obs-studio so OBS loads only ProgramData copy
 Filename: "cmd.exe"; Parameters: "/c if exist ""%ProgramFiles%\obs-studio\obs-plugins\64bit\obs-lanvid.dll"" del /f /q ""%ProgramFiles%\obs-studio\obs-plugins\64bit\obs-lanvid.dll"""; Components: obs; Flags: runhidden waituntilterminated
 
+; 2b. ULLC receivers: C(t) DSCP 48 (NetQosPolicy for obs64.exe + LanVidMonitor.exe, UDP src 51220-51235),
+;     qWAVE service Automatic, inbound UDP 51220-51235. Idempotent, safe on every upgrade.
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\setup_windows_qos_firewall.ps1"""; StatusMsg: "Configuring ULLC QoS (DSCP 48) and firewall..."; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
+
 ; 3. Configure Windows Defender Firewall rules (UDP ports + per-app executables + OBS if installed)
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid & CrossLink Suite UDP"""; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid & CrossLink Suite UDP"" dir=in action=allow protocol=UDP localport=5000,5004-5024,5099,5353 profile=private,domain"; StatusMsg: "Configuring Windows Firewall for LanVid & CrossLink UDP..."; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
@@ -154,6 +158,7 @@ Filename: "{app}\Monitor\LanVidMonitor.exe"; Description: "Launch LanVid Monitor
 Filename: "{app}\CrossLink\CrossLinkController.exe"; Description: "Launch CrossLink Controller"; Components: crosslink; Flags: nowait postinstall skipifsilent unchecked
 
 [UninstallRun]
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\setup_windows_qos_firewall.ps1"" -Uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "DelUllcQos"
 Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\CrossLink\CrossLinkASIO.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregCrossLinkASIO"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid & CrossLink Suite UDP"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwUdpIn"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid & CrossLink Suite UDP Out"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwUdpOut"
