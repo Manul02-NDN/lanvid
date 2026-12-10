@@ -55,6 +55,11 @@ enum class StabilizationLevel(
  * tap-to-focus & AE metering, vertical EV exposure compensation, manual focus pull, and AE/AF lock.
  */
 class Camera2Streamer(private val context: Context) {
+    companion object {
+        /** Gate M7 A/B switch for the ISP noise reduction mode ("fast" default, "minimal"); set from an intent extra. */
+        @Volatile @JvmStatic var nrModeOverride: String = "fast"
+    }
+
     private val cameraLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sessionGen = AtomicLong(0L)
@@ -712,7 +717,10 @@ class Camera2Streamer(private val context: Context) {
                             }
                             // 2) Force-disable multi-frame temporal denoisers (MCTF), HQ edge, and HQ chromatic aberration buffers
                             val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
-                            val preferMinimalNr = Build.MANUFACTURER.equals("Google", ignoreCase = true)
+                            // Gate M7: single-frame spatial ISP denoise (FAST, no VDIS buffer) on every device by default.
+                            // MINIMAL left night-ISO sensor noise in the residual (Pixel 8 Pro Preview ~26 Mbit/s at
+                            // Δ = 768). `adb shell am start ... --es ullc_nr minimal` restores it for A/B measurements.
+                            val preferMinimalNr = nrModeOverride.equals("minimal", ignoreCase = true)
                             when {
                                 preferMinimalNr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
                                     nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) ->

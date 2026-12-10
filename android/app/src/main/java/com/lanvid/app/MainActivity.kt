@@ -180,6 +180,7 @@ class MainActivity : ComponentActivity() {
 
     private fun handleUllcTxIntent(it: Intent?) {
         if (it == null) return
+        it.getStringExtra("ullc_nr")?.let { nr -> Camera2Streamer.nrModeOverride = nr }
         if (it.getBooleanExtra("ullc_tx_stop", false)) {
             stopUllcTxNow()
             return
