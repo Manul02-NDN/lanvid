@@ -227,7 +227,21 @@ class MainActivity : ComponentActivity() {
 
         ullcStopRunnable?.let { ullcHandler.removeCallbacks(it) }
         ullcTxTelemetryRunnable?.let { ullcHandler.removeCallbacks(it) }
-        val ok = LanVidNative.nativeUllcTxStart(dst, port, sid, mbps, lossPct, auditHash)
+        // Gate M7 bench extras: ullc_width=1280 starts at 720p; ullc_thermal_at_sec/ullc_thermal_status inject a
+        // PowerManager thermal status after N s (thermal guard test without heating the phone).
+        val reqWidth = it.getIntExtra("ullc_width", 1920)
+        val ok = if (reqWidth <= 1280) {
+            LanVidNative.nativeUllcTxStartEx(dst, port, sid, 1280, 720, mbps * 1000, 12000, true, true, false)
+        } else {
+            LanVidNative.nativeUllcTxStart(dst, port, sid, mbps, lossPct, auditHash)
+        }
+        val thermAt = it.getIntExtra("ullc_thermal_at_sec", -1)
+        val thermSt = it.getIntExtra("ullc_thermal_status", 3)
+        if (ok && thermAt >= 0) {
+            ullcHandler.postDelayed({ LanVidNative.nativeUllcTxSetThermalStatus(thermSt) }, thermAt * 1000L)
+            val thermOff = it.getIntExtra("ullc_thermal_off_sec", -1)
+            if (thermOff > thermAt) ullcHandler.postDelayed({ LanVidNative.nativeUllcTxSetThermalStatus(0) }, thermOff * 1000L)
+        }
         cameraStreamer.ullcLiveTxActive = ok
         cameraStreamer.applyManualControls(
             manualExposure = true, // Lock 6.67ms shutter @ 60fps so black stimulus phases never stretch exposure or drop 60fps->30fps!
