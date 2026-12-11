@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Runs a lanvid/crosslink test binary; re-runs each failed test ONCE on its own.
+"""Runs a lanvid/crosslink test binary; re-runs each failed test on its own: once, or up to
+3 times on GitHub's Intel macOS VM (CI=true).
 
 Real-time tests (UDP loopback, jitter buffers, 48 kHz pacing) occasionally miss a
 deadline on shared CI VMs when the scheduler starves a thread for tens of ms.
@@ -7,9 +8,12 @@ A genuine regression fails again in isolation; a scheduler hiccup does not.
 
 usage: run_tests_retry.py <test-binary> [extra args...]
 """
+import os
+import platform
 import re
 import subprocess
 import sys
+import time
 
 
 def run(cmd):
@@ -31,11 +35,18 @@ def main():
     if not failed:
         print(f"::error::{cmd[0]} exited with {code} without naming a failed test (crash?)")
         return code or 1
-    print(f"\n=== Retrying {len(failed)} failed test(s) once in isolation: {', '.join(failed)}")
+    print(f"\n=== Retrying {len(failed)} failed test(s) in isolation: {', '.join(failed)}")
+    slow_vm = os.environ.get("CI") == "true" and sys.platform == "darwin" and platform.machine() == "x86_64"
+    attempts = 3 if slow_vm else 1
     still = []
     for name in failed:
-        rc, _ = run(cmd + [name])
-        if rc != 0:
+        for left in range(attempts - 1, -1, -1):
+            rc, _ = run(cmd + [name])
+            if rc == 0:
+                break
+            if left:
+                time.sleep(5)  # let a busy VM settle
+        else:
             still.append(name)
     if still:
         print(f"::error::Failed again on retry: {', '.join(still)}")

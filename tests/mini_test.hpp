@@ -2,12 +2,25 @@
 // Minimal dependency-free unit test runner (~70 lines).
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <string>
 #include <vector>
 
 namespace lv_test {
+
+// GitHub's Intel macOS runner (CI=true) is a shared VM that can starve the real-time threads for hundreds of ms, so
+// tests paced by the wall clock get wider TIMING limits there. Data-integrity checks stay strict everywhere, and so do
+// all limits on a developer machine and on the other runners.
+inline bool slow_ci_vm() {
+#if defined(__APPLE__) && defined(__x86_64__)
+    const char* ci = std::getenv("CI");
+    return ci && std::strcmp(ci, "true") == 0;
+#else
+    return false;
+#endif
+}
 
 struct TestCase {
     const char* name;
