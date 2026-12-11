@@ -674,10 +674,25 @@ void MultiCamManager::on_bitstream(uint32_t i, int codec, const uint8_t* data, s
 
 void MultiCamManager::on_audio(uint32_t i, const AudioHeader& hdr, const uint8_t* pcm) {
     Slot* s = slot_ptr(i);
-    if (!s || !pcm || hdr.num_frames == 0 || hdr.sample_format != AudioSampleFormat::kPcm16) return;
-    s->has_audio_atomic.store(true, std::memory_order_release);
-    const auto* in = reinterpret_cast<const int16_t*>(pcm);
+    if (!s || !pcm || hdr.num_frames == 0 || hdr.channels == 0) return;
     const size_t n = size_t(hdr.num_frames) * hdr.channels;
+    const int16_t* in = nullptr;
+    thread_local std::vector<int16_t> f32_as_i16;
+    if (hdr.sample_format == AudioSampleFormat::kPcm16) {
+        in = reinterpret_cast<const int16_t*>(pcm);
+    } else if (hdr.sample_format == AudioSampleFormat::kFloat32) {
+        // iOS cameras send their mic as Float32; the jitter buffer already converts it, the meter and ISO track here.
+        f32_as_i16.resize(n);
+        for (size_t k = 0; k < n; ++k) {
+            float v;
+            std::memcpy(&v, pcm + k * sizeof(float), sizeof(v));
+            f32_as_i16[k] = int16_t(std::lrintf(std::clamp(v, -1.0f, 1.0f) * 32767.0f));
+        }
+        in = f32_as_i16.data();
+    } else {
+        return;
+    }
+    s->has_audio_atomic.store(true, std::memory_order_release);
     const float pk = peak_dbfs_pcm16(in, n);
     const float prev = s->audio_peak.load();
     s->audio_peak.store(std::max(pk, prev - 1.5f));

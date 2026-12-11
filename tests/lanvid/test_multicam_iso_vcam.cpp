@@ -681,3 +681,37 @@ TEST(video_playout_buffer_pooled_copy_and_multicam_direct_bgra) {
     CHECK(mgr.copy_latest_frame_bgra(0, dst.data(), dst.size(), w, h, seq) == 0);
     mgr.stop();
 }
+
+// iOS cameras send their microphone as Float32 mono, Android as PCM16: both must reach the slot's audio output and meter.
+TEST(multicam_float32_microphone_reaches_slot_audio) {
+    lv::MultiCamManager mgr;
+    lv::MultiCamConfig cfg;
+    cfg.bind_ip = "127.0.0.1";
+    cfg.base_port = 0;
+    cfg.max_slots = 2;
+    REQUIRE(mgr.start(cfg));
+    auto sc = lanvid::Sender::default_config("127.0.0.1", mgr.base_port());
+    sc.width = 320;
+    sc.height = 240;
+    sc.codec = LV_CODEC_LANVID_DCT;
+    lanvid::Sender tx;
+    REQUIRE(tx.start(sc).is_ok());
+
+    const std::vector<float> tone(480, 0.5f);
+    std::vector<int16_t> pcm(240 * 2);
+    int popped = 0, loud = 0;
+    for (int i = 0; i < 100; ++i) {
+        CHECK(tx.push_audio(tone.data(), int(tone.size()), 48000, 1, LV_AUDIO_FORMAT_F32).is_ok());
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        while (mgr.pop_slot_audio_pcm16(0, pcm.data(), 240) > 0) {
+            ++popped;
+            if (pcm[100] > 16000 && pcm[100] < 16800) ++loud;
+        }
+    }
+    CHECK(popped > 20);
+    CHECK(loud > 20);
+    const float peak = mgr.slot_info(0).audio_peak_dbfs;
+    CHECK(peak > -7.0f && peak < -5.0f);
+    tx.stop();
+    mgr.stop();
+}
