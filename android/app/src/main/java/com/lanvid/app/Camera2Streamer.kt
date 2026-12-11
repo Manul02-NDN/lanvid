@@ -791,13 +791,13 @@ class Camera2Streamer(private val context: Context) {
                             }
                             // 2) Force-disable multi-frame temporal denoisers (MCTF), HQ edge, and HQ chromatic aberration buffers
                             val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
-                            // Google Pixel Tensor ISP: MINIMAL (pure spatial, no multi-frame buffer) keeps t_hal P95 near
-                            // 44 ms; FAST measured 55-58 ms (Gate M7) and saved only ~1 Mbit/s once Preview runs at 30 fps.
-                            // `adb shell am start ... --es ullc_nr fast|minimal` overrides it for A/B measurements.
+                            // Gate M9.8: Enable NOISE_REDUCTION_MODE_FAST by default on both Pixel and Samsung
+                            // to suppress raw ISO 1600+ chroma flashes in dark shadows (still single-frame spatial, 60 fps).
+                            // `adb shell am start ... --es ullc_nr fast|minimal` still overrides for A/B measurements.
                             val preferMinimalNr = when {
                                 nrModeOverride.equals("fast", ignoreCase = true) -> false
                                 nrModeOverride.equals("minimal", ignoreCase = true) -> true
-                                else -> Build.MANUFACTURER.equals("Google", ignoreCase = true)
+                                else -> false
                             }
                             when {
                                 preferMinimalNr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
