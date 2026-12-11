@@ -74,6 +74,8 @@ class Camera2Streamer(private val context: Context) {
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
     private var hsGlCapturer: UllcHighSpeedGlCapturer? = null
+    private var ahbSurface: Surface? = null
+    private var ahbReaderActive: Boolean = false
     private var activeChars: CameraCharacteristics? = null
     private var activeReqBuilder: CaptureRequest.Builder? = null
     @Volatile var lastPreviewSurface: Surface? = null
@@ -221,6 +223,16 @@ class Camera2Streamer(private val context: Context) {
         hsGlCapturer = null
         if (hs != null) {
             try { hs.release() } catch (_: Exception) {}
+        }
+
+        if (ahbReaderActive) {
+            ahbReaderActive = false
+            try { LanVidNative.nativeUllcAhbDestroyReader() } catch (_: Exception) {}
+        }
+        val ahbS = ahbSurface
+        ahbSurface = null
+        if (ahbS != null) {
+            try { ahbS.release() } catch (_: Exception) {}
         }
     }
 
@@ -460,16 +472,62 @@ class Camera2Streamer(private val context: Context) {
             }
 
             val fpsRange = pickBestFpsRange(chars, targetFps)
+            val aeRangesTop = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+            val hasRegular60 = aeRangesTop.any { it.lower >= 60 && it.upper >= 60 }
             val hsSizes = streamMap?.highSpeedVideoSizes ?: emptyArray()
             val hsRanges = if (hsSizes.contains(chosenSize)) {
                 streamMap?.getHighSpeedVideoFpsRangesFor(chosenSize) ?: emptyArray()
             } else emptyArray()
-            val chosenHsRange: Range<Int>? = null
+
+            // Gate M8-B Step 3: Unlock 1080p60 on devices like Galaxy S21 whose regular Camera2 session
+            // is capped at 30 fps (!hasRegular60) while ConstrainedHighSpeed supports 1920x1080 @ 120/240 fps.
+            // Safe fallback: if the selected lens (e.g. 0.5x ultrawide or Front) lacks HighSpeed 1080p120/240,
+            // chosenHsRange stays null and we open a regular PRIVATE session at 30 fps without breaking the stream.
+            val chosenHsRange: Range<Int>? = if (ullcLiveTxActive && !labCaptureActive && !streamFramesEnabled &&
+                targetFps >= 60 && !hasRegular60 && hsRanges.isNotEmpty()
+            ) {
+                hsRanges.firstOrNull { it.lower == 120 && it.upper == 120 }
+                    ?: hsRanges.firstOrNull { it.upper == 120 }
+                    ?: hsRanges.firstOrNull { it.lower == 240 && it.upper == 240 }
+                    ?: hsRanges.firstOrNull { it.upper == 240 }
+            } else null
+
             if (gen != sessionGen.get() || isClosing.get()) return@post
 
             var hsCapLocal: UllcHighSpeedGlCapturer? = null
             var hsSurfaceLocal: Surface? = null
-            if (chosenHsRange != null) {
+            var ahbSurfaceLocal: Surface? = null
+            var ahbActiveLocal = false
+
+            // Gate M8-B Step 2: Zero-copy AImageReader(PRIVATE, GPU_SAMPLED_IMAGE) -> Vulkan k0_ahb_to_planar.
+            // Automatic fallback to YUV_420_888 if the device lacks VK_ANDROID_external_memory_android_hardware_buffer.
+            if (ullcLiveTxActive && !labCaptureActive && !streamFramesEnabled &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && LanVidNative.nativeUllcAhbSupported()
+            ) {
+                val isHs = (chosenHsRange != null)
+                val decStep = if (isHs) (chosenHsRange.upper / 60).coerceAtLeast(1) else 1
+                val maxImgs = if (isHs) (if (chosenHsRange.upper >= 240) 8 else 6) else 4
+                val surf = LanVidNative.nativeUllcAhbCreateReader(
+                    chosenSize.width,
+                    chosenSize.height,
+                    maxImgs,
+                    isHs,
+                    decStep,
+                    labTsIsRealtime
+                )
+                if (surf != null && surf.isValid) {
+                    ahbSurfaceLocal = surf
+                    ahbActiveLocal = true
+                    android.util.Log.i(
+                        "UllcLiveTx",
+                        "M8-B AHB zero-copy active: ${chosenSize.width}x${chosenSize.height} hs=$isHs hsRange=$chosenHsRange decimate=1/$decStep"
+                    )
+                } else {
+                    try { LanVidNative.nativeUllcAhbDestroyReader() } catch (_: Exception) {}
+                }
+            }
+
+            if (chosenHsRange != null && ahbSurfaceLocal == null) {
                 val cap = UllcHighSpeedGlCapturer(
                     width = chosenSize.width,
                     height = chosenSize.height,
@@ -500,7 +558,7 @@ class Camera2Streamer(private val context: Context) {
             }
 
             val ullcFrameWatchdog = AtomicLong(0L)
-            val imgReader = if (hsSurfaceLocal == null) {
+            val imgReader = if (ahbSurfaceLocal == null && hsSurfaceLocal == null) {
                 try {
                     val maxImgs = if (ullcLiveTxActive) 3 else 4 // Shallow 3-buffer ring forces Tensor G3 liblyric inline 36ms ISP!
                     ImageReader.newInstance(chosenSize.width, chosenSize.height, ImageFormat.YUV_420_888, maxImgs)
@@ -649,10 +707,16 @@ class Camera2Streamer(private val context: Context) {
                 if (gen != sessionGen.get() || isClosing.get()) {
                     try { imgReader?.close() } catch (_: Exception) {}
                     try { hsCapLocal?.release() } catch (_: Exception) {}
+                    if (ahbActiveLocal) {
+                        try { LanVidNative.nativeUllcAhbDestroyReader() } catch (_: Exception) {}
+                    }
+                    try { ahbSurfaceLocal?.release() } catch (_: Exception) {}
                     return@post
                 }
                 reader = imgReader
                 hsGlCapturer = hsCapLocal
+                ahbSurface = ahbSurfaceLocal
+                ahbReaderActive = ahbActiveLocal
                 activeChars = chars
             }
 
@@ -663,7 +727,8 @@ class Camera2Streamer(private val context: Context) {
                             try { cam.close() } catch (_: Exception) {}
                             return
                         }
-                        val useHs = (hsSurfaceLocal != null && chosenHsRange != null)
+                        val captureSurf = ahbSurfaceLocal ?: hsSurfaceLocal
+                        val useHs = (captureSurf != null && chosenHsRange != null)
                         val targets = synchronized(cameraLock) {
                             if (gen != sessionGen.get() || isClosing.get()) {
                                 try { cam.close() } catch (_: Exception) {}
@@ -671,10 +736,19 @@ class Camera2Streamer(private val context: Context) {
                             }
                             cameraDevice = cam
                             buildList {
-                                if (useHs && hsSurfaceLocal.isValid) {
-                                    add(hsSurfaceLocal)
+                                if (useHs && captureSurf.isValid) {
+                                    add(captureSurf)
+                                    // Samsung Exynos ConstrainedHighSpeed requires a matching-size preview surface alongside the video surface
+                                    if (effectivePreview != null && effectivePreview.isValid) {
+                                        try { lastPreviewSurfaceTexture?.setDefaultBufferSize(chosenSize.width, chosenSize.height) } catch (_: Exception) {}
+                                        add(effectivePreview)
+                                    }
                                 } else {
-                                    if (imgReader != null && imgReader.surface.isValid) add(imgReader.surface)
+                                    if (ahbSurfaceLocal != null && ahbSurfaceLocal.isValid) {
+                                        add(ahbSurfaceLocal)
+                                    } else if (imgReader != null && imgReader.surface.isValid) {
+                                        add(imgReader.surface)
+                                    }
                                     // Always include live operator TextureView viewfinder surface when valid!
                                     if (effectivePreview != null && effectivePreview.isValid) {
                                         add(effectivePreview)
@@ -777,6 +851,7 @@ class Camera2Streamer(private val context: Context) {
                                 targets.forEach { addTarget(it) }
                                 if (useHs) {
                                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenHsRange)
+                                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                                 } else if (ullcLiveTxActive) {
                                     applyUllcLowLatencyIspControls(this, forceStrictRange60 = hasExplicit60Range)
                                 } else {
@@ -832,7 +907,7 @@ class Camera2Streamer(private val context: Context) {
                                             if (!startedStrict60) {
                                                 applyUllcLowLatencyIspControls(reqBuilder, forceStrictRange60 = false)
                                                 s.setRepeatingRequest(reqBuilder.build(), labCaptureCallback, handler)
-                                            } else if (!hasExplicit60Range) {
+                                            } else if (!hasExplicit60Range && imgReader != null) {
                                                 // Watchdog: if vendor HAL accepted Range(60,60) at Java level but silently
                                                 // stalled frame delivery for 700 ms, fall back cleanly to HAL range + 16.67ms frameDuration!
                                                 handler.postDelayed({
@@ -898,6 +973,20 @@ class Camera2Streamer(private val context: Context) {
         }
     }
 
+    private fun submitRepeatingSafe(
+        s: CameraCaptureSession,
+        req: CaptureRequest.Builder,
+        cb: CameraCaptureSession.CaptureCallback?,
+        h: Handler?
+    ) {
+        if (s is CameraConstrainedHighSpeedCaptureSession) {
+            val burst = s.createHighSpeedRequestList(req.build())
+            s.setRepeatingBurst(burst, cb, h)
+        } else {
+            s.setRepeatingRequest(req.build(), cb, h)
+        }
+    }
+
     // MARK: - Live Multi-Level Stabilization & Touch Camera Controls
 
     fun setStabilization(level: StabilizationLevel, onApplied: ((StabilizationLevel) -> Unit)? = null) {
@@ -915,7 +1004,7 @@ class Camera2Streamer(private val context: Context) {
                 val resolved = applyStabilizationToBuilder(req, chars, level)
                 activeHardwareStabilization = resolved
                 try {
-                    s.setRepeatingRequest(req.build(), null, h)
+                    submitRepeatingSafe(s, req, null, h)
                 } catch (_: Exception) {}
                 resolved
             }
@@ -934,7 +1023,7 @@ class Camera2Streamer(private val context: Context) {
                 val chars = activeChars ?: return@post
                 applyZoomToBuilder(req, chars, ratio)
                 try {
-                    s.setRepeatingRequest(req.build(), labCaptureCallback, h)
+                    submitRepeatingSafe(s, req, labCaptureCallback, h)
                 } catch (_: Exception) {}
             }
         }
@@ -977,7 +1066,7 @@ class Camera2Streamer(private val context: Context) {
                 try {
                     s.capture(req.build(), null, h)
                     req.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
-                    s.setRepeatingRequest(req.build(), labCaptureCallback, h)
+                    submitRepeatingSafe(s, req, labCaptureCallback, h)
                 } catch (_: Exception) {}
             }
         }
@@ -999,7 +1088,7 @@ class Camera2Streamer(private val context: Context) {
                 req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, index)
                 try {
-                    s.setRepeatingRequest(req.build(), labCaptureCallback, h)
+                    submitRepeatingSafe(s, req, labCaptureCallback, h)
                 } catch (_: Exception) {}
             }
         }
@@ -1021,7 +1110,7 @@ class Camera2Streamer(private val context: Context) {
                     val diopters = (1f - focusNormalized.coerceIn(0f, 1f)) * minFocusDist
                     req.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters)
                     try {
-                        s.setRepeatingRequest(req.build(), labCaptureCallback, h)
+                        submitRepeatingSafe(s, req, labCaptureCallback, h)
                     } catch (_: Exception) {}
                 }
             }
@@ -1044,7 +1133,7 @@ class Camera2Streamer(private val context: Context) {
                 req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                 req.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
                 try {
-                    s.setRepeatingRequest(req.build(), labCaptureCallback, h)
+                    submitRepeatingSafe(s, req, labCaptureCallback, h)
                 } catch (_: Exception) {}
             }
         }
@@ -1130,7 +1219,7 @@ class Camera2Streamer(private val context: Context) {
                 val chars = activeChars ?: return@post
                 applySavedManualControlsToBuilder(req, chars)
                 try {
-                    s.setRepeatingRequest(req.build(), labCaptureCallback, h)
+                    submitRepeatingSafe(s, req, labCaptureCallback, h)
                 } catch (_: Exception) {}
             }
         }
@@ -1185,6 +1274,7 @@ class Camera2Streamer(private val context: Context) {
                     } else 100
                     if (eNs != null && eNs > 0L && sIso != null && sIso > 0) {
                         lastAeExpNs = eNs
+                        if (ahbReaderActive) LanVidNative.nativeUllcAhbUpdateExposureNs(eNs)
                         lastAeIso = sIso
                         lastAeBoost = sBoost
                         labPreviewAeBoost = sBoost
@@ -1433,7 +1523,7 @@ class Camera2Streamer(private val context: Context) {
                 }
 
                 try {
-                    s.setRepeatingRequest(req.build(), labCaptureCallback, bg)
+                    submitRepeatingSafe(s, req, labCaptureCallback, bg)
                 } catch (_: Exception) {}
             }
             // Wait 180 ms (~11 frames) for Camera2 4-frame sensor pipeline & VCM spring ring-down
@@ -1484,7 +1574,7 @@ class Camera2Streamer(private val context: Context) {
                 activeHardwareStabilization = applyStabilizationToBuilder(req, chars, stabilizationLevel)
                 applySavedManualControlsToBuilder(req, chars)
                 try {
-                    s.setRepeatingRequest(req.build(), labCaptureCallback, bg)
+                    submitRepeatingSafe(s, req, labCaptureCallback, bg)
                 } catch (_: Exception) {}
             }
         }

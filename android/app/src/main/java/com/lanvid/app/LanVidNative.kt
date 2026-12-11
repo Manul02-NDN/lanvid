@@ -217,6 +217,21 @@ object LanVidNative {
 
     @JvmStatic external fun nativeUllcTxPushOis(tsNs: Long, dxPx: Float, dyPx: Float)
 
+    @JvmStatic external fun nativeUllcAhbSupported(): Boolean
+
+    @JvmStatic external fun nativeUllcAhbCreateReader(
+        width: Int,
+        height: Int,
+        maxImages: Int,
+        highSpeedVideo: Boolean,
+        decimateStep: Int,
+        tsIsRealtime: Boolean
+    ): Surface?
+
+    @JvmStatic external fun nativeUllcAhbUpdateExposureNs(expNs: Long)
+
+    @JvmStatic external fun nativeUllcAhbDestroyReader()
+
     @JvmStatic external fun nativeUllcTxGetSummary(): String
 
     @JvmStatic external fun nativeUllcTxGetLiveJson(): String

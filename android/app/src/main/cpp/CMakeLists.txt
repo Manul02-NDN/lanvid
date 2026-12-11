@@ -48,6 +48,7 @@ target_link_libraries(lanvid_jni PRIVATE
   lanvid_ullc_lab
   ${ULLC_ANDROID_TX_LIB}
   android
+  mediandk
   EGL
   GLESv2
   aaudio

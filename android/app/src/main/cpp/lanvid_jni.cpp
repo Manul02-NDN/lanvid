@@ -5,10 +5,15 @@
 //  - Low-latency native AAudio playback stream pulling directly from lock-free AudioJitterBuffer
 
 #include <aaudio/AAudio.h>
+#include <android/hardware_buffer.h>
 #include <android/hardware_buffer_jni.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <media/NdkImage.h>
+#include <media/NdkImageReader.h>
+#include <time.h>
+#include <unistd.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
@@ -1490,6 +1495,206 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeBindHardwareBu
     }
     tl_prev_img = img;
     return JNI_TRUE;
+}
+
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+namespace {
+
+std::mutex        g_ahb_reader_mu;
+AImageReader*     g_ahb_reader = nullptr;
+std::atomic<bool> g_ahb_active{false};
+std::atomic<int>  g_ahb_decimate_step{1};
+std::atomic<uint64_t> g_ahb_rx_counter{0ull};
+std::atomic<int64_t>  g_ahb_last_exp_ns{6'670'000LL};
+std::atomic<bool>     g_ahb_ts_is_realtime{true};
+std::atomic<int>      g_ahb_width{1920};
+std::atomic<int>      g_ahb_height{1080};
+
+int64_t clock_now_ns(clockid_t clk) noexcept {
+    struct timespec ts{};
+    clock_gettime(clk, &ts);
+    return int64_t(ts.tv_sec) * 1'000'000'000LL + int64_t(ts.tv_nsec);
+}
+
+void release_aimage_cb(void* ctx) noexcept {
+    if (ctx) {
+        AImage_delete(static_cast<AImage*>(ctx));
+    }
+}
+
+void on_ahb_image_available(void*, AImageReader* reader) {
+    AImage* image = nullptr;
+    int acquire_fence_fd = -1;
+    const media_status_t st = AImageReader_acquireLatestImageAsync(reader, &image, &acquire_fence_fd);
+    if (st != AMEDIA_OK || !image) {
+        if (acquire_fence_fd >= 0) ::close(acquire_fence_fd);
+        return;
+    }
+    if (!g_ahb_active.load(std::memory_order_acquire)) {
+        if (acquire_fence_fd >= 0) ::close(acquire_fence_fd);
+        AImage_delete(image);
+        return;
+    }
+
+    // Zero-GPU-cost decimation (e.g. 120 -> 60 fps on Galaxy S21 ConstrainedHighSpeed):
+    // immediately close fence and delete every odd AImage before touching Vulkan!
+    const uint64_t idx = g_ahb_rx_counter.fetch_add(1ull, std::memory_order_relaxed);
+    const int step = g_ahb_decimate_step.load(std::memory_order_relaxed);
+    if (step > 1 && (idx % uint64_t(step)) != 0ull) {
+        if (acquire_fence_fd >= 0) ::close(acquire_fence_fd);
+        AImage_delete(image);
+        return;
+    }
+
+    AHardwareBuffer* ahb = nullptr;
+    if (AImage_getHardwareBuffer(image, &ahb) != AMEDIA_OK || !ahb) {
+        if (acquire_fence_fd >= 0) ::close(acquire_fence_fd);
+        AImage_delete(image);
+        return;
+    }
+
+    int64_t raw_ts = 0;
+    (void)AImage_getTimestamp(image, &raw_ts);
+    int32_t w = g_ahb_width.load(std::memory_order_relaxed);
+    int32_t h = g_ahb_height.load(std::memory_order_relaxed);
+    (void)AImage_getWidth(image, &w);
+    (void)AImage_getHeight(image, &h);
+
+    const int64_t now_mono = clock_now_ns(CLOCK_MONOTONIC);
+    const int64_t now_boot = clock_now_ns(CLOCK_BOOTTIME);
+    const int64_t exp_ns   = g_ahb_last_exp_ns.load(std::memory_order_relaxed);
+    const bool is_rt = g_ahb_ts_is_realtime.load(std::memory_order_relaxed);
+    const int64_t diff_boot = (now_boot >= raw_ts) ? (now_boot - raw_ts) : (raw_ts - now_boot);
+    const int64_t diff_mono = (now_mono >= raw_ts) ? (now_mono - raw_ts) : (raw_ts - now_mono);
+    const int64_t sensor_now = (is_rt && diff_boot <= diff_mono) ? now_boot : ((diff_mono < diff_boot) ? now_mono : now_boot);
+    const int64_t t_hal_ns = std::max<int64_t>(0LL, sensor_now - (raw_ts + exp_ns));
+
+    if (idx == 0ull) {
+        LV_LOGI("M8-B AHB zero-copy first PRIVATE AImage arrived: %dx%d step=1/%d fence=%d",
+                w, h, step, acquire_fence_fd);
+    }
+
+    std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+    if (g_ullc_tx && g_ullc_tx->is_running()) {
+        // push_camera_ahb takes ownership of acquire_fence_fd and calls release_aimage_cb(image) after k0 finishes.
+        (void)g_ullc_tx->push_camera_ahb(ahb, acquire_fence_fd, w, h, raw_ts, exp_ns, t_hal_ns, now_mono,
+                                         release_aimage_cb, image);
+    } else {
+        if (acquire_fence_fd >= 0) ::close(acquire_fence_fd);
+        AImage_delete(image);
+    }
+}
+
+void destroy_ahb_reader_locked() {
+    g_ahb_active.store(false, std::memory_order_release);
+    if (g_ahb_reader) {
+        AImageReader_setImageListener(g_ahb_reader, nullptr);
+        AImageReader_delete(g_ahb_reader);
+        g_ahb_reader = nullptr;
+    }
+    std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+    if (g_ullc_tx) g_ullc_tx->clear_ahb_cache();
+}
+
+}  // namespace
+#endif
+
+JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcAhbSupported(JNIEnv*, jclass) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    {
+        std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+        if (g_ullc_tx && g_ullc_tx->is_running()) {
+            // If encoder is already running and initialized Vulkan, check live status; otherwise static probe.
+            if (g_ullc_tx->ahb_zero_copy_supported()) return JNI_TRUE;
+        }
+    }
+    return ullc::UllcAndroidLiveTransmitter::probe_ahb_zero_copy_supported() ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+JNIEXPORT jobject JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcAhbCreateReader(
+    JNIEnv* env, jclass, jint width, jint height, jint max_images,
+    jboolean high_speed_video, jint decimate_step, jboolean ts_is_realtime) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    std::lock_guard<std::mutex> lk(g_ahb_reader_mu);
+    destroy_ahb_reader_locked();
+
+    const int32_t w = std::max<int32_t>(320, int32_t(width));
+    const int32_t h = std::max<int32_t>(240, int32_t(height));
+    const int32_t m = std::clamp<int32_t>(int32_t(max_images), 3, 12);
+    // Samsung Exynos ConstrainedHighSpeed requires pure AHARDWAREBUFFER_USAGE_VIDEO_ENCODE (0x10000)
+    // to switch the sensor into high-speed binned 2016x1134 mode; Mali-G78 Vulkan imports it directly via AHB.
+    const uint64_t usage = (high_speed_video != JNI_FALSE)
+                               ? AHARDWAREBUFFER_USAGE_VIDEO_ENCODE
+                               : AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+    const int eff_dec = std::max<int>(1, int(decimate_step));
+
+    AImageReader* reader = nullptr;
+    const media_status_t st = AImageReader_newWithUsage(w, h, AIMAGE_FORMAT_PRIVATE, usage, m, &reader);
+    if (st != AMEDIA_OK || !reader) {
+        LV_LOGE("AImageReader_newWithUsage(%dx%d PRIVATE usage=0x%llx max=%d) failed: %d",
+                w, h, static_cast<unsigned long long>(usage), m, int(st));
+        return nullptr;
+    }
+
+    g_ahb_width.store(w, std::memory_order_relaxed);
+    g_ahb_height.store(h, std::memory_order_relaxed);
+    g_ahb_decimate_step.store(eff_dec, std::memory_order_relaxed);
+    g_ahb_ts_is_realtime.store(ts_is_realtime != JNI_FALSE, std::memory_order_relaxed);
+    g_ahb_rx_counter.store(0ull, std::memory_order_relaxed);
+    g_ahb_active.store(true, std::memory_order_release);
+
+    AImageReader_ImageListener listener{};
+    listener.context = nullptr;
+    listener.onImageAvailable = on_ahb_image_available;
+    if (AImageReader_setImageListener(reader, &listener) != AMEDIA_OK) {
+        AImageReader_delete(reader);
+        g_ahb_active.store(false, std::memory_order_release);
+        return nullptr;
+    }
+
+    ANativeWindow* win = nullptr;
+    if (AImageReader_getWindow(reader, &win) != AMEDIA_OK || !win) {
+        AImageReader_setImageListener(reader, nullptr);
+        AImageReader_delete(reader);
+        g_ahb_active.store(false, std::memory_order_release);
+        return nullptr;
+    }
+
+    jobject surface = ANativeWindow_toSurface(env, win);
+    if (!surface) {
+        AImageReader_setImageListener(reader, nullptr);
+        AImageReader_delete(reader);
+        g_ahb_active.store(false, std::memory_order_release);
+        return nullptr;
+    }
+
+    g_ahb_reader = reader;
+    LV_LOGI("Created native AImageReader PRIVATE AHB %dx%d max=%d hs=%d decimate=1/%d",
+            w, h, m, (high_speed_video != JNI_FALSE) ? 1 : 0, std::max<int>(1, int(decimate_step)));
+    return surface;
+#else
+    (void)env; (void)width; (void)height; (void)max_images; (void)high_speed_video; (void)decimate_step; (void)ts_is_realtime;
+    return nullptr;
+#endif
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcAhbUpdateExposureNs(
+    JNIEnv*, jclass, jlong exp_ns) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    if (exp_ns > 0) g_ahb_last_exp_ns.store(int64_t(exp_ns), std::memory_order_relaxed);
+#else
+    (void)exp_ns;
+#endif
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcAhbDestroyReader(JNIEnv*, jclass) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    std::lock_guard<std::mutex> lk(g_ahb_reader_mu);
+    destroy_ahb_reader_locked();
+#endif
 }
 
 }  // extern "C"
