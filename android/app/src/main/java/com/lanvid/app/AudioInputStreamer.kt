@@ -8,6 +8,10 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -19,10 +23,28 @@ class AudioInputStreamer {
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
     @Volatile private var activeRecorder: AudioRecord? = null
+    @Volatile private var micSource = false
+
+    /** Runs before the microphone opens: the intercom output must already be up by then. */
+    @Volatile var beforeMicStart: (() -> Unit)? = null
+
+    // The intercom takes its voice from this one capture: a second AudioRecord would make the HAL reconfigure the input.
+    private val tapQueue = ArrayBlockingQueue<FloatArray>(20) // 100 ms
+    @Volatile var tapEnabled = false
+        set(v) {
+            tapQueue.clear()
+            field = v
+        }
+    val isMicCapturing: Boolean get() = micSource && running.get() && worker?.isAlive == true
+
+    /** Next 5 ms of 48 kHz mono microphone, or null on timeout. */
+    fun pollTap(timeoutMs: Long): FloatArray? = tapQueue.poll(timeoutMs, TimeUnit.MILLISECONDS)
 
     @SuppressLint("MissingPermission")
     fun start(mediaProjection: MediaProjection? = null): Boolean {
         stop()
+        micSource = mediaProjection == null
+        if (micSource) runCatching { beforeMicStart?.invoke() }
         val sampleRate = 48000
         val channels = 2
         val chunkFrames = 240 // 5.0 ms per UDP packet
@@ -80,6 +102,9 @@ class AudioInputStreamer {
             worker = Thread({
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
                 val pcm = ShortArray(chunkFrames * channels)
+                var lastReadMs = 0L
+                var maxGapMs = 0L
+                var reportMs = SystemClock.elapsedRealtime()
                 try {
                     while (running.get()) {
                         val read = recorder.read(pcm, 0, pcm.size)
@@ -89,7 +114,19 @@ class AudioInputStreamer {
                         if (read > 0) {
                             val frames = read / channels
                             if (frames > 0) {
+                                val now = SystemClock.elapsedRealtime()
+                                if (lastReadMs != 0L) maxGapMs = maxOf(maxGapMs, now - lastReadMs)
+                                lastReadMs = now
+                                if (now - reportMs >= 10_000L) {
+                                    Log.i("LanVidAudioIn", "max gap between reads $maxGapMs ms")
+                                    maxGapMs = 0L
+                                    reportMs = now
+                                }
                                 LanVidNative.nativePushAudioPcm16(pcm, frames, sampleRate, channels)
+                                if (tapEnabled) {
+                                    // Non-blocking: a slow intercom never delays the programme audio.
+                                    tapQueue.offer(FloatArray(frames) { i -> (pcm[2 * i] + pcm[2 * i + 1]) / 65536f })
+                                }
                             }
                         }
                     }

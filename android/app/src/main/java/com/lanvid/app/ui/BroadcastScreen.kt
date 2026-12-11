@@ -8,12 +8,10 @@ import android.content.pm.PackageManager
 import android.graphics.Matrix
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
-import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
+import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
-import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.projection.MediaProjectionManager
@@ -176,41 +174,6 @@ private fun configureCameraTextureTransform(
         }
     }
     textureView.setTransform(matrix)
-}
-
-@Suppress("DEPRECATION")
-private fun applyIntercomAudioRoute(am: AudioManager?, speakerOut: Boolean) {
-    if (am == null) return
-    runCatching {
-        am.mode = AudioManager.MODE_IN_COMMUNICATION
-        val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        val hasExternal = outputs.any {
-            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                (Build.VERSION.SDK_INT >= 31 && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-        }
-        if (Build.VERSION.SDK_INT >= 31) {
-            if (hasExternal) {
-                val pref = am.availableCommunicationDevices.firstOrNull {
-                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-                }
-                if (pref != null) am.setCommunicationDevice(pref) else am.clearCommunicationDevice()
-            } else {
-                val targetType = if (speakerOut) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                val dev = am.availableCommunicationDevices.firstOrNull { it.type == targetType }
-                if (dev != null) am.setCommunicationDevice(dev)
-            }
-        } else {
-            am.isSpeakerphoneOn = !hasExternal && speakerOut
-        }
-    }
 }
 
 @Composable
@@ -431,7 +394,7 @@ fun BroadcastScreen(
         }
         if (state.intercomActive) {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            applyIntercomAudioRoute(am, state.icSpeakerOut)
+            if (am != null) IntercomAudioOut.applyRoute(am, state.icSpeakerOut)
         }
     }
 
@@ -917,6 +880,19 @@ fun BroadcastScreen(
         }
     }
 
+    // Intercom output, pre-warmed with silence: opened right before the camera microphone, closed when neither needs it.
+    val intercomOut = remember { IntercomAudioOut(context.applicationContext) }
+    DisposableEffect(Unit) {
+        micStreamer.beforeMicStart = { intercomOut.open(proState.icSpeakerOut) }
+        onDispose {
+            micStreamer.beforeMicStart = null
+            intercomOut.close()
+        }
+    }
+    LaunchedEffect(ui.senderActive, proState.intercomActive) {
+        if (!ui.senderActive && !proState.intercomActive) withContext(Dispatchers.IO) { intercomOut.close() }
+    }
+
     // 2) Independent Full-Duplex Intercom V2 Audio Hardware (runs ONLY while proState.intercomActive == true!)
     val intercomLinkReady = if (ui.isIntercomSplit) dedicatedIntercomConnected else tallyControlConnected
     LaunchedEffect(ui.mode, proState.intercomActive, intercomLinkReady) {
@@ -938,44 +914,22 @@ fun BroadcastScreen(
             LanVidNative.nativeIntercomSetState(proState.pttHeld || proState.latchTalk, proState.ifbMuted, proState.ifbGain, 0f)
         }
         val audioMgr = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        val prevAudioMode = audioMgr?.mode ?: AudioManager.MODE_NORMAL
-        applyIntercomAudioRoute(audioMgr, proState.icSpeakerOut)
+        withContext(Dispatchers.IO) {
+            if (audioMgr != null) IntercomAudioOut.applyRoute(audioMgr, proState.icSpeakerOut)
+            intercomOut.open(proState.icSpeakerOut) // already open while the camera microphone streams
+        }
+        intercomOut.muted = proState.ifbMuted
+        intercomOut.active = true
 
         val sr = 48000
         val framesPerChunk = 480 // 10 ms @ 48 kHz mono (exact 1:2 alignment with 20 ms Opus FEC packets)
-        val trackBuf = AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
-            .coerceAtLeast(framesPerChunk * 4 * 2)
-        val track = withContext(Dispatchers.IO) {
-            runCatching {
-                AudioTrack.Builder()
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                            .setSampleRate(sr)
-                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(trackBuf)
-                    .setTransferMode(AudioTrack.MODE_STREAM)
-                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                    .build()
-            }.getOrNull()?.takeIf { it.state == AudioTrack.STATE_INITIALIZED }?.also {
-                runCatching { it.play() }
-            }
-        }
-
         val hasMicPerm = context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val recBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT)
             .coerceAtLeast(framesPerChunk * 4 * 2)
         var aec: AcousticEchoCanceler? = null
-        val recorder = if (hasMicPerm) {
-            withContext(Dispatchers.IO) {
+        // Own microphone, only while the camera microphone is not streaming (intercom without a live camera).
+        @SuppressLint("MissingPermission")
+        fun openOwnMic(): AudioRecord? =
                 runCatching {
                     AudioRecord.Builder()
                         .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
@@ -996,35 +950,49 @@ fun BroadcastScreen(
                     }
                     runCatching { rec.startRecording() }
                 }
-            }
-        } else null
 
-        val rxJob = launch(Dispatchers.IO) {
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val rxPcm = FloatArray(framesPerChunk)
-            while (isActive) {
-                LanVidNative.nativeIntercomPullRx(rxPcm, framesPerChunk)
-                if (proState.ifbMuted) rxPcm.fill(0f)
-                if (track != null) {
-                    val written = track.write(rxPcm, 0, framesPerChunk, AudioTrack.WRITE_BLOCKING)
-                    if (written < 0) delay(10)
-                } else {
-                    delay(10)
-                }
-            }
+        val rxJob = launch {
+            snapshotFlow { proState.ifbMuted }.collect { intercomOut.muted = it }
         }
         val txJob = launch(Dispatchers.IO) {
-            if (recorder == null) return@launch
+            if (!hasMicPerm) return@launch
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
             val txPcm = FloatArray(framesPerChunk)
-            while (isActive) {
-                val read = recorder.read(txPcm, 0, framesPerChunk, AudioRecord.READ_BLOCKING)
-                if (read < 0) break
-                // Always feed 48 kHz mono mic into LanVidCore Voice DSP so STFT Spectral NR
-                // continuously tracks room noise and Call Chime transmits cleanly with PTT off!
-                if (read > 0) {
-                    LanVidNative.nativeIntercomPushMic(txPcm, read)
+            var own: AudioRecord? = null
+            fun closeOwn() {
+                runCatching { aec?.release() }
+                aec = null
+                runCatching { own?.stop() }
+                runCatching { own?.release() }
+                own = null
+            }
+            // Always feed the mic into the LanVidCore Voice DSP so STFT Spectral NR continuously tracks room noise and
+            // Call Chime transmits cleanly with PTT off!
+            try {
+                while (isActive) {
+                    if (micStreamer.isMicCapturing) {
+                        if (own != null) closeOwn()
+                        if (!micStreamer.tapEnabled) micStreamer.tapEnabled = true
+                        val chunk = micStreamer.pollTap(50L) ?: continue
+                        LanVidNative.nativeIntercomPushMic(chunk, chunk.size)
+                        continue
+                    }
+                    val rec = own ?: openOwnMic().also { own = it }
+                    if (rec == null) {
+                        delay(500)
+                        continue
+                    }
+                    val read = rec.read(txPcm, 0, framesPerChunk, AudioRecord.READ_BLOCKING)
+                    if (read > 0) {
+                        LanVidNative.nativeIntercomPushMic(txPcm, read)
+                    } else if (read < 0) {
+                        closeOwn()
+                        delay(200)
+                    }
                 }
+            } finally {
+                micStreamer.tapEnabled = false
+                closeOwn()
             }
         }
         try {
@@ -1034,17 +1002,8 @@ fun BroadcastScreen(
             rxJob.cancel()
             txJob.cancel()
             withContext(NonCancellable + Dispatchers.IO) {
-                runCatching { aec?.release() }
-                runCatching { recorder?.stop() }
-                runCatching { recorder?.release() }
-                runCatching { track?.stop() }
-                runCatching { track?.release() }
-                @Suppress("DEPRECATION")
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= 31) audioMgr?.clearCommunicationDevice()
-                    else audioMgr?.isSpeakerphoneOn = false
-                    audioMgr?.mode = prevAudioMode
-                }
+                txJob.join()
+                intercomOut.active = false
                 LanVidNative.nativeIntercomSetState(false, true, 0f, 0f)
             }
         }
