@@ -13,6 +13,9 @@ struct ProCineHUDView: View {
     @State private var showDuoSheet = false
     @State private var showSettingsSheet = false
     @State private var showBadgePopover = false
+    @State private var touchLocked = false
+    @State private var isHoldingUnlock = false
+    @State private var unlockHoldTask: Task<Void, Never>? = nil
 
     var body: some View {
         GeometryReader { geo in
@@ -49,7 +52,9 @@ struct ProCineHUDView: View {
                             .allowsHitTesting(false)
                     }
 
-                    if engine.cleanHUD {
+                    if touchLocked {
+                        touchLockOverlay(safeTop: safeTop, safeBot: safeBot, safeLead: safeLead, safeTrail: safeTrail)
+                    } else if engine.cleanHUD {
                         cleanHudOverlay(safeTop: safeTop, safeBot: safeBot, safeLead: safeLead, safeTrail: safeTrail)
                     } else {
                         VStack(spacing: isCompact ? 6 : 8) {
@@ -103,6 +108,83 @@ struct ProCineHUDView: View {
         case .program: return s.red
         case .preview: return s.green
         case .standby: return engine.isStreaming ? s.green : (engine.isIntercomActive ? s.accent : s.text3)
+        }
+    }
+
+    // MARK: - Operator Touch Lock Overlay (hold ~1 s to unlock)
+
+    private func touchLockOverlay(safeTop: CGFloat, safeBot: CGFloat, safeLead: CGFloat, safeTrail: CGFloat) -> some View {
+        ZStack {
+            // Transparent full-screen touch shield blocking accidental taps on viewfinder/controls
+            Color.black.opacity(0.001)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { }
+
+            VStack {
+                HStack {
+                    let tallyTag: String = {
+                        switch engine.tallyState {
+                        case .program: return "ON AIR"
+                        case .preview: return "PREVIEW"
+                        case .standby: return engine.isStreaming ? tr("Онлайн", "Online") : "STANDBY"
+                        }
+                    }()
+                    StudioStatusPill(
+                        dotColor: tallyColor,
+                        title: "\(engine.displayBadgeTag) · \(tallyTag)",
+                        detail: "\(engine.resolution.rawValue) \(engine.fps)p · \(engine.telemetry.batteryPct)%"
+                    )
+                    Spacer()
+                }
+                Spacer()
+
+                HStack(spacing: 8) {
+                    Image(systemName: isHoldingUnlock ? "lock.open.fill" : "lock.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(isHoldingUnlock
+                         ? tr("Розблокування...", "Unlocking...")
+                         : tr("Екран заблоковано · Утримуйте 1 с", "Touch Locked · Hold 1s"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(
+                    Capsule().fill(isHoldingUnlock ? s.accent.opacity(0.9) : Color.black.opacity(0.68))
+                )
+                .overlay(
+                    Capsule().stroke(isHoldingUnlock ? s.accent : Color.white.opacity(0.25), lineWidth: 1)
+                )
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in
+                            if !isHoldingUnlock {
+                                isHoldingUnlock = true
+                                unlockHoldTask?.cancel()
+                                unlockHoldTask = Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 950_000_000)
+                                    if !Task.isCancelled && isHoldingUnlock {
+                                        withAnimation(.easeInOut(duration: 0.18)) {
+                                            touchLocked = false
+                                            isHoldingUnlock = false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .onEnded { _ in
+                            isHoldingUnlock = false
+                            unlockHoldTask?.cancel()
+                            unlockHoldTask = nil
+                        }
+                )
+                .padding(.bottom, 14)
+            }
+            .padding(.top, safeTop)
+            .padding(.bottom, safeBot)
+            .padding(.leading, safeLead)
+            .padding(.trailing, safeTrail)
         }
     }
 
@@ -241,6 +323,18 @@ struct ProCineHUDView: View {
                         systemName: engine.themeMode == .dark ? "moon" : "sun.max",
                         size: 30
                     ) { engine.toggleTheme() }
+
+                    StudioIconButton(
+                        systemName: "lock.open",
+                        size: 30
+                    ) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            activeDrawer = nil
+                            showStabPopover = false
+                            showBadgePopover = false
+                            touchLocked = true
+                        }
+                    }
 
                     StudioIconButton(
                         systemName: "eye",

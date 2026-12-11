@@ -451,6 +451,7 @@ void pack_epoch_info(const LV_UllcEpochInfo& e, uint8_t out[kWireEpochBytes]) no
     w32(out + 12u, e.fx_q4);
     w32(out + 16u, e.fy_q4);
     w16(out + 20u, e.sensor_fps_x10);
+    w16(out + 22u, e.reserved);
     w32(out + 24u, e.t_hal_p50_us);
     w64(out + 28u, e.tx_frames_sent);
 }
@@ -466,6 +467,7 @@ bool unpack_epoch_info(const std::vector<uint8_t>& b, LV_UllcEpochInfo& e) noexc
     e.fx_q4          = r32(b.data() + 12u);
     e.fy_q4          = r32(b.data() + 16u);
     e.sensor_fps_x10 = r16(b.data() + 20u);
+    e.reserved       = r16(b.data() + 22u);
     e.t_hal_p50_us   = r32(b.data() + 24u);
     e.tx_frames_sent = r64(b.data() + 28u);
     return true;

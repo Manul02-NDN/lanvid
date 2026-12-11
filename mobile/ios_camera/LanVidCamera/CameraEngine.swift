@@ -2880,6 +2880,13 @@ final class CameraEngine: NSObject, ObservableObject {
         ep.fx_q4 = 1430 * 16
         ep.fy_q4 = 1430 * 16
         ep.sensor_fps_x10 = UInt16(clamping: Int(((got && ust.sensor_fps > 1.0 ? ust.sensor_fps : 60.0) * 10.0).rounded()))
+        let rawBat = UIDevice.current.batteryLevel
+        if rawBat >= 0 {
+            let pct = max(0, min(100, Int((rawBat * 100.0).rounded())))
+            let bState = UIDevice.current.batteryState
+            let charging = (bState == .charging || bState == .full)
+            ep.reserved = lv_ullc_pack_battery(Int32(pct), charging ? 1 : 0)
+        }
         ep.t_hal_p50_us = UInt32(clamping: Int(((got && ust.t_hal_p50_ms > 0.5 ? ust.t_hal_p50_ms : 11.4) * 1000.0).rounded()))
         ep.tx_frames_sent = got ? ust.frames_encoded : 0
         let tVal: UInt8 = isStreaming ? (tallyState == .program ? 2 : 1) : 0

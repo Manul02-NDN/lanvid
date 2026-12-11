@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.SystemClock
@@ -88,6 +89,17 @@ class AudioInputStreamer {
             return false
         }
 
+        // Gate M9: Explicitly attach hardware AcousticEchoCanceler on the mic capture session
+        // so pre-warmed loudspeaker intercom (USAGE_VOICE_COMMUNICATION) never feeds back into the camera mic.
+        val aec: AcousticEchoCanceler? = if (micSource && AcousticEchoCanceler.isAvailable()) {
+            runCatching {
+                AcousticEchoCanceler.create(recorder.audioSessionId)?.apply {
+                    enabled = true
+                    Log.i("LanVidAudioIn", "Hardware AEC attached (session=${recorder.audioSessionId}, enabled=$enabled)")
+                }
+            }.getOrNull()
+        } else null
+
         synchronized(lock) {
             activeRecorder = recorder
             running.set(true)
@@ -96,6 +108,7 @@ class AudioInputStreamer {
             } catch (_: Exception) {
                 running.set(false)
                 activeRecorder = null
+                runCatching { aec?.release() }
                 recorder.release()
                 return false
             }
@@ -131,6 +144,7 @@ class AudioInputStreamer {
                         }
                     }
                 } finally {
+                    runCatching { aec?.release() }
                     try { recorder.stop() } catch (_: Exception) {}
                     try { recorder.release() } catch (_: Exception) {}
                     if (activeRecorder === recorder) {

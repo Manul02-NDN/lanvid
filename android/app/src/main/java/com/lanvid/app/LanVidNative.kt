@@ -200,6 +200,8 @@ object LanVidNative {
 
     @JvmStatic external fun nativeUllcTxSetThermalStatus(thermalStatus: Int)
 
+    @JvmStatic external fun nativeUllcTxSetBatteryStatus(batteryPct: Int, charging: Boolean)
+
     @JvmStatic external fun nativeUllcTxPushYuv420(
         yBuf: ByteBuffer,
         uBuf: ByteBuffer,

@@ -283,10 +283,34 @@ typedef struct LV_UllcEpochInfo {
     uint32_t fx_q4;                /* Focal length X in 1/16 px */
     uint32_t fy_q4;                /* Focal length Y in 1/16 px */
     uint16_t sensor_fps_x10;
-    uint16_t reserved;
+    uint16_t reserved;             /* Gate M9: bit8=battery_valid, bit7=charging, bits[6:0]=battery_pct (0..100) */
     uint32_t t_hal_p50_us;         /* Live t_hal_p50 for OBS Lip-Sync Photon-to-OBS readout */
     uint64_t tx_frames_sent;       /* Confirmed camera TX frames for Windows Firewall UDP block detector */
 } LV_UllcEpochInfo;
+
+#define LV_ULLC_BATTERY_VALID_BIT    0x0100u
+#define LV_ULLC_BATTERY_CHARGING_BIT 0x0080u
+#define LV_ULLC_BATTERY_PCT_MASK     0x007Fu
+
+static inline uint16_t lv_ullc_pack_battery(int battery_pct, int charging) {
+    if (battery_pct < 0 || battery_pct > 100) return 0u;
+    return (uint16_t)(LV_ULLC_BATTERY_VALID_BIT |
+                      (charging ? LV_ULLC_BATTERY_CHARGING_BIT : 0u) |
+                      ((unsigned int)battery_pct & LV_ULLC_BATTERY_PCT_MASK));
+}
+
+static inline int lv_ullc_unpack_battery(uint16_t packed, uint8_t* out_pct, uint8_t* out_charging) {
+    if ((packed & LV_ULLC_BATTERY_VALID_BIT) == 0u) {
+        if (out_pct) *out_pct = 255u;
+        if (out_charging) *out_charging = 0u;
+        return 0;
+    }
+    unsigned int pct = (unsigned int)(packed & LV_ULLC_BATTERY_PCT_MASK);
+    if (pct > 100u) pct = 100u;
+    if (out_pct) *out_pct = (uint8_t)pct;
+    if (out_charging) *out_charging = (packed & LV_ULLC_BATTERY_CHARGING_BIT) ? 1u : 0u;
+    return 1;
+}
 
 typedef struct LV_UllcStopCmd {
     uint16_t stream_id;

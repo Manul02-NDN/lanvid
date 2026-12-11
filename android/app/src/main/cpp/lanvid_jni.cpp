@@ -997,6 +997,7 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcLabGetStatu
 static std::shared_mutex g_ullc_tx_mu;
 static std::unique_ptr<ullc::UllcAndroidLiveTransmitter> g_ullc_tx;
 static std::atomic<int> g_ullc_thermal_status{0};  // last PowerManager status, kept for a transmitter created later
+static std::atomic<uint16_t> g_ullc_battery_packed{0u};  // Gate M9: lv_ullc_pack_battery(pct, charging)
 
 static void ensure_ullc_tx_locked() {
     if (g_ullc_tx) return;
@@ -1053,6 +1054,7 @@ static void broadcast_live_epoch_locked(uint8_t override_epoch = 0u) {
     ep.fx_q4          = static_cast<uint32_t>(std::max(100.0f, fx) * 16.0f);
     ep.fy_q4          = static_cast<uint32_t>(std::max(100.0f, fy) * 16.0f);
     ep.sensor_fps_x10 = static_cast<uint16_t>((st.sensor_fps > 1.0 ? st.sensor_fps : 60.0) * 10.0 + 0.5);
+    ep.reserved       = g_ullc_battery_packed.load(std::memory_order_relaxed);
     ep.t_hal_p50_us   = static_cast<uint32_t>((st.t_hal_p50_ms > 1.0 ? st.t_hal_p50_ms : 42.8) * 1000.0 + 0.5);
     ep.tx_frames_sent = st.frames_encoded;
     lv_ullc_cam_server_update_state(srv, st.last_tally_on_air ? 2u : 1u, &ep);
@@ -1355,6 +1357,18 @@ JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxSetThermalSt
     if (g_ullc_tx) g_ullc_tx->set_thermal_status(int(thermal_status));
 #else
     (void)thermal_status;
+#endif
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxSetBatteryStatus(
+    JNIEnv*, jclass, jint battery_pct, jboolean charging) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    g_ullc_battery_packed.store(
+        lv_ullc_pack_battery(int(battery_pct), charging ? 1 : 0),
+        std::memory_order_relaxed);
+#else
+    (void)battery_pct;
+    (void)charging;
 #endif
 }
 

@@ -333,6 +333,7 @@ fun BroadcastScreen(
     var showManualDeck by remember { mutableStateOf(false) }
     var showEncoderDrawer by remember { mutableStateOf(false) }
     var hudHidden by remember { mutableStateOf(false) }
+    var touchLocked by remember { mutableStateOf(false) }
 
     val videoPeers = discovery.videoPeers
     val intercomPeers = discovery.intercomPeers
@@ -1222,7 +1223,7 @@ fun BroadcastScreen(
         }
     }
 
-    // Battery level & real device temperature monitor
+    // Battery level, charging state & real device temperature monitor
     LaunchedEffect(Unit) {
         while (true) {
             battery = context.getSystemService(BatteryManager::class.java)
@@ -1232,6 +1233,12 @@ fun BroadcastScreen(
             }.getOrNull()
             val tenthsC = batIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 340) ?: 340
             if (tenthsC > 0) batteryTempC = (tenthsC / 10).coerceIn(0, 100)
+            val batStatus = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val isCharging = batStatus == BatteryManager.BATTERY_STATUS_CHARGING ||
+                batStatus == BatteryManager.BATTERY_STATUS_FULL
+            if (battery in 0..100) {
+                LanVidNative.nativeUllcTxSetBatteryStatus(battery, isCharging)
+            }
             delay(10_000)
         }
     }
@@ -1649,7 +1656,90 @@ fun BroadcastScreen(
         TallyBorder(tally)
 
         // 4. Unified non-overlapping HUD Overlay (respects DisplayCutout + status/navigation bars)
-        if (hudHidden) {
+        if (touchLocked) {
+            // Gate M9: Operator Touch Lock — blocks accidental lens/stop/settings/gesture touches
+            // while keeping Tally border and compact status pill visible; hold ~1 s to unlock.
+            var holdUnlocking by remember { mutableStateOf(false) }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        // Absorb all stray touches across the entire viewfinder
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            do {
+                                val ev = awaitPointerEvent()
+                                ev.changes.forEach { it.consume() }
+                            } while (ev.changes.any { it.pressed })
+                        }
+                    }
+                    .windowInsetsPadding(safeInsets)
+                    .padding(12.dp)
+            ) {
+                val dotCol = when (proState.tally) {
+                    TallyStatus.PROGRAM -> Studio.red
+                    TallyStatus.PREVIEW -> Studio.green
+                    TallyStatus.STANDBY -> Studio.text3
+                }
+                val tallyLbl = when (proState.tally) {
+                    TallyStatus.PROGRAM -> "ON AIR"
+                    TallyStatus.PREVIEW -> "PREVIEW"
+                    TallyStatus.STANDBY -> "STANDBY"
+                }
+                val batTxt = if (battery in 0..100) " · $battery%" else ""
+                StudioStatusPill(
+                    dotColor = dotCol,
+                    title = "${proState.badgeDisplayText} · $tallyLbl",
+                    detail = "${proState.resolution}${proState.fps} · ${"%.1f".format(traffic.instantMbps)}M$batTxt",
+                    modifier = Modifier.align(Alignment.TopStart)
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 14.dp)
+                        .background(
+                            if (holdUnlocking) Studio.accent.copy(alpha = 0.85f) else Color.Black.copy(alpha = 0.68f),
+                            RoundedCornerShape(999.dp)
+                        )
+                        .border(
+                            1.dp,
+                            if (holdUnlocking) Studio.accent else Color.White.copy(alpha = 0.25f),
+                            RoundedCornerShape(999.dp)
+                        )
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                holdUnlocking = true
+                                val unlockJob = scope.launch {
+                                    delay(950)
+                                    touchLocked = false
+                                    holdUnlocking = false
+                                }
+                                try {
+                                    do {
+                                        val ev = awaitPointerEvent()
+                                        ev.changes.forEach { it.consume() }
+                                    } while (ev.changes.any { it.pressed })
+                                } finally {
+                                    unlockJob.cancel()
+                                    holdUnlocking = false
+                                }
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        if (holdUnlocking) "🔓 Розблокування..." else "🔒 Екран заблоковано · Утримуйте 1 с",
+                        style = Bm.sans(12.sp, FontWeight.SemiBold),
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+            }
+        } else if (hudHidden) {
             Box(
                 Modifier
                     .fillMaxSize()
@@ -1707,6 +1797,12 @@ fun BroadcastScreen(
                         showManualDeck = false
                         showEncoderDrawer = false
                         hudHidden = true
+                    },
+                    onTouchLock = {
+                        selectedTool = null
+                        showManualDeck = false
+                        showEncoderDrawer = false
+                        touchLocked = true
                     },
                     onSwitchMode = {
                         stopAll()
@@ -2394,6 +2490,7 @@ private fun TopHudBar(
     rxStats: ReceiverStats,
     battery: Int,
     onHideHud: () -> Unit,
+    onTouchLock: () -> Unit,
     onSwitchMode: () -> Unit
 ) {
     Row(
@@ -2463,6 +2560,17 @@ private fun TopHudBar(
             color = if (battery in 0..14) Studio.red else Studio.text2,
             maxLines = 1,
             softWrap = false
+        )
+        Text(
+            "🔒",
+            style = Bm.sans(10.5.sp, FontWeight.Medium),
+            color = Studio.text2,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier
+                .background(Studio.surface2, RoundedCornerShape(7.dp))
+                .clickableNoRipple(onTouchLock)
+                .padding(horizontal = 7.dp, vertical = 4.dp)
         )
         Text(
             "HUD",
