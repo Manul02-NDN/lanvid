@@ -1143,7 +1143,9 @@ int UllcPcClient::poll_epoch_info(LV_UllcEpochInfo& out_info) {
             }
         }
     }
-    if (epoch_queue_.empty()) return 0;
+    if (epoch_queue_.empty()) {
+        return (sock_ < 0) ? LV_ERR_NOT_RUNNING : 0;
+    }
     out_info = epoch_queue_.front();
     epoch_queue_.pop_front();
     return 1;
