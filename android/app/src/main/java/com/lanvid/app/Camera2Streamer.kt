@@ -144,6 +144,7 @@ class Camera2Streamer(private val context: Context) {
     private val labMetaRing = Array(24) { LabMetaEntry() }
     private var labMetaWriteIdx: Int = 0
     @Volatile private var labCaptureActive: Boolean = false
+    @Volatile var ullcCameraMode: Boolean = true
     @Volatile var ullcLiveTxActive: Boolean = false
     @Volatile private var labTsIsRealtime: Boolean = true
     @Volatile private var labOisActive: Boolean = false
@@ -483,7 +484,8 @@ class Camera2Streamer(private val context: Context) {
             // is capped at 30 fps (!hasRegular60) while ConstrainedHighSpeed supports 1920x1080 @ 120/240 fps.
             // Safe fallback: if the selected lens (e.g. 0.5x ultrawide or Front) lacks HighSpeed 1080p120/240,
             // chosenHsRange stays null and we open a regular PRIVATE session at 30 fps without breaking the stream.
-            val chosenHsRange: Range<Int>? = if (ullcLiveTxActive && !labCaptureActive && !streamFramesEnabled &&
+            val useUllcPipeline = (ullcCameraMode || ullcLiveTxActive) && !labCaptureActive
+            val chosenHsRange: Range<Int>? = if (useUllcPipeline &&
                 targetFps >= 60 && !hasRegular60 && hsRanges.isNotEmpty()
             ) {
                 hsRanges.firstOrNull { it.lower == 120 && it.upper == 120 }
@@ -500,8 +502,8 @@ class Camera2Streamer(private val context: Context) {
             var ahbActiveLocal = false
 
             // Gate M8-B Step 2: Zero-copy AImageReader(PRIVATE, GPU_SAMPLED_IMAGE) -> Vulkan k0_ahb_to_planar.
-            // Automatic fallback to YUV_420_888 if the device lacks VK_ANDROID_external_memory_android_hardware_buffer.
-            if (ullcLiveTxActive && !labCaptureActive && !streamFramesEnabled &&
+            // Open directly in Standby whenever ULLC codec is selected so LVSP_ULLC_START starts in <16 ms with 0 Camera2 reopen!
+            if (useUllcPipeline &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && LanVidNative.nativeUllcAhbSupported()
             ) {
                 val isHs = (chosenHsRange != null)
@@ -560,7 +562,7 @@ class Camera2Streamer(private val context: Context) {
             val ullcFrameWatchdog = AtomicLong(0L)
             val imgReader = if (ahbSurfaceLocal == null && hsSurfaceLocal == null) {
                 try {
-                    val maxImgs = if (ullcLiveTxActive) 3 else 4 // Shallow 3-buffer ring forces Tensor G3 liblyric inline 36ms ISP!
+                    val maxImgs = if (useUllcPipeline) 3 else 4 // Shallow 3-buffer ring forces Tensor G3 liblyric inline 36ms ISP!
                     ImageReader.newInstance(chosenSize.width, chosenSize.height, ImageFormat.YUV_420_888, maxImgs)
                 } catch (e: Exception) {
                     reportError("Помилка ImageReader: ${e.message}")
@@ -682,7 +684,7 @@ class Camera2Streamer(private val context: Context) {
                             )
                         }
 
-                        if (streamFramesEnabled) {
+                        if (streamFramesEnabled && !useUllcPipeline) {
                             LanVidNative.nativePushYuv420(
                                 yBuf,
                                 uBuf,
@@ -764,7 +766,7 @@ class Camera2Streamer(private val context: Context) {
                             return
                         }
 
-                        val templateType = if (ullcLiveTxActive && !useHs) {
+                        val templateType = if (useUllcPipeline && !useHs) {
                             // Gate M5.1: TEMPLATE_PREVIEW bypasses Samsung OneUI TEMPLATE_RECORD 4-frame VDIS + MCTF lookahead (133.3 ms)!
                             CameraDevice.TEMPLATE_PREVIEW
                         } else {
@@ -827,14 +829,8 @@ class Camera2Streamer(private val context: Context) {
                             if (hpModes.contains(CaptureRequest.HOT_PIXEL_MODE_FAST)) {
                                 b.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_FAST)
                             }
-                            val shadeModes = chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: IntArray(0)
-                            if (shadeModes.contains(CaptureRequest.SHADING_MODE_FAST)) {
-                                b.set(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_FAST)
-                            }
-                            val tmModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
-                            if (tmModes.contains(CaptureRequest.TONEMAP_MODE_FAST)) {
-                                b.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_FAST)
-                            }
+                            // Preserve vendor-calibrated TEMPLATE_PREVIEW tonemap, lens-shading, and color-correction
+                            // matrices (0 ms added latency, eliminates muddy dark shadows & corner tint on Tensor/Exynos).
                             b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF)
                             // 3) Target 60.00 fps (dt_frame = 16.67 ms) + <= 8.0 ms shutter so AE never drops to 30 fps!
                             applyZoomToBuilder(b, chars, currentZoomRatio)
@@ -852,7 +848,7 @@ class Camera2Streamer(private val context: Context) {
                                 if (useHs) {
                                     set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, chosenHsRange)
                                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                                } else if (ullcLiveTxActive) {
+                                } else if (useUllcPipeline) {
                                     applyUllcLowLatencyIspControls(this, forceStrictRange60 = hasExplicit60Range)
                                 } else {
                                     if (fpsRange != null) {
@@ -897,7 +893,7 @@ class Camera2Streamer(private val context: Context) {
                                         if (useHs && s is CameraConstrainedHighSpeedCaptureSession) {
                                             val burst = s.createHighSpeedRequestList(reqBuilder.build())
                                             s.setRepeatingBurst(burst, labCaptureCallback, handler)
-                                        } else if (ullcLiveTxActive) {
+                                        } else if (useUllcPipeline) {
                                             val startedStrict60 = try {
                                                 s.setRepeatingRequest(reqBuilder.build(), labCaptureCallback, handler)
                                                 true
@@ -1175,7 +1171,6 @@ class Camera2Streamer(private val context: Context) {
             req.set(CaptureRequest.COLOR_CORRECTION_GAINS, RggbChannelVector(rGain, 1.0f, 1.0f, bGain))
         } else {
             req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-            req.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_FAST)
         }
 
         val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
@@ -1287,7 +1282,10 @@ class Camera2Streamer(private val context: Context) {
 
             val rawTs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
             val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: labFixedExpNs
-            if (expNs > 0L) lastAeExpNs = expNs
+            if (expNs > 0L) {
+                lastAeExpNs = expNs
+                if (ahbReaderActive) LanVidNative.nativeUllcAhbUpdateExposureNs(expNs)
+            }
             val sensorIso = (result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0).toFloat()
             val postBoost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 (result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100)

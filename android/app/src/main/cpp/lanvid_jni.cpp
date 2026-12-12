@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1514,15 +1515,24 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeBindHardwareBu
 #if defined(LANVID_HAS_ULLC_ANDROID_TX)
 namespace {
 
-std::mutex        g_ahb_reader_mu;
-AImageReader*     g_ahb_reader = nullptr;
-std::atomic<bool> g_ahb_active{false};
-std::atomic<int>  g_ahb_decimate_step{1};
-std::atomic<uint64_t> g_ahb_rx_counter{0ull};
-std::atomic<int64_t>  g_ahb_last_exp_ns{6'670'000LL};
-std::atomic<bool>     g_ahb_ts_is_realtime{true};
-std::atomic<int>      g_ahb_width{1920};
-std::atomic<int>      g_ahb_height{1080};
+std::mutex              g_ahb_reader_mu;
+std::mutex              g_ahb_cb_mu;
+std::mutex              g_ahb_drain_mu;
+std::condition_variable g_ahb_drain_cv;
+std::atomic<uint32_t>   g_ahb_inflight_images{0u};
+AImageReader*           g_ahb_reader = nullptr;
+std::atomic<bool>       g_ahb_active{false};
+std::atomic<int>        g_ahb_decimate_step{1};
+std::atomic<uint64_t>   g_ahb_rx_counter{0ull};
+std::atomic<int64_t>    g_ahb_last_exp_ns{6'670'000LL};
+std::atomic<bool>       g_ahb_ts_is_realtime{true};
+std::atomic<int>        g_ahb_width{1920};
+std::atomic<int>        g_ahb_height{1080};
+
+struct AhbImageLease {
+    AImage*          img = nullptr;
+    AHardwareBuffer* ahb = nullptr;
+};
 
 int64_t clock_now_ns(clockid_t clk) noexcept {
     struct timespec ts{};
@@ -1531,22 +1541,27 @@ int64_t clock_now_ns(clockid_t clk) noexcept {
 }
 
 void release_aimage_cb(void* ctx) noexcept {
-    if (ctx) {
-        AImage_delete(static_cast<AImage*>(ctx));
+    if (!ctx) return;
+    auto* lease = static_cast<AhbImageLease*>(ctx);
+    if (lease->img) AImage_delete(lease->img);
+    if (lease->ahb) AHardwareBuffer_release(lease->ahb);
+    delete lease;
+    std::lock_guard<std::mutex> dlk(g_ahb_drain_mu);
+    if (g_ahb_inflight_images.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+        g_ahb_drain_cv.notify_all();
     }
 }
 
 void on_ahb_image_available(void*, AImageReader* reader) {
+    std::unique_lock<std::mutex> cb_lk(g_ahb_cb_mu);
+    if (!g_ahb_active.load(std::memory_order_acquire) || !reader || reader != g_ahb_reader) {
+        return;
+    }
     AImage* image = nullptr;
     int acquire_fence_fd = -1;
     const media_status_t st = AImageReader_acquireLatestImageAsync(reader, &image, &acquire_fence_fd);
     if (st != AMEDIA_OK || !image) {
         if (acquire_fence_fd >= 0) ::close(acquire_fence_fd);
-        return;
-    }
-    if (!g_ahb_active.load(std::memory_order_acquire)) {
-        if (acquire_fence_fd >= 0) ::close(acquire_fence_fd);
-        AImage_delete(image);
         return;
     }
 
@@ -1588,26 +1603,49 @@ void on_ahb_image_available(void*, AImageReader* reader) {
                 w, h, step, acquire_fence_fd);
     }
 
+    // Retain an explicit kernel GraphicBuffer reference on `ahb` AND track the live `AImage*`
+    // so `AImageReader_delete` strictly waits until every acquired AImage is deleted!
+    AHardwareBuffer_acquire(ahb);
+    g_ahb_inflight_images.fetch_add(1u, std::memory_order_acq_rel);
+    auto* lease = new AhbImageLease{image, ahb};
+    cb_lk.unlock();
+
     std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
     if (g_ullc_tx && g_ullc_tx->is_running()) {
-        // push_camera_ahb takes ownership of acquire_fence_fd and calls release_aimage_cb(image) after k0 finishes.
+        // push_camera_ahb takes ownership of acquire_fence_fd and calls release_aimage_cb(lease) after k0 finishes.
         (void)g_ullc_tx->push_camera_ahb(ahb, acquire_fence_fd, w, h, raw_ts, exp_ns, t_hal_ns, now_mono,
-                                         release_aimage_cb, image);
+                                         release_aimage_cb, lease);
     } else {
         if (acquire_fence_fd >= 0) ::close(acquire_fence_fd);
-        AImage_delete(image);
+        release_aimage_cb(lease);
     }
 }
 
 void destroy_ahb_reader_locked() {
-    g_ahb_active.store(false, std::memory_order_release);
-    if (g_ahb_reader) {
-        AImageReader_setImageListener(g_ahb_reader, nullptr);
-        AImageReader_delete(g_ahb_reader);
-        g_ahb_reader = nullptr;
+    AImageReader* old_reader = nullptr;
+    {
+        std::lock_guard<std::mutex> cb_lk(g_ahb_cb_mu);
+        g_ahb_active.store(false, std::memory_order_release);
+        if (g_ahb_reader) {
+            AImageReader_setImageListener(g_ahb_reader, nullptr);
+            old_reader = g_ahb_reader;
+            g_ahb_reader = nullptr;
+        }
     }
-    std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
-    if (g_ullc_tx) g_ullc_tx->clear_ahb_cache();
+    // Synchronously drain queued & GPU-in-flight AHB frames and clear Vulkan AHB cache BEFORE AImageReader_delete!
+    {
+        std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+        if (g_ullc_tx) g_ullc_tx->flush_and_clear_ahb();
+    }
+    {
+        std::unique_lock<std::mutex> dlk(g_ahb_drain_mu);
+        g_ahb_drain_cv.wait_for(dlk, std::chrono::milliseconds(1000), []() {
+            return g_ahb_inflight_images.load(std::memory_order_acquire) == 0u;
+        });
+    }
+    if (old_reader) {
+        AImageReader_delete(old_reader);
+    }
 }
 
 }  // namespace

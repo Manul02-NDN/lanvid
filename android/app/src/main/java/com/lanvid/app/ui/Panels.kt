@@ -49,10 +49,11 @@ enum class VideoCodecOption(val id: Int, val title: String, val shortLabel: Stri
 }
 
 enum class UllcBitrateProfile(val title: String, val shortLabel: String, val onAirMbps: Int, val autoTally: Boolean) {
-    AUTO_TALLY("Авто Tally (35 / 12 Мбіт/с)", "35/12M", 35, true),
+    MBPS_55("55 Мбіт/с (Студія HQ — реком.)", "55M", 55, false),
+    MBPS_45("45 Мбіт/с (Студія)", "45M", 45, false),
+    AUTO_TALLY("Авто Tally (45 / 12 Мбіт/с)", "45/12M", 45, true),
+    MBPS_35("35 Мбіт/с", "35M", 35, false),
     MBPS_25("25 Мбіт/с", "25M", 25, false),
-    MBPS_35("35 Мбіт/с (Студія)", "35M", 35, false),
-    MBPS_50("50 Мбіт/с", "50M", 50, false),
     MBPS_65("65 Мбіт/с (Максимум)", "65M", 65, false);
 
     val onAirKbps: Int get() = onAirMbps * 1000
@@ -85,8 +86,8 @@ data class HudUiState(
     val resolution: ResolutionPreset = ResolutionPreset.FHD_1080,
     val audioSource: AudioSourceOption = AudioSourceOption.MIC,
     val codec: VideoCodecOption = VideoCodecOption.ULLC,
-    val ullcProfile: UllcBitrateProfile = UllcBitrateProfile.AUTO_TALLY,
-    val bitrateMbps: Double = 35.0,
+    val ullcProfile: UllcBitrateProfile = UllcBitrateProfile.MBPS_55,
+    val bitrateMbps: Double = 55.0,
     val quality: Int = 80,
     val fecGroup: Int = 6,
     val adaptive: Boolean = true,

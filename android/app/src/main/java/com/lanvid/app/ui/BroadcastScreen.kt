@@ -618,10 +618,11 @@ fun BroadcastScreen(
         )
     }
 
-    // 1a) Video Studio Tally / ConfigSync Control Link (e.g. OBS :5022)
-    // Active while streaming video OR while Intercom shares the same Studio endpoint!
+    // 1a) Video Studio Tally / Presence Control Link (e.g. OBS :5022)
+    // Automatically connects even in Standby as soon as OBS is discovered on LAN, so OBS immediately sees this
+    // camera's IP/telemetry without relying on multicast/broadcast pinhole quirks!
     val studioControlNeeded = ui.mode == BroadcastMode.SENDER &&
-        (ui.senderActive || (proState.intercomActive && !ui.isIntercomSplit))
+        ui.destIp.isNotBlank() && !isDocumentationPlaceholderIp(ui.destIp)
     LaunchedEffect(studioControlNeeded, ui.destIp, ui.destTallyPort) {
         if (studioControlNeeded && ui.destIp.isNotBlank()) {
             val destIp = ui.destIp.trim()
@@ -1051,8 +1052,9 @@ fun BroadcastScreen(
                         val nextProf = when {
                             st.autoTally -> UllcBitrateProfile.AUTO_TALLY
                             st.onAirKbps <= 28_000 -> UllcBitrateProfile.MBPS_25
-                            st.onAirKbps <= 42_000 -> UllcBitrateProfile.MBPS_35
-                            st.onAirKbps <= 57_000 -> UllcBitrateProfile.MBPS_50
+                            st.onAirKbps <= 39_000 -> UllcBitrateProfile.MBPS_35
+                            st.onAirKbps <= 49_000 -> UllcBitrateProfile.MBPS_45
+                            st.onAirKbps <= 59_000 -> UllcBitrateProfile.MBPS_55
                             else -> UllcBitrateProfile.MBPS_65
                         }
                         ui = ui.copy(
@@ -1108,8 +1110,11 @@ fun BroadcastScreen(
         }
     }
 
-    // Restart live Camera2 viewfinder whenever lens, resolution, fps, ULLC mode, surface, orientation, or resume changes
-    val effectiveUllcCamMode = ullcLiveState.running && ullcControlledByUi
+    // Restart live Camera2 viewfinder ONLY when lens, resolution, fps, codec pipeline (ULLC vs Legacy), surface, or resume changes.
+    // NEVER restart Camera2 when LVSP_ULLC_START toggles ullcLiveState.running OR when tilting/rotating the phone in ULLC mode!
+    val wantUllcCamMode = (ui.codec == VideoCodecOption.ULLC)
+    cameraStreamer.ullcCameraMode = wantUllcCamMode
+    val camSessionRotationKey = if (wantUllcCamMode) 0 else displayRotation
     LaunchedEffect(
         isAppResumed,
         hasCameraPermission,
@@ -1117,24 +1122,22 @@ fun BroadcastScreen(
         ui.source,
         ui.resolution,
         proState.fps,
-        effectiveUllcCamMode,
-        displayRotation,
+        wantUllcCamMode,
+        camSessionRotationKey,
         cameraPreviewSurface
     ) {
         val surface = cameraPreviewSurface
-        val legacyCliOwned = cameraStreamer.ullcLiveTxActive && !ullcControlledByUi
         if (isAppResumed &&
-            !legacyCliOwned &&
             ui.mode == BroadcastMode.SENDER &&
             ui.source != CaptureSource.SCREEN &&
             hasCameraPermission &&
             surface != null &&
             surface.isValid
         ) {
-            val reqW = if (effectiveUllcCamMode) 1920 else ui.resolution.width
-            val reqH = if (effectiveUllcCamMode) 1080 else ui.resolution.height
-            val reqFps = if (effectiveUllcCamMode || ui.codec == VideoCodecOption.ULLC) 60 else (proState.fps.toIntOrNull() ?: 60)
-            val pushLegacyYuv = ui.senderActive && !effectiveUllcCamMode && ui.codec != VideoCodecOption.ULLC
+            val reqW = if (wantUllcCamMode) (if (ui.resolution == ResolutionPreset.HD_720) 1280 else 1920) else ui.resolution.width
+            val reqH = if (wantUllcCamMode) (if (ui.resolution == ResolutionPreset.HD_720) 720 else 1080) else ui.resolution.height
+            val reqFps = if (wantUllcCamMode) 60 else (proState.fps.toIntOrNull() ?: 60)
+            val pushLegacyYuv = ui.senderActive && !wantUllcCamMode
             cameraStreamer.start(
                 width = reqW,
                 height = reqH,
@@ -1148,7 +1151,7 @@ fun BroadcastScreen(
                     camBufH = bH
                     camOrientedW = oW
                     camOrientedH = oH
-                    if (effectiveUllcCamMode) {
+                    if (ullcLiveState.running) {
                         LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
                     }
                     cameraSurfaceTexture?.setDefaultBufferSize(bW, bH)
@@ -1170,7 +1173,7 @@ fun BroadcastScreen(
             ) { err ->
                 ui = ui.copy(statusMessage = err)
             }
-        } else if (!legacyCliOwned) {
+        } else {
             cameraStreamer.stop()
         }
     }
@@ -1273,7 +1276,7 @@ fun BroadcastScreen(
             // Watchdog: "live" but the encoder has produced nothing for 4 s -> tell the operator
             // instead of showing a green ON AIR badge while nothing leaves the phone.
             if (liveNow && ui.mode == BroadcastMode.SENDER && ui.senderActive && !noFramesWarned &&
-                ui.codec != VideoCodecOption.ULLC &&
+                ui.codec != VideoCodecOption.ULLC && !ullcLiveState.running &&
                 txS.running && txS.framesSent == 0L && System.currentTimeMillis() - liveStartMs > 4000L) {
                 noFramesWarned = true
                 ui = ui.copy(statusMessage = "Кадри не надсилаються: енкодер не видає відео. Спробуйте інший кодек або роздільність")
@@ -1461,7 +1464,7 @@ fun BroadcastScreen(
                                     previewKbps = snap.ullcProfile.previewKbps,
                                     autoTallyBitrate = snap.ullcProfile.autoTally,
                                     initialTallyOnAir = true,
-                                    enableWarmStandby = true
+                                    enableWarmStandby = false
                                 )
                                 if (uOk && snap.audioSource == AudioSourceOption.MIC &&
                                     context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
@@ -2198,8 +2201,9 @@ fun BroadcastScreen(
                                 val nextProf = when {
                                     next.ullcAutoTally -> UllcBitrateProfile.AUTO_TALLY
                                     next.bitrateMbps.toInt() <= 28 -> UllcBitrateProfile.MBPS_25
-                                    next.bitrateMbps.toInt() <= 42 -> UllcBitrateProfile.MBPS_35
-                                    next.bitrateMbps.toInt() <= 57 -> UllcBitrateProfile.MBPS_50
+                                    next.bitrateMbps.toInt() <= 39 -> UllcBitrateProfile.MBPS_35
+                                    next.bitrateMbps.toInt() <= 49 -> UllcBitrateProfile.MBPS_45
+                                    next.bitrateMbps.toInt() <= 59 -> UllcBitrateProfile.MBPS_55
                                     else -> UllcBitrateProfile.MBPS_65
                                 }
                                 val nextMbps = next.bitrateMbps.toDouble().coerceIn(1.0, 150.0)
@@ -2239,7 +2243,7 @@ fun BroadcastScreen(
                                                     previewKbps = nextProf.previewKbps,
                                                     autoTallyBitrate = nextProf.autoTally,
                                                     initialTallyOnAir = true,
-                                                    enableWarmStandby = true
+                                                    enableWarmStandby = false
                                                 )
                                             }
                                             if (ok) {
@@ -2404,7 +2408,7 @@ fun BroadcastScreen(
                                                     previewKbps = next.ullcProfile.previewKbps,
                                                     autoTallyBitrate = next.ullcProfile.autoTally,
                                                     initialTallyOnAir = true,
-                                                    enableWarmStandby = true
+                                                    enableWarmStandby = false
                                                 )
                                             }
                                             if (ok) {
