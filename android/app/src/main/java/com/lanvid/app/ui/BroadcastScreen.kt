@@ -1041,6 +1041,9 @@ fun BroadcastScreen(
                         }.getOrNull()
                     }
                     val targetRes = if (st.height <= 720) ResolutionPreset.HD_720 else ResolutionPreset.FHD_1080
+                    if (ui.statusMessage?.startsWith("Кадри не надсилаються") == true) {
+                        ui = ui.copy(statusMessage = null)
+                    }
                     if (st.remoteControlled && st.rxIp.isNotBlank()) {
                         val nextProf = when {
                             st.autoTally -> UllcBitrateProfile.AUTO_TALLY
@@ -1443,7 +1446,7 @@ fun BroadcastScreen(
                     val snap = ui
                     scope.launch {
                         if (snap.codec == VideoCodecOption.ULLC) {
-                            val ullcPort = if (targetPort in 51220..51235) targetPort else 51220
+                            val ullcPort = if (targetPort in 51220..51235) targetPort else (51220 + (ullcStreamId and 0xFFFF) % 16)
                             val ok = withContext(Dispatchers.IO) {
                                 val uOk = LanVidNative.nativeUllcTxStartEx(
                                     dstIp = targetIp,
