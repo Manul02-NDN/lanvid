@@ -818,7 +818,9 @@ fun BroadcastScreen(
                         // Only apply video encoder/resolution/codec/lens fields when Studio sent a
                         // full video config (syncFps >= 15 && syncBitrateKbps >= 1000). Partial
                         // badge/delay sync packets leave zeros and must NEVER downgrade Pixel to 720p DCT!
-                        if (syncFps >= 15 && syncBitrateKbps >= 1000) {
+                        // Never overwrite ULLC mode from legacy :5022 video config sync!
+                        if (syncFps >= 15 && syncBitrateKbps >= 1000 &&
+                            !ullcLiveState.running && ui.codec != VideoCodecOption.ULLC) {
                             val targetRes = when (syncRes) {
                                 0, 1 -> ResolutionPreset.HD_720
                                 2 -> ResolutionPreset.FHD_1080
@@ -829,6 +831,7 @@ fun BroadcastScreen(
                                 0 -> VideoCodecOption.DCT
                                 1 -> VideoCodecOption.H264
                                 2 -> VideoCodecOption.H265
+                                3 -> VideoCodecOption.ULLC
                                 else -> ui.codec
                             }
                             val targetBitrateMbps = (syncBitrateKbps / 1000.0).coerceIn(1.0, 150.0)
@@ -2208,24 +2211,72 @@ fun BroadcastScreen(
                                 )
                                 ui = nextUi
                                 pushLocalConfigSync(nextUi, next)
-                                if (nextCodec == VideoCodecOption.ULLC && ullcLiveState.running) {
-                                    scope.launch(Dispatchers.IO) {
-                                        LanVidNative.nativeUllcTxReconfigure(
-                                            nextProf.onAirKbps,
-                                            nextProf.previewKbps,
-                                            nextProf.autoTally,
-                                            if (nextRes == ResolutionPreset.HD_720) 1280 else 1920,
-                                            if (nextRes == ResolutionPreset.HD_720) 720 else 1080
-                                        )
+                                if (nextCodec == VideoCodecOption.ULLC) {
+                                    if (ullcLiveState.running) {
+                                        scope.launch(Dispatchers.IO) {
+                                            LanVidNative.nativeUllcTxReconfigure(
+                                                nextProf.onAirKbps,
+                                                nextProf.previewKbps,
+                                                nextProf.autoTally,
+                                                if (nextRes == ResolutionPreset.HD_720) 1280 else 1920,
+                                                if (nextRes == ResolutionPreset.HD_720) 720 else 1080
+                                            )
+                                        }
+                                    } else if (nextUi.senderActive && nextUi.destIp.isNotBlank()) {
+                                        val encW = if (nextRes == ResolutionPreset.HD_720) 1280 else 1920
+                                        val encH = if (nextRes == ResolutionPreset.HD_720) 720 else 1080
+                                        val ullcPort = if (nextUi.destPort in 51220..51235) nextUi.destPort else (51220 + (ullcStreamId and 0xFFFF) % 16)
+                                        scope.launch {
+                                            val ok = withContext(Dispatchers.IO) {
+                                                LanVidNative.nativeSetSenderCodec(VideoCodecOption.ULLC.id)
+                                                LanVidNative.nativeUllcTxStartEx(
+                                                    dstIp = nextUi.destIp.trim(),
+                                                    dstPort = ullcPort,
+                                                    streamId = ullcStreamId,
+                                                    width = encW,
+                                                    height = encH,
+                                                    onAirKbps = nextProf.onAirKbps,
+                                                    previewKbps = nextProf.previewKbps,
+                                                    autoTallyBitrate = nextProf.autoTally,
+                                                    initialTallyOnAir = true,
+                                                    enableWarmStandby = true
+                                                )
+                                            }
+                                            if (ok) {
+                                                ullcControlledByUi = true
+                                                cameraStreamer.ullcLiveTxActive = true
+                                                cameraStreamer.setStreamingEnabled(false)
+                                                ui = ui.copy(statusMessage = "ULLC v12.2 → ${nextUi.destIp.trim()}:$ullcPort (${encW}×${encH}@60)")
+                                            }
+                                        }
                                     }
                                 } else if (nextUi.senderActive) {
-                                    // Zero-disconnect live encoder update on the exact same UDP socket!
+                                    val wasUllc = (prevUi.codec == VideoCodecOption.ULLC || ullcLiveState.running)
                                     val codecChanged = (nextCodec != prevUi.codec)
                                     val fpsChanged = (next.fps != prevFps)
                                     val brChanged = (nextMbps != prevUi.bitrateMbps)
                                     val resChanged = (nextRes != prevUi.resolution)
                                     val fpsVal = next.fps.toIntOrNull() ?: 60
-                                    if (codecChanged || fpsChanged || brChanged || resChanged) {
+                                    if (wasUllc) {
+                                        cameraStreamer.ullcLiveTxActive = false
+                                        ullcControlledByUi = false
+                                        cameraStreamer.setStreamingEnabled(true)
+                                        ui = ui.copy(statusMessage = null)
+                                        scope.launch(Dispatchers.IO) {
+                                            LanVidNative.nativeUllcTxStop()
+                                            if (nextUi.destIp.isNotBlank()) {
+                                                val encW = cameraStreamer.outputWidth.takeIf { it > 0 } ?: nextRes.width
+                                                val encH = cameraStreamer.outputHeight.takeIf { it > 0 } ?: nextRes.height
+                                                val vPort = if (nextUi.destPort in 51220..51235) 5006 else nextUi.destPort
+                                                LanVidNative.nativeStartSender(
+                                                    nextUi.destIp.trim(), vPort, encW, encH,
+                                                    fpsVal, nextUi.quality, nextUi.fecGroup, nextUi.adaptive,
+                                                    nextCodec.id, (nextMbps * 1000).toInt()
+                                                )
+                                                applyExtraDestinationsToNative(nextUi.extraVideoDestinations, nextUi.destIp, vPort)
+                                            }
+                                        }
+                                    } else if (codecChanged || fpsChanged || brChanged || resChanged) {
                                         scope.launch(Dispatchers.IO) {
                                             if (codecChanged) LanVidNative.nativeSetSenderCodec(nextCodec.id)
                                             if (fpsChanged) LanVidNative.nativeSetSenderFps(fpsVal)
@@ -2324,34 +2375,74 @@ fun BroadcastScreen(
                                     proState = syncedPro
                                     pushLocalConfigSync(next, syncedPro)
                                 }
-                                if (next.codec == VideoCodecOption.ULLC && ullcLiveState.running &&
-                                    (next.ullcProfile != prevUi.ullcProfile || next.resolution != prevUi.resolution)) {
-                                    scope.launch(Dispatchers.IO) {
-                                        LanVidNative.nativeUllcTxReconfigure(
-                                            next.ullcProfile.onAirKbps,
-                                            next.ullcProfile.previewKbps,
-                                            next.ullcProfile.autoTally,
-                                            if (next.resolution == ResolutionPreset.HD_720) 1280 else 1920,
-                                            if (next.resolution == ResolutionPreset.HD_720) 720 else 1080
-                                        )
+                                if (next.codec == VideoCodecOption.ULLC) {
+                                    if (ullcLiveState.running &&
+                                        (next.ullcProfile != prevUi.ullcProfile || next.resolution != prevUi.resolution)) {
+                                        scope.launch(Dispatchers.IO) {
+                                            LanVidNative.nativeUllcTxReconfigure(
+                                                next.ullcProfile.onAirKbps,
+                                                next.ullcProfile.previewKbps,
+                                                next.ullcProfile.autoTally,
+                                                if (next.resolution == ResolutionPreset.HD_720) 1280 else 1920,
+                                                if (next.resolution == ResolutionPreset.HD_720) 720 else 1080
+                                            )
+                                        }
+                                    } else if (!ullcLiveState.running && next.senderActive && next.destIp.isNotBlank()) {
+                                        val encW = if (next.resolution == ResolutionPreset.HD_720) 1280 else 1920
+                                        val encH = if (next.resolution == ResolutionPreset.HD_720) 720 else 1080
+                                        val ullcPort = if (next.destPort in 51220..51235) next.destPort else (51220 + (ullcStreamId and 0xFFFF) % 16)
+                                        scope.launch {
+                                            val ok = withContext(Dispatchers.IO) {
+                                                LanVidNative.nativeSetSenderCodec(VideoCodecOption.ULLC.id)
+                                                LanVidNative.nativeUllcTxStartEx(
+                                                    dstIp = next.destIp.trim(),
+                                                    dstPort = ullcPort,
+                                                    streamId = ullcStreamId,
+                                                    width = encW,
+                                                    height = encH,
+                                                    onAirKbps = next.ullcProfile.onAirKbps,
+                                                    previewKbps = next.ullcProfile.previewKbps,
+                                                    autoTallyBitrate = next.ullcProfile.autoTally,
+                                                    initialTallyOnAir = true,
+                                                    enableWarmStandby = true
+                                                )
+                                            }
+                                            if (ok) {
+                                                ullcControlledByUi = true
+                                                cameraStreamer.ullcLiveTxActive = true
+                                                cameraStreamer.setStreamingEnabled(false)
+                                                ui = ui.copy(statusMessage = "ULLC v12.2 → ${next.destIp.trim()}:$ullcPort (${encW}×${encH}@60)")
+                                            }
+                                        }
                                     }
                                 } else if (next.senderActive && next.codec != VideoCodecOption.ULLC) {
+                                    val wasUllc = (prevUi.codec == VideoCodecOption.ULLC || ullcLiveState.running)
                                     val fpsVal = proState.fps.toIntOrNull() ?: 60
                                     val fecChanged = (next.fecGroup != prevUi.fecGroup)
                                     val aimdChanged = (next.adaptive != prevUi.adaptive)
                                     val codecChanged = (next.codec != prevUi.codec)
                                     val brChanged = (next.bitrateMbps != prevUi.bitrateMbps)
                                     val resChanged = (next.resolution != prevUi.resolution)
+                                    if (wasUllc) {
+                                        cameraStreamer.ullcLiveTxActive = false
+                                        ullcControlledByUi = false
+                                        cameraStreamer.setStreamingEnabled(true)
+                                        ui = ui.copy(statusMessage = null)
+                                    }
                                     scope.launch(Dispatchers.IO) {
-                                        if (endpointChanged && next.destIp.isNotBlank()) {
+                                        if (wasUllc) {
+                                            LanVidNative.nativeUllcTxStop()
+                                        }
+                                        if ((wasUllc || endpointChanged) && next.destIp.isNotBlank()) {
                                             val encW = cameraStreamer.outputWidth.takeIf { it > 0 } ?: next.resolution.width
                                             val encH = cameraStreamer.outputHeight.takeIf { it > 0 } ?: next.resolution.height
+                                            val vPort = if (next.destPort in 51220..51235) 5006 else next.destPort
                                             LanVidNative.nativeStartSender(
-                                                next.destIp.trim(), next.destPort, encW, encH,
+                                                next.destIp.trim(), vPort, encW, encH,
                                                 fpsVal, next.quality, next.fecGroup, next.adaptive,
                                                 next.codec.id, (next.bitrateMbps * 1000).toInt()
                                             )
-                                            applyExtraDestinationsToNative(next.extraVideoDestinations, next.destIp, next.destPort)
+                                            applyExtraDestinationsToNative(next.extraVideoDestinations, next.destIp, vPort)
                                         } else {
                                             if (codecChanged) LanVidNative.nativeSetSenderCodec(next.codec.id)
                                             if (brChanged) LanVidNative.nativeSetSenderBitrateKbps((next.bitrateMbps * 1000).toInt())
