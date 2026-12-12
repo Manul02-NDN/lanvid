@@ -1079,13 +1079,31 @@ static int on_lvsp_ullc_start_cb(const LV_UllcStartCmd* cmd, LV_UllcStartAck* ou
     cfg.initial_epoch_id     = 1u;
     cfg.enable_warm_standby  = true;
 
+    bool same_live_target = false;
+    {
+        std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
+        same_live_target = g_remote_ullc.active &&
+                           g_remote_ullc.rx_udp_port == cfg.dst_port &&
+                           std::strcmp(g_remote_ullc.rx_ip, cfg.dst_ipv4.c_str()) == 0;
+    }
+
     bool ok = false;
     uint16_t ctrl_port = 0u;
+    uint8_t cur_ep = 1u;
     {
         std::unique_lock<std::shared_mutex> lk(g_ullc_tx_mu);
         ensure_ullc_tx_locked();
-        ok = g_ullc_tx->start(cfg);
-        if (ok) ctrl_port = g_ullc_tx->canonical_ctrl_port();
+        if (same_live_target && g_ullc_tx->is_running()) {
+            // Idempotent LVSP_ULLC_START: keep live Vulkan/UDP session running without teardown!
+            cur_ep = g_ullc_tx->reconfigure(cfg.on_air_kbps, cfg.preview_kbps,
+                                            cfg.auto_tally_bitrate, cfg.width, cfg.height);
+            g_ullc_tx->notify_lvsp_keepalive();
+            ctrl_port = g_ullc_tx->canonical_ctrl_port();
+            ok = true;
+        } else {
+            ok = g_ullc_tx->start(cfg);
+            if (ok) ctrl_port = g_ullc_tx->canonical_ctrl_port();
+        }
     }
     if (!ok) return -2;
 
@@ -1107,7 +1125,7 @@ static int on_lvsp_ullc_start_cb(const LV_UllcStartCmd* cmd, LV_UllcStartAck* ou
 
     out_ack->stream_id           = cfg.stream_id;
     out_ack->canonical_ctrl_port = ctrl_port;
-    out_ack->epoch_id            = 1u;
+    out_ack->epoch_id            = cur_ep;
     out_ack->sensor_fps_x10      = 600u;
     out_ack->t_hal_p50_us        = 42800u;
     LV_LOGI("LVSP_ULLC_START -> %s:%u (sid=%u %ux%u on_air=%uk pvw=%uk ctrl=%u)",
@@ -1207,6 +1225,13 @@ JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcCamServerStart
     if (uuid) env->ReleaseStringUTFChars(uuid, c_u);
     if (name) env->ReleaseStringUTFChars(name, c_n);
     if (codecs) env->ReleaseStringUTFChars(codecs, c_c);
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    {
+        std::unique_lock<std::shared_mutex> tlk(g_ullc_tx_mu);
+        ensure_ullc_tx_locked();
+        g_ullc_tx->prewarm_vulkan_async();
+    }
+#endif
     return static_cast<jint>(port);
 }
 
