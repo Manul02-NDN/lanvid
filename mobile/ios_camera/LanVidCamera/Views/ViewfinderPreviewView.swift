@@ -13,6 +13,7 @@ struct CameraLayerPreview: UIViewRepresentable {
     let session: AVCaptureSession
     var connectionPosition: AVCaptureDevice.Position? = nil
     var gestureCallbacks: ViewfinderGestureCallbacks? = nil
+    var interactionEnabled: Bool = true
     var onOrientationChanged: (() -> Void)? = nil
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
@@ -126,6 +127,7 @@ struct CameraLayerPreview: UIViewRepresentable {
         let v = PreviewContainerView()
         v.previewLayer.videoGravity = .resizeAspectFill
         v.isMultipleTouchEnabled = true
+        v.isUserInteractionEnabled = interactionEnabled
         context.coordinator.containerView = v
         context.coordinator.callbacks = gestureCallbacks
         if gestureCallbacks != nil {
@@ -137,6 +139,9 @@ struct CameraLayerPreview: UIViewRepresentable {
 
     func updateUIView(_ uiView: PreviewContainerView, context: Context) {
         context.coordinator.callbacks = gestureCallbacks
+        if uiView.isUserInteractionEnabled != interactionEnabled {
+            uiView.isUserInteractionEnabled = interactionEnabled
+        }
         if context.coordinator.boundSession !== session ||
             context.coordinator.boundPosition != connectionPosition ||
             (connectionPosition != nil && context.coordinator.multiCamConnection == nil) {
@@ -179,6 +184,7 @@ struct CameraLayerPreview: UIViewRepresentable {
 
         let singleTap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleTap(_:)))
         singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
 
         let longPress = UILongPressGestureRecognizer(target: coordinator, action: #selector(Coordinator.handleLongPress(_:)))
         longPress.minimumPressDuration = 0.45
@@ -250,6 +256,7 @@ struct ViewfinderGestureCallbacks {
 /// Transparent UIKit touch gesture overlay for Demo / Simulator viewfinder so all gestures work identically without hardware camera.
 private struct DemoTouchSurfaceView: UIViewRepresentable {
     let callbacks: ViewfinderGestureCallbacks
+    var interactionEnabled: Bool = true
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         weak var view: UIView?
@@ -352,11 +359,13 @@ private struct DemoTouchSurfaceView: UIViewRepresentable {
         let v = UIView()
         v.backgroundColor = .clear
         v.isMultipleTouchEnabled = true
+        v.isUserInteractionEnabled = interactionEnabled
         context.coordinator.view = v
 
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
         let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        singleTap.require(toFail: doubleTap)
         let longPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
         longPress.minimumPressDuration = 0.45
         let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
@@ -376,6 +385,9 @@ private struct DemoTouchSurfaceView: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.callbacks = callbacks
+        if uiView.isUserInteractionEnabled != interactionEnabled {
+            uiView.isUserInteractionEnabled = interactionEnabled
+        }
     }
 }
 
@@ -385,7 +397,7 @@ struct ViewfinderStageView: View {
     @ObservedObject var engine: CameraEngine
     @Environment(\.studio) private var s
     let isLandscape: Bool
-    var onDismissDrawers: (() -> Void)? = nil
+    var interactionEnabled: Bool = true
 
     private var callbacks: ViewfinderGestureCallbacks {
         ViewfinderGestureCallbacks(
@@ -393,7 +405,6 @@ struct ViewfinderStageView: View {
             currentExposureBias: { engine.exposureBias },
             currentFocusPosition: { engine.focusPosition },
             onTapFocus: { devPt, normPt in
-                onDismissDrawers?()
                 engine.focusAndExpose(atDevicePoint: devPt, viewNormalizedPoint: normPt)
             },
             onDoubleTapReset: {
@@ -422,13 +433,15 @@ struct ViewfinderStageView: View {
             ZStack {
                 if engine.isDemoMode || !engine.isPreviewActive {
                     demoStage
-                    DemoTouchSurfaceView(callbacks: callbacks)
+                    DemoTouchSurfaceView(callbacks: callbacks, interactionEnabled: interactionEnabled)
                 } else if engine.duoMode == .dualCamSplit, let mc = engine.multiCamSession {
                     splitDualHardware(mc)
+                        .allowsHitTesting(interactionEnabled)
                 } else if engine.duoMode == .dualCamPIP, let mc = engine.multiCamSession {
                     pipDualHardware(mc)
+                        .allowsHitTesting(interactionEnabled)
                 } else {
-                    CameraLayerPreview(session: engine.singleSession, gestureCallbacks: callbacks) {
+                    CameraLayerPreview(session: engine.singleSession, gestureCallbacks: callbacks, interactionEnabled: interactionEnabled) {
                         engine.syncCaptureConnectionOrientation()
                     }
                 }

@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.sp
 import com.lanvid.app.LanPeer
 import com.lanvid.app.ReceiverStats
 import com.lanvid.app.SenderStats
+import com.lanvid.app.UllcLiveState
 import kotlin.math.ln
 import kotlin.math.pow
 
@@ -43,8 +44,6 @@ enum class VideoCodecOption(val id: Int, val title: String, val shortLabel: Stri
     ULLC(3, "ULLC v12.2 (Ultra-Low Latency)", "ULLC"),
     H265(2, "HEVC", "HEVC"),
     H264(1, "H.264", "H264"),
-    SRT(1, "SRT", "SRT"),
-    NDI(0, "NDI", "NDI"),
     DCT(0, "LanVid DCT", "DCT")
 }
 
@@ -175,6 +174,7 @@ fun BottomBar(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 6.dp)
+            .absorbHudTouches()
     ) {
         Row(
             Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
@@ -401,10 +401,12 @@ fun ToolPanel(
     simdInfo: String,
     txStats: SenderStats,
     rxStats: ReceiverStats,
+    ullcLiveState: UllcLiveState = UllcLiveState(),
     videoPeers: List<LanPeer>,
     intercomPeers: List<LanPeer>,
     scanning: Boolean,
     onScanLan: () -> Unit,
+    onClose: () -> Unit = {},
     onSelectPeerAndGoLive: ((LanPeer) -> Unit)? = null,
     onToggleExtraVideoDest: (String) -> Unit = {},
     onSelectIntercomPeer: (LanPeer?) -> Unit = {},
@@ -423,6 +425,7 @@ fun ToolPanel(
         modifier = modifier
             .widthIn(max = 560.dp)
             .heightIn(max = 370.dp)
+            .absorbHudTouches()
     ) {
         Column(
             Modifier
@@ -430,6 +433,15 @@ fun ToolPanel(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(tool.title, style = Bm.sans(13.5.sp, FontWeight.SemiBold), color = Studio.text)
+                StudioPill("✕", false) { onClose() }
+            }
+            HorizontalDivider(color = Studio.border)
             when (tool) {
                 HudTool.SOURCE -> {
                     SectionHeader("Режим")
@@ -438,15 +450,41 @@ fun ToolPanel(
                     }
                     if (ui.mode == BroadcastMode.SENDER) {
                         SectionHeader("Камера / Джерело")
-                        Segments(CaptureSource.entries, ui.source, { it.title }) {
-                            onUpdate(ui.copy(source = it))
+                        val srcOptions = if (ui.codec == VideoCodecOption.ULLC) {
+                            listOf(CaptureSource.BACK_CAM, CaptureSource.FRONT_CAM)
+                        } else {
+                            CaptureSource.entries
+                        }
+                        Segments(srcOptions, if (ui.source in srcOptions) ui.source else CaptureSource.BACK_CAM, { it.title }) { nextSrc ->
+                            val safeAudio = if (nextSrc != CaptureSource.SCREEN && ui.audioSource == AudioSourceOption.SYSTEM) {
+                                AudioSourceOption.MIC
+                            } else ui.audioSource
+                            onUpdate(ui.copy(source = nextSrc, audioSource = safeAudio))
                         }
                         SectionHeader("Роздільна здатність")
-                        Segments(ResolutionPreset.entries, ui.resolution, { "${it.label} (${it.width}×${it.height})" }) {
+                        val resOptions = if (ui.codec == VideoCodecOption.ULLC) {
+                            listOf(ResolutionPreset.FHD_1080, ResolutionPreset.HD_720)
+                        } else {
+                            ResolutionPreset.entries
+                        }
+                        Segments(
+                            resOptions,
+                            if (ui.resolution in resOptions) ui.resolution else ResolutionPreset.FHD_1080,
+                            { "${it.label} (${it.width}×${it.height})" }
+                        ) {
                             onUpdate(ui.copy(resolution = it))
                         }
                         SectionHeader("Аудіовхід")
-                        Segments(AudioSourceOption.entries, ui.audioSource, { it.title }) {
+                        val audOptions = if (ui.source == CaptureSource.SCREEN) {
+                            AudioSourceOption.entries
+                        } else {
+                            listOf(AudioSourceOption.MIC, AudioSourceOption.OFF)
+                        }
+                        Segments(
+                            audOptions,
+                            if (ui.audioSource in audOptions) ui.audioSource else AudioSourceOption.MIC,
+                            { it.title }
+                        ) {
                             onUpdate(ui.copy(audioSource = it))
                         }
                     } else {
@@ -465,16 +503,21 @@ fun ToolPanel(
                             VideoCodecOption.ULLC,
                             VideoCodecOption.H265,
                             VideoCodecOption.H264,
-                            VideoCodecOption.SRT,
-                            VideoCodecOption.NDI
+                            VideoCodecOption.DCT
                         ),
-                        if (ui.codec == VideoCodecOption.DCT) VideoCodecOption.NDI else ui.codec,
-                        { it.title }
+                        ui.codec,
+                        { it.shortLabel }
                     ) { chosen ->
                         val nextRes = if (chosen == VideoCodecOption.ULLC && ui.resolution == ResolutionPreset.UHD_4K) {
                             ResolutionPreset.FHD_1080
                         } else ui.resolution
-                        onUpdate(ui.copy(codec = chosen, resolution = nextRes))
+                        val nextSrc = if (chosen == VideoCodecOption.ULLC && ui.source == CaptureSource.SCREEN) {
+                            CaptureSource.BACK_CAM
+                        } else ui.source
+                        val nextAud = if (nextSrc != CaptureSource.SCREEN && ui.audioSource == AudioSourceOption.SYSTEM) {
+                            AudioSourceOption.MIC
+                        } else ui.audioSource
+                        onUpdate(ui.copy(codec = chosen, resolution = nextRes, source = nextSrc, audioSource = nextAud))
                     }
                     if (ui.codec == VideoCodecOption.ULLC) {
                         SectionHeader("Роздільність та частота кадрів ULLC")
@@ -530,7 +573,7 @@ fun ToolPanel(
                         ) { chosenFps ->
                             onProStateChange(proState.copy(fps = chosenFps))
                         }
-                        if (ui.codec != VideoCodecOption.DCT && ui.codec != VideoCodecOption.NDI) {
+                        if (ui.codec != VideoCodecOption.DCT) {
                             Row2("Бітрейт ${ui.codec.shortLabel}", "${ui.bitrateMbps.toInt()} Мбіт/с")
                             ValueSlider(ui.bitrateMbps, 1.0..150.0, log = true) {
                                 onUpdate(ui.copy(bitrateMbps = Math.round(it).toDouble().coerceIn(1.0, 150.0)))
@@ -540,7 +583,7 @@ fun ToolPanel(
                             }
                         }
                         Row2(
-                            if (ui.codec == VideoCodecOption.DCT || ui.codec == VideoCodecOption.NDI) "Якість DCT" else "Цільова якість AIMD",
+                            if (ui.codec == VideoCodecOption.DCT) "Якість DCT" else "Цільова якість AIMD",
                             "Q${ui.quality}"
                         )
                         ValueSlider(ui.quality.toDouble(), 30.0..95.0) {
@@ -569,13 +612,17 @@ fun ToolPanel(
                     }
 
                     if (ui.mode == BroadcastMode.SENDER) {
+                        val isUllc = (ui.codec == VideoCodecOption.ULLC)
                         Row(
                             Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            SectionHeader("Приймачі відео (1..8 одночасно)")
+                            SectionHeader(
+                                if (isUllc) "Студійний ПК (LVSP :5029 + ULLC Zero-Copy)"
+                                else "Приймачі відео (1..8 одночасно)"
+                            )
                             Spacer(Modifier.weight(1f))
-                            if (ui.activeVideoReceiverCount > 1) {
+                            if (!isUllc && ui.activeVideoReceiverCount > 1) {
                                 Chip("${ui.activeVideoReceiverCount} акт.", Studio.green)
                             }
                         }
@@ -584,8 +631,8 @@ fun ToolPanel(
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 videoPeers.forEach { p ->
                                     val key = "${p.ip}:${p.port}"
-                                    val sel = ui.destIp == p.ip && ui.destPort == p.port
-                                    val isExtra = !sel && ui.extraVideoDestinations.contains(key)
+                                    val sel = if (isUllc) ui.destIp == p.ip else (ui.destIp == p.ip && ui.destPort == p.port)
+                                    val isExtra = !isUllc && !sel && ui.extraVideoDestinations.contains(key)
                                     Row(
                                         Modifier
                                             .fillMaxWidth()
@@ -627,7 +674,7 @@ fun ToolPanel(
                                             } else {
                                                 Text("Осн.", style = Bm.sans(11.sp, FontWeight.SemiBold), color = Studio.accent)
                                             }
-                                        } else {
+                                        } else if (!isUllc) {
                                             Box(
                                                 Modifier
                                                     .background(if (isExtra) Studio.green else Studio.surface3, RoundedCornerShape(8.dp))
@@ -646,7 +693,8 @@ fun ToolPanel(
                             }
                         } else {
                             Text(
-                                "Автопошук відео-приймачів активний (mDNS + LAN :5023). Відкрийте OBS або LanVid Studio на ПК.",
+                                if (isUllc) "Камера анонсує себе по mDNS / LVSP :5029. Відкрийте OBS або LanVid Monitor на ПК — підключення відбудеться автоматично."
+                                else "Автопошук відео-приймачів активний (mDNS + LAN :5023). Відкрийте OBS або LanVid Studio на ПК.",
                                 style = Bm.sans(11.5.sp),
                                 color = Studio.text3
                             )
@@ -654,25 +702,31 @@ fun ToolPanel(
 
                         HorizontalDivider(color = Studio.border)
                         TextSetting("IP студії", ui.destIp) { onUpdate(ui.copy(destIp = it, destName = "")) }
-                        TextSetting("UDP порт", ui.destPort.toString(), numeric = true) { v ->
-                            v.toIntOrNull()?.let { p ->
-                                val port = p.coerceIn(1024, 65535)
-                                // Keep the label in sync with the endpoint: reuse a discovered receiver's
-                                // name for this ip:port, otherwise drop the stale one.
-                                val name = videoPeers.firstOrNull { it.ip == ui.destIp && it.port == port }?.name ?: ""
-                                onUpdate(ui.copy(destPort = port, destName = if (port == ui.destPort) ui.destName else name))
+                        if (isUllc) {
+                            Text(
+                                "Порти ULLC (UDP 51220–51235) узгоджуються автоматично; OBS та LanVid Monitor читають спільне D3D11 Zero-Copy кільце без дублювання Wi-Fi трафіку.",
+                                style = Bm.sans(11.sp),
+                                color = Studio.text3
+                            )
+                        } else {
+                            TextSetting("UDP порт", ui.destPort.toString(), numeric = true) { v ->
+                                v.toIntOrNull()?.let { p ->
+                                    val port = p.coerceIn(1024, 65535)
+                                    val name = videoPeers.firstOrNull { it.ip == ui.destIp && it.port == port }?.name ?: ""
+                                    onUpdate(ui.copy(destPort = port, destName = if (port == ui.destPort) ui.destName else name))
+                                }
                             }
-                        }
-                        TextSetting(
-                            "Дод. відео",
-                            ui.extraVideoDestinations.joinToString(", ")
-                        ) { csv ->
-                            val parsed = csv.split(',', ';')
-                                .map { it.trim() }
-                                .filter { it.contains(':') && it != "${ui.destIp.trim()}:${ui.destPort}" }
-                                .distinct()
-                                .take(7)
-                            onUpdate(ui.copy(extraVideoDestinations = parsed))
+                            TextSetting(
+                                "Дод. відео",
+                                ui.extraVideoDestinations.joinToString(", ")
+                            ) { csv ->
+                                val parsed = csv.split(',', ';')
+                                    .map { it.trim() }
+                                    .filter { it.contains(':') && it != "${ui.destIp.trim()}:${ui.destPort}" }
+                                    .distinct()
+                                    .take(7)
+                                onUpdate(ui.copy(extraVideoDestinations = parsed))
+                            }
                         }
 
                         HorizontalDivider(color = Studio.border)
@@ -752,96 +806,113 @@ fun ToolPanel(
                 }
 
                 HudTool.AUDIO -> {
-                    SectionHeader("Інтерком V2 — Шумодав і профіль мови")
-                    Row2(
-                        "Спектральний шумодав (STFT NR)",
-                        if (proState.nrEnabled) "${(proState.nrIntensity * 100).toInt()}%" +
-                            (if (proState.icNrReductionDb > 0.2f) " · -%.1f dB".format(proState.icNrReductionDb) else "")
-                        else "Вимк."
-                    ) {
-                        StudioPill(if (proState.nrEnabled) "Увімк" else "Вимк", proState.nrEnabled) {
-                            onProStateChange(proState.copy(nrEnabled = !proState.nrEnabled))
+                    if (ui.mode == BroadcastMode.SENDER) {
+                        SectionHeader("Мікрофон камери (ефірний звук)")
+                        val audOpts = if (ui.source == CaptureSource.SCREEN) {
+                            AudioSourceOption.entries
+                        } else {
+                            listOf(AudioSourceOption.MIC, AudioSourceOption.OFF)
                         }
-                    }
-                    ValueSlider(proState.nrIntensity.toDouble(), 0.0..1.0) { v ->
-                        val f = v.toFloat().coerceIn(0f, 1f)
-                        onProStateChange(proState.copy(nrIntensity = f, nrEnabled = f > 0.01f))
-                    }
-                    PresetRow(listOf(0, 30, 55, 85), if (proState.nrEnabled) (proState.nrIntensity * 100).toInt() else 0, {
-                        when (it) {
-                            0 -> "Вимк"
-                            30 -> "М'який 30%"
-                            55 -> "Студія 55%"
-                            else -> "Сильний 85%"
+                        Segments(
+                            audOpts,
+                            if (ui.audioSource in audOpts) ui.audioSource else AudioSourceOption.MIC,
+                            { it.title }
+                        ) {
+                            onUpdate(ui.copy(audioSource = it))
                         }
-                    }) { pct ->
-                        onProStateChange(proState.copy(nrEnabled = pct > 0, nrIntensity = pct / 100f))
-                    }
-                    Row2("Підсилення мікрофона інтеркому", "${(proState.micGain * 100).toInt()}%") {
-                        StudioPill("100%", false) { onProStateChange(proState.copy(micGain = 1.0f)) }
-                    }
-                    ValueSlider(proState.micGain.toDouble(), 0.0..2.0) {
-                        onProStateChange(proState.copy(micGain = it.toFloat().coerceIn(0f, 2f)))
-                    }
-                    Row2("Гучність режисера (IFB)", "${(proState.ifbGain * 100).toInt()}%") {
-                        StudioPill("100%", false) { onProStateChange(proState.copy(ifbGain = 1.0f)) }
-                    }
-                    ValueSlider(proState.ifbGain.toDouble(), 0.0..2.0) {
-                        onProStateChange(proState.copy(ifbGain = it.toFloat().coerceIn(0f, 2f)))
-                    }
-                    Row2("Бітрейт Opus / Кадр", "${proState.icBitrateKbps}k · ${proState.icFrameMs} мс")
-                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(12, 16, 24).forEach { br ->
-                            StudioPill("${br}k", proState.icBitrateKbps == br) {
-                                onProStateChange(proState.copy(icBitrateKbps = br))
+                        HorizontalDivider(color = Studio.border)
+                        SectionHeader("Інтерком V2 — Шумодав і профіль мови")
+                        Row2(
+                            "Спектральний шумодав (STFT NR)",
+                            if (proState.nrEnabled) "${(proState.nrIntensity * 100).toInt()}%" +
+                                (if (proState.icNrReductionDb > 0.2f) " · -%.1f dB".format(proState.icNrReductionDb) else "")
+                            else "Вимк."
+                        ) {
+                            StudioPill(if (proState.nrEnabled) "Увімк" else "Вимк", proState.nrEnabled) {
+                                val nextEn = !proState.nrEnabled
+                                val nextInt = if (nextEn && proState.nrIntensity < 0.05f) 0.35f else proState.nrIntensity
+                                onProStateChange(proState.copy(nrEnabled = nextEn, nrIntensity = nextInt))
                             }
                         }
-                        Spacer(Modifier.width(4.dp))
-                        listOf(20, 10).forEach { fm ->
-                            StudioPill(if (fm == 20) "20 мс FEC" else "10 мс", proState.icFrameMs == fm) {
-                                onProStateChange(proState.copy(icFrameMs = fm))
-                            }
+                        ValueSlider(proState.nrIntensity.toDouble(), 0.0..1.0) { v ->
+                            val f = v.toFloat().coerceIn(0f, 1f)
+                            onProStateChange(proState.copy(nrIntensity = f, nrEnabled = f > 0.01f))
                         }
-                    }
-                    SwitchRow("Підсилення чіткості (160 Гц + 2.8 кГц)", proState.speechClarity) {
-                        onProStateChange(proState.copy(speechClarity = it))
-                    }
-                    SwitchRow("Захист втрат (Opus In-Band FEC)", proState.icInbandFec) {
-                        onProStateChange(proState.copy(icInbandFec = it))
-                    }
-                    SwitchRow("Тиша 0 кбіт/с у паузах (DTX)", proState.icDtx) {
-                        onProStateChange(proState.copy(icDtx = it))
-                    }
-                    SwitchRow("Wi-Fi 1+1 захист дублюванням", proState.icWifiRedundancy) {
-                        onProStateChange(proState.copy(icWifiRedundancy = it))
-                    }
-                    SwitchRow("Гучномовець (без гарнітури)", proState.icSpeakerOut) {
-                        onProStateChange(proState.copy(icSpeakerOut = it))
-                    }
-                    if (proState.intercomActive) {
+                        PresetRow(listOf(0, 30, 55, 85), if (proState.nrEnabled) (proState.nrIntensity * 100).toInt() else 0, {
+                            when (it) {
+                                0 -> "Вимк"
+                                30 -> "М'який 30%"
+                                55 -> "Студія 55%"
+                                else -> "Сильний 85%"
+                            }
+                        }) { pct ->
+                            onProStateChange(proState.copy(nrEnabled = pct > 0, nrIntensity = pct / 100f))
+                        }
+                        Row2("Підсилення мікрофона інтеркому", "${(proState.micGain * 100).toInt()}%") {
+                            StudioPill("100%", false) { onProStateChange(proState.copy(micGain = 1.0f)) }
+                        }
+                        ValueSlider(proState.micGain.toDouble(), 0.0..2.0) {
+                            onProStateChange(proState.copy(micGain = it.toFloat().coerceIn(0f, 2f)))
+                        }
+                        Row2("Гучність режисера (IFB)", "${(proState.ifbGain * 100).toInt()}%") {
+                            StudioPill("100%", false) { onProStateChange(proState.copy(ifbGain = 1.0f)) }
+                        }
+                        ValueSlider(proState.ifbGain.toDouble(), 0.0..2.0) {
+                            onProStateChange(proState.copy(ifbGain = it.toFloat().coerceIn(0f, 2f)))
+                        }
+                        Row2("Бітрейт Opus / Кадр", "${proState.icBitrateKbps}k · ${proState.icFrameMs} мс")
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Chip("↑%.0f ↓%.0f кбіт/с".format(proState.icTxKbps, proState.icRxKbps), Studio.accent)
-                            Chip("FEC ${proState.icFecRecovered} · PLC ${proState.icPlcConcealed}", Studio.green)
-                            if (proState.nrEnabled) {
-                                Chip("NR -%.1f dB".format(proState.icNrReductionDb), Studio.violet)
+                            listOf(12, 16, 24).forEach { br ->
+                                StudioPill("${br}k", proState.icBitrateKbps == br) {
+                                    onProStateChange(proState.copy(icBitrateKbps = br))
+                                }
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            listOf(20, 10).forEach { fm ->
+                                StudioPill(if (fm == 20) "20 мс FEC" else "10 мс", proState.icFrameMs == fm) {
+                                    onProStateChange(proState.copy(icFrameMs = fm))
+                                }
                             }
                         }
-                    }
-
-                    HorizontalDivider(color = Studio.border)
-                    SectionHeader("Програмне аудіо та буфер")
-                    Row2("Гучність моніторингу", "${(ui.volume * 100).toInt()}%") {
-                        StudioPill("100%", false) { onVolumeChange(1.0f) }
-                    }
-                    ValueSlider(ui.volume.toDouble(), 0.0..1.5) {
-                        onVolumeChange(it.toFloat().coerceIn(0f, 1.5f))
-                    }
-                    Row2("Затримка буфера", "${ui.audioLatencyMs} мс")
-                    ValueSlider(ui.audioLatencyMs.toDouble(), 2.0..2000.0, log = true) {
-                        onAudioLatencyChange(Math.round(it).toInt().coerceIn(2, 2000))
-                    }
-                    PresetRow(listOf(4, 12, 28, 50, 200), ui.audioLatencyMs, { "$it мс" }) {
-                        onAudioLatencyChange(it)
+                        SwitchRow("Підсилення чіткості (160 Гц + 2.8 кГц)", proState.speechClarity) {
+                            onProStateChange(proState.copy(speechClarity = it))
+                        }
+                        SwitchRow("Захист втрат (Opus In-Band FEC)", proState.icInbandFec) {
+                            onProStateChange(proState.copy(icInbandFec = it))
+                        }
+                        SwitchRow("Тиша 0 кбіт/с у паузах (DTX)", proState.icDtx) {
+                            onProStateChange(proState.copy(icDtx = it))
+                        }
+                        SwitchRow("Wi-Fi 1+1 захист дублюванням", proState.icWifiRedundancy) {
+                            onProStateChange(proState.copy(icWifiRedundancy = it))
+                        }
+                        SwitchRow("Гучномовець (без гарнітури)", proState.icSpeakerOut) {
+                            onProStateChange(proState.copy(icSpeakerOut = it))
+                        }
+                        if (proState.intercomActive) {
+                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Chip("↑%.0f ↓%.0f кбіт/с".format(proState.icTxKbps, proState.icRxKbps), Studio.accent)
+                                Chip("FEC ${proState.icFecRecovered} · PLC ${proState.icPlcConcealed}", Studio.green)
+                                if (proState.nrEnabled) {
+                                    Chip("NR -%.1f dB".format(proState.icNrReductionDb), Studio.violet)
+                                }
+                            }
+                        }
+                    } else {
+                        SectionHeader("Програмне аудіо та буфер (Приймач RX)")
+                        Row2("Гучність моніторингу", "${(ui.volume * 100).toInt()}%") {
+                            StudioPill("100%", false) { onVolumeChange(1.0f) }
+                        }
+                        ValueSlider(ui.volume.toDouble(), 0.0..1.5) {
+                            onVolumeChange(it.toFloat().coerceIn(0f, 1.5f))
+                        }
+                        Row2("Затримка буфера", "${ui.audioLatencyMs} мс")
+                        ValueSlider(ui.audioLatencyMs.toDouble(), 2.0..2000.0, log = true) {
+                            onAudioLatencyChange(Math.round(it).toInt().coerceIn(2, 2000))
+                        }
+                        PresetRow(listOf(4, 12, 28, 50, 200), ui.audioLatencyMs, { "$it мс" }) {
+                            onAudioLatencyChange(it)
+                        }
                     }
                 }
 
@@ -853,7 +924,23 @@ fun ToolPanel(
                     SwitchRow("Телеметрія трафіку", ui.showTraffic) { onUpdate(ui.copy(showTraffic = it)) }
                     HorizontalDivider(color = Studio.border)
                     SectionHeader("Жива телеметрія")
-                    if (ui.mode == BroadcastMode.SENDER) {
+                    if (ui.mode == BroadcastMode.SENDER && ui.codec == VideoCodecOption.ULLC) {
+                        val dispW = if (ullcLiveState.running && ullcLiveState.width > 0) ullcLiveState.width else if (ui.resolution == ResolutionPreset.HD_720) 1280 else 1920
+                        val dispH = if (ullcLiveState.running && ullcLiveState.height > 0) ullcLiveState.height else if (ui.resolution == ResolutionPreset.HD_720) 720 else 1080
+                        val dispFps = if (ullcLiveState.running && ullcLiveState.fps > 0) ullcLiveState.fps.toDouble() else (proState.fps.toDoubleOrNull() ?: 60.0)
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Chip("${dispW}×${dispH}", Studio.text)
+                            Chip("%.0f fps".format(dispFps), if (ullcLiveState.running) Studio.green else Studio.text2)
+                            Chip(
+                                if (ullcLiveState.running) "GPU %.1f мс".format(ullcLiveState.encMs) else "Standby :5029",
+                                Studio.violet
+                            )
+                            if (ullcLiveState.running && ullcLiveState.rttMs > 0.05) {
+                                Chip("RTT %.1f мс".format(ullcLiveState.rttMs), Studio.accent)
+                            }
+                            Chip("Слоти ${ullcLiveState.cleanSlots}/5", if (ullcLiveState.cleanSlots >= 3) Studio.green else Studio.text2)
+                        }
+                    } else if (ui.mode == BroadcastMode.SENDER) {
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Chip("${txStats.width}×${txStats.height}", Studio.text)
                             Chip("%.1f fps".format(txStats.fps), Studio.green)

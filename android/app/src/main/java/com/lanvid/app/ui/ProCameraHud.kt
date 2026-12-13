@@ -174,7 +174,8 @@ fun ProSubTopBar(
     Row(
         modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 4.dp),
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .absorbHudTouches(),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -251,6 +252,8 @@ fun ProManualDeckDrawer(
     onStabilizationSelected: (StabilizationLevel) -> Unit,
     onExposureEvChange: (Float) -> Unit,
     onZoomRatioChange: (Float) -> Unit,
+    onResetAuto: () -> Unit = {},
+    onClose: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -260,7 +263,8 @@ fun ProManualDeckDrawer(
         modifier = modifier
             .padding(horizontal = 10.dp, vertical = 6.dp)
             .widthIn(max = 350.dp)
-            .heightIn(max = 390.dp),
+            .heightIn(max = 390.dp)
+            .absorbHudTouches(),
     ) {
         Column(
             Modifier.padding(14.dp).verticalScroll(rememberScrollState()),
@@ -268,7 +272,11 @@ fun ProManualDeckDrawer(
         ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("Камера і стабілізація", color = Studio.text, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
-                Chip("HW: ${state.activeStabilization.title}", if (state.activeStabilization == StabilizationLevel.OFF) Studio.text3 else Studio.green)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Chip("HW: ${state.activeStabilization.title}", if (state.activeStabilization == StabilizationLevel.OFF) Studio.text3 else Studio.green)
+                    StudioPill("Авто все", false) { onResetAuto() }
+                    StudioPill("✕", false) { onClose() }
+                }
             }
 
             // 5-Level Image Stabilization Selector
@@ -333,40 +341,62 @@ fun ProManualDeckDrawer(
             )
 
             // Shutter & ISO
-            Text(
-                if (state.shutterAngleMode) "Затвор: ${state.shutterAngleDeg}°"
-                else "Затвор: 1/${state.shutterSpeedDenom}s",
-                color = Studio.text2, fontSize = 11.5.sp,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (!state.shutterLocked && !state.isoLocked) "Затвор та ISO: Авто (AE)"
+                    else if (state.shutterAngleMode) "Затвор: ${state.shutterAngleDeg}° · ISO ${state.iso}"
+                    else "Затвор: 1/${state.shutterSpeedDenom}s · ISO ${state.iso}",
+                    color = Studio.text2, fontSize = 11.5.sp,
+                )
+                StudioPill("Авто AE", !state.shutterLocked && !state.isoLocked) {
+                    onStateChange(state.copy(shutterLocked = false, isoLocked = false, aeAfLocked = false))
+                }
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf(45, 90, 180, 360).forEach { ang ->
                     StudioPill("${ang}°", state.shutterAngleDeg == ang && state.shutterLocked) {
-                        onStateChange(state.copy(shutterAngleMode = true, shutterAngleDeg = ang, shutterLocked = true))
+                        onStateChange(state.copy(shutterAngleMode = true, shutterAngleDeg = ang, shutterLocked = true, aeAfLocked = false))
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("ISO ${state.iso}", style = Bm.mono(11.5.sp), color = Studio.text)
-                Text("WB ${state.wbKelvin}K", style = Bm.mono(11.5.sp), color = Studio.text2)
-            }
             Slider(
                 value = state.iso.toFloat(),
-                onValueChange = { onStateChange(state.copy(iso = it.toInt())) },
+                onValueChange = { onStateChange(state.copy(iso = it.toInt(), isoLocked = true, aeAfLocked = false)) },
                 valueRange = 50f..6400f,
                 colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Studio.accent, inactiveTrackColor = Studio.surface3),
             )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (state.wbLocked) "Баланс білого: ${state.wbKelvin}K" else "Баланс білого: Авто (AWB)",
+                    style = Bm.mono(11.5.sp),
+                    color = Studio.text2
+                )
+                StudioPill("Авто WB", !state.wbLocked) {
+                    onStateChange(state.copy(wbLocked = false))
+                }
+            }
             Slider(
                 value = state.wbKelvin.toFloat(),
-                onValueChange = { onStateChange(state.copy(wbKelvin = it.toInt())) },
+                onValueChange = { onStateChange(state.copy(wbKelvin = it.toInt(), wbLocked = true)) },
                 valueRange = 2500f..10000f,
                 colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Studio.amber, inactiveTrackColor = Studio.surface3),
             )
 
             // Manual Focus + Rack A <-> B
-            Text("Фокус: ${(state.focusDist * 100).toInt()}% (Rack A↔B)", color = Studio.text2, fontSize = 11.5.sp)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (state.focusLocked) "Фокус MF: ${(state.focusDist * 100).toInt()}% (Rack A↔B)"
+                    else "Фокус: Безперервний Авто (AF)",
+                    color = Studio.text2,
+                    fontSize = 11.5.sp
+                )
+                StudioPill("Авто AF", !state.focusLocked) {
+                    onStateChange(state.copy(focusLocked = false, aeAfLocked = false))
+                }
+            }
             Slider(
                 value = state.focusDist,
-                onValueChange = { onStateChange(state.copy(focusDist = it)) },
+                onValueChange = { onStateChange(state.copy(focusDist = it, focusLocked = true, aeAfLocked = false)) },
                 valueRange = 0f..1f,
                 colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Studio.accent, inactiveTrackColor = Studio.surface3),
             )
@@ -375,9 +405,8 @@ fun ProManualDeckDrawer(
                 StudioPill("Set B", false) { onStateChange(state.copy(focusPointB = state.focusDist)) }
                 StudioPill("A ↔ B", false) {
                     val target = if (kotlin.math.abs(state.focusDist - state.focusPointA) < 0.05f) state.focusPointB else state.focusPointA
-                    onStateChange(state.copy(focusDist = target))
+                    onStateChange(state.copy(focusDist = target, focusLocked = true, aeAfLocked = false))
                 }
-                StudioPill("Пікінг", state.focusPeaking) { onStateChange(state.copy(focusPeaking = !state.focusPeaking)) }
             }
         }
     }
@@ -390,6 +419,7 @@ fun ProManualDeckDrawer(
 fun ProEncoderDrawer(
     state: ProCameraState,
     onStateChange: (ProCameraState) -> Unit,
+    onClose: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -399,13 +429,17 @@ fun ProEncoderDrawer(
         modifier = modifier
             .padding(horizontal = 10.dp, vertical = 6.dp)
             .widthIn(max = 340.dp)
-            .heightIn(max = 370.dp),
+            .heightIn(max = 370.dp)
+            .absorbHudTouches(),
     ) {
         Column(
             Modifier.padding(14.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            Text("Якість і передача", color = Studio.text, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Якість і передача", color = Studio.text, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+                StudioPill("✕", false) { onClose() }
+            }
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 val resOpts = if (state.codec == "ULLC") listOf("1080p", "720p") else listOf("720p", "1080p", "4K UHD")
                 resOpts.forEach { r ->
@@ -426,8 +460,8 @@ fun ProEncoderDrawer(
                 }
             }
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("ULLC", "HEVC", "H.264", "SRT", "NDI").forEach { c ->
-                    StudioPill(if (c == "ULLC") "ULLC" else c, state.codec == c) {
+                listOf("ULLC", "HEVC", "H.264", "DCT").forEach { c ->
+                    StudioPill(c, state.codec == c) {
                         val safeRes = if (c == "ULLC" && state.resolution == "4K UHD") "1080p" else state.resolution
                         onStateChange(state.copy(codec = c, resolution = safeRes))
                     }
@@ -471,50 +505,44 @@ fun ProEncoderDrawer(
                 }
             }
             HorizontalDivider(color = Studio.border)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("Затримка буфера (Playout)", color = Studio.text2, fontSize = 12.sp)
-                Text("${state.syncedDelayMs} мс", style = Bm.mono(12.sp), color = Studio.accent)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                StudioPill("Статична", state.syncedFixedDelay) {
-                    onStateChange(state.copy(syncedFixedDelay = true))
+            if (state.codec == "ULLC") {
+                Text(
+                    "Буфер ULLC: Zero-Copy (< 2 кадрів, вирівнювання камер 0..4 к. налаштовується в OBS Studio).",
+                    color = Studio.text3,
+                    fontSize = 11.sp
+                )
+            } else {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Затримка буфера (Playout)", color = Studio.text2, fontSize = 12.sp)
+                    Text("${state.syncedDelayMs} мс", style = Bm.mono(12.sp), color = Studio.accent)
                 }
-                StudioPill("Авто Wi-Fi", !state.syncedFixedDelay) {
-                    onStateChange(state.copy(syncedFixedDelay = false))
-                }
-            }
-            Slider(
-                value = state.syncedDelayMs.toFloat().coerceIn(10f, 500f),
-                onValueChange = { raw ->
-                    val snapped = ((raw / 5f).toInt() * 5).coerceIn(5, 500)
-                    onStateChange(state.copy(syncedDelayMs = snapped))
-                },
-                valueRange = 10f..500f,
-                colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Studio.accent, inactiveTrackColor = Studio.surface3),
-            )
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf(16, 33, 50, 100, 150, 250).forEach { ms ->
-                    StudioPill("${ms} мс", state.syncedDelayMs == ms && state.syncedFixedDelay) {
-                        onStateChange(state.copy(syncedDelayMs = ms, syncedFixedDelay = true))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    StudioPill("Статична", state.syncedFixedDelay) {
+                        onStateChange(state.copy(syncedFixedDelay = true))
+                    }
+                    StudioPill("Авто Wi-Fi", !state.syncedFixedDelay) {
+                        onStateChange(state.copy(syncedFixedDelay = false))
                     }
                 }
-            }
-            HorizontalDivider(color = Studio.border)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("Rec.709", "Flat", "Log").forEach { p ->
-                    StudioPill(p, state.colorProfile == p) { onStateChange(state.copy(colorProfile = p)) }
-                }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                Text("10-bit Color / LUT", color = Studio.text2, fontSize = 12.sp)
-                Switch(
-                    checked = state.lutEnabled,
-                    onCheckedChange = { onStateChange(state.copy(lutEnabled = it)) },
-                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = Studio.accent)
+                Slider(
+                    value = state.syncedDelayMs.toFloat().coerceIn(10f, 500f),
+                    onValueChange = { raw ->
+                        val snapped = ((raw / 5f).toInt() * 5).coerceIn(5, 500)
+                        onStateChange(state.copy(syncedDelayMs = snapped, syncedFixedDelay = true))
+                    },
+                    valueRange = 10f..500f,
+                    colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Studio.accent, inactiveTrackColor = Studio.surface3),
                 )
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(16, 33, 50, 100, 150, 250).forEach { ms ->
+                        StudioPill("${ms} мс", state.syncedDelayMs == ms && state.syncedFixedDelay) {
+                            onStateChange(state.copy(syncedDelayMs = ms, syncedFixedDelay = true))
+                        }
+                    }
+                }
             }
         }
     }
@@ -524,7 +552,7 @@ fun ProEncoderDrawer(
  * Gate M5.2 Minimalist Rounded ULLC Viewfinder Status Pill (tap to expand diagnostics card).
  */
 @Composable
-    fun UllcMinimalStatusPill(
+fun UllcMinimalStatusPill(
     ullc: UllcLiveState,
     tally: TallyStatus,
     resolutionLabel: String,
@@ -532,9 +560,10 @@ fun ProEncoderDrawer(
     configuredMbps: Int,
     tempC: Int,
     onSwitchToHevc: () -> Unit,
+    expanded: Boolean = false,
+    onExpandedChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    var expanded by remember { mutableStateOf(false) }
 
     val (pillBg, pillFg, pillBorder, tallyWord) = when {
         !ullc.running -> Quad(Studio.surface2, Studio.text2, Studio.borderStrong, "READY")
@@ -559,7 +588,7 @@ fun ProEncoderDrawer(
     val severe = ullc.thermalStatus >= 3
 
     Column(
-        modifier = modifier,
+        modifier = modifier.absorbHudTouches(),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
@@ -567,7 +596,7 @@ fun ProEncoderDrawer(
             color = Studio.hudBar,
             shape = RoundedCornerShape(999.dp),
             border = BorderStroke(0.85.dp, if (severe) Studio.amber else Studio.borderStrong),
-            modifier = Modifier.clickableNoRipple { expanded = !expanded }
+            modifier = Modifier.clickableNoRipple { onExpandedChange(!expanded) }
         ) {
             Row(
                 Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -679,7 +708,7 @@ fun ProIntercomStrip(
     val currentOnIntercomChanged by rememberUpdatedState(onIntercomChanged)
 
     Column(
-        modifier.fillMaxWidth(),
+        modifier.fillMaxWidth().absorbHudTouches(),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
@@ -914,17 +943,18 @@ fun ProIntercomStrip(
 fun CameraNumberBadge(
     state: ProCameraState,
     onOpenNetwork: () -> Unit,
+    showTooltip: Boolean = false,
+    onTooltipChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    var showTooltip by remember { mutableStateOf(false) }
     val dotColor = when (state.tally) {
         TallyStatus.PROGRAM -> Studio.red
         TallyStatus.PREVIEW -> Studio.green
         TallyStatus.STANDBY -> Studio.accent
     }
-    Column(modifier = modifier, horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(modifier = modifier.absorbHudTouches(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Surface(
-            onClick = { showTooltip = !showTooltip },
+            onClick = { onTooltipChange(!showTooltip) },
             color = Studio.hudBar,
             shape = RoundedCornerShape(10.dp),
             border = BorderStroke(1.dp, if (state.tally == TallyStatus.STANDBY) Studio.borderStrong else dotColor),
@@ -964,7 +994,7 @@ fun CameraNumberBadge(
                     }
                     Text(msg, color = Studio.text2, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
                     StudioPill("Мережа", false) {
-                        showTooltip = false
+                        onTooltipChange(false)
                         onOpenNetwork()
                     }
                 }

@@ -84,6 +84,8 @@ struct CameraSettingsView: View {
                                 title: { $0.title },
                                 compact: true
                             )
+                            .disabled(engine.codec == .ullc)
+                            .opacity(engine.codec == .ullc ? 0.45 : 1.0)
                             HStack {
                                 Text(engine.codec == .ullc
                                      ? tr("ULLC v12.2: оптичний Sensor-Shift OIS активний, програмний буфер EIS = 0 мс",
@@ -148,7 +150,8 @@ struct CameraSettingsView: View {
                                 }
                             }
                             Divider().overlay(s.border)
-                            // Multi-Target Extra Video Receivers
+                            // Multi-Target Extra Video Receivers (legacy LVSP only; ULLC is point-to-point unicast)
+                            if engine.codec != .ullc {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(tr("Додаткові приймачі відео (Fan-Out)", "Additional Video Receivers (Fan-Out)"))
                                     .font(.system(size: 12.5, weight: .medium))
@@ -196,6 +199,7 @@ struct CameraSettingsView: View {
                                     .background(RoundedRectangle(cornerRadius: 6).fill(s.primaryBg))
                                     .buttonStyle(.plain)
                                 }
+                            }
                             }
                             Divider().overlay(s.border)
                             // Independent Intercom Receiver
@@ -338,7 +342,7 @@ struct CameraSettingsView: View {
                             Divider().overlay(s.border)
                             Toggle(tr("Зебра пересвітів", "Exposure Zebra"), isOn: $engine.zebra).tint(s.accent)
                             Divider().overlay(s.border)
-                            Toggle(tr("Гістограма та VU-метри", "Histogram & VU Meters"), isOn: $engine.showHistogram).tint(s.accent)
+                            Toggle(tr("Мікшер інтеркому та VU-метри", "Intercom Mixer & VU Meters"), isOn: $engine.showHistogram).tint(s.accent)
                         }
                         .font(.system(size: 13))
                         .foregroundColor(s.text)
@@ -431,7 +435,8 @@ struct CameraSettingsView: View {
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 5)
                                         .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(s.surface2))
-                                    Text(String(format: "ISO@10мс = %.0f / max %.0f%@",
+                                    Text(String(format: "ISO@10%@ = %.0f / max %.0f%@",
+                                                tr("мс", "ms"),
                                                 ullcLab.liveIsoAt10ms,
                                                 ullcLab.liveMaxIso,
                                                 isoOk ? "" : " (!)" ))
@@ -512,12 +517,15 @@ struct CameraSettingsView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(tr("Готово", "Done")) { dismiss() }
                         .foregroundColor(s.accent)
+                        .disabled(ullcLab.isCapturing || ullcLab.isReplaying)
                 }
             }
         }
+        .interactiveDismissDisabled(ullcLab.isCapturing || ullcLab.isReplaying)
         .preferredColorScheme(engine.themeMode == .dark ? .dark : .light)
         .onDisappear {
             engine.reconnectIfEndpointChanged()
+            engine.sendLocalConfigSyncToStudio()
         }
     }
 

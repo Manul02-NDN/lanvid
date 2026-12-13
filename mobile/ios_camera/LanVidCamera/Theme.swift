@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// LanVid Studio neutral design system — faithful 1:1 port of the desktop/web palette
 /// (macOS Tahoe / ChatGPT & Gemini studio aesthetic: neutral charcoal surfaces, crisp hairlines,
@@ -175,6 +176,7 @@ struct StudioSegmentedControl<Item: Identifiable & Hashable>: View {
                             .shadow(color: active ? Color.black.opacity(s.isDark ? 0.30 : 0.08) : .clear, radius: 2, y: 1)
                     )
                 }
+                .contentShape(Rectangle())
                 .buttonStyle(.plain)
             }
         }
@@ -316,7 +318,41 @@ struct StudioIconButton: View {
                         .stroke(active ? s.accent.opacity(0.45) : (bordered ? s.borderStrong : s.border), lineWidth: 0.75)
                 )
         }
+        .contentShape(Rectangle())
         .buttonStyle(.plain)
+    }
+}
+
+/// UIKit touch-absorbing background shield so taps, pans, and pinches on HUD cards/headers/bars
+/// never fall through `_UIHostingView` into `CameraLayerPreview` (`PreviewContainerView`) underneath.
+struct HudTouchShieldView: UIViewRepresentable {
+    final class ShieldView: UIView {
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            isUserInteractionEnabled = true
+            isMultipleTouchEnabled = true
+            let tap = UITapGestureRecognizer(target: self, action: #selector(absorb))
+            tap.cancelsTouchesInView = false
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(absorb))
+            pan.cancelsTouchesInView = false
+            let pinch = UIPinchGestureRecognizer(target: self, action: #selector(absorb))
+            pinch.cancelsTouchesInView = false
+            addGestureRecognizer(tap)
+            addGestureRecognizer(pan)
+            addGestureRecognizer(pinch)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        @objc private func absorb() {}
+    }
+
+    func makeUIView(context: Context) -> ShieldView { ShieldView() }
+    func updateUIView(_ uiView: ShieldView, context: Context) {}
+}
+
+extension View {
+    func shieldViewfinderTouches() -> some View {
+        background(HudTouchShieldView())
     }
 }
 
@@ -334,6 +370,7 @@ struct StudioCard<Content: View>: View {
             .background(
                 RoundedRectangle(cornerRadius: StudioPalette.rLg, style: .continuous)
                     .fill(translucent ? s.hudSurface : s.surface)
+                    .background(HudTouchShieldView())
             )
             .overlay(
                 RoundedRectangle(cornerRadius: StudioPalette.rLg, style: .continuous)

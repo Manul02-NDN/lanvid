@@ -332,6 +332,8 @@ fun BroadcastScreen(
     var selectedTool by remember { mutableStateOf<HudTool?>(null) }
     var showManualDeck by remember { mutableStateOf(false) }
     var showEncoderDrawer by remember { mutableStateOf(false) }
+    var ullcCardExpanded by remember { mutableStateOf(false) }
+    var badgeTooltipOpen by remember { mutableStateOf(false) }
     var hudHidden by remember { mutableStateOf(false) }
     var touchLocked by remember { mutableStateOf(false) }
 
@@ -869,8 +871,7 @@ fun BroadcastScreen(
                                     VideoCodecOption.ULLC -> "ULLC"
                                     VideoCodecOption.H265 -> "HEVC"
                                     VideoCodecOption.H264 -> "H.264"
-                                    VideoCodecOption.SRT -> "SRT"
-                                    VideoCodecOption.NDI, VideoCodecOption.DCT -> "NDI"
+                                    VideoCodecOption.DCT -> "DCT"
                                 },
                                 bitrateMbps = targetBitrateMbps.toFloat(),
                                 fps = targetFps.toString(),
@@ -1836,6 +1837,149 @@ fun BroadcastScreen(
             }
         }
 
+        val anyOverlayOpen = showManualDeck || showEncoderDrawer || selectedTool != null || ullcCardExpanded || badgeTooltipOpen
+        val viewfinderTouchEnabled = ui.mode == BroadcastMode.SENDER &&
+            ui.source != CaptureSource.SCREEN &&
+            !touchLocked &&
+            !anyOverlayOpen
+
+        // 1.5. Persistent Interactive Camera Viewfinder Touch Layer (active BOTH with HUD visible AND when HUD is hidden,
+        //      and strictly disabled whenever Touch Lock or ANY settings/drawer/popover window is open!).
+        Box(
+            Modifier
+                .fillMaxSize()
+                .pointerInput(viewfinderTouchEnabled) {
+                    if (!viewfinderTouchEnabled) return@pointerInput
+                    detectTapGestures(
+                        onTap = { offset ->
+                            val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
+                            val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
+                            reticleNorm = Offset(nx, ny)
+                            proState = proState.copy(aeAfLocked = false, exposureEv = 0f, focusLocked = false)
+                            cameraStreamer.focusAndMeterAt(nx, ny, lockAfter = false)
+                            postTouchToast("Фокус і експозиція")
+                        },
+                        onDoubleTap = {
+                            reticleNorm = Offset(0.5f, 0.5f)
+                            proState = proState.copy(
+                                aeAfLocked = false,
+                                exposureEv = 0f,
+                                focusLocked = false,
+                                isoLocked = false,
+                                shutterLocked = false,
+                                wbLocked = false
+                            )
+                            cameraStreamer.resetAutoFocusAndExposure()
+                            cameraStreamer.applyManualControls(
+                                manualExposure = false,
+                                iso = proState.iso,
+                                shutterAngleDeg = proState.shutterAngleDeg,
+                                fps = proState.fps.toIntOrNull() ?: 60,
+                                manualWb = false,
+                                wbKelvin = proState.wbKelvin,
+                                manualFocus = false,
+                                focusNormalized = 0.5f
+                            )
+                            postTouchToast("AF / AE Авто · 0.0 EV")
+                        },
+                        onLongPress = { offset ->
+                            val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
+                            val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
+                            reticleNorm = Offset(nx, ny)
+                            proState = proState.copy(aeAfLocked = true)
+                            cameraStreamer.focusAndMeterAt(nx, ny, lockAfter = true)
+                            postTouchToast("AE / AF заблоковано")
+                        }
+                    )
+                }
+                .pointerInput(viewfinderTouchEnabled) {
+                    if (!viewfinderTouchEnabled) return@pointerInput
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = true)
+                        var axis = 0 // 0=none, 1=vertical EV, 2=horizontal MF
+                        var accumX = 0f
+                        var accumY = 0f
+                        var startEv = proState.exposureEv
+                        var startFocus = proState.focusDist
+                        do {
+                            val event = awaitPointerEvent()
+                            if (event.changes.any { it.isConsumed }) break
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.size >= 2) {
+                                val zoomDelta = event.calculateZoom()
+                                if (abs(zoomDelta - 1f) > 0.005f) {
+                                    val minZ = if (ui.source == CaptureSource.BACK_CAM) minOf(0.5f, cameraStreamer.minZoomRatio) else 1.0f
+                                    val nextZ = (proState.zoomRatio * zoomDelta).coerceIn(minZ, cameraStreamer.maxZoomRatio)
+                                    val reopen = (ui.source == CaptureSource.BACK_CAM) && cameraStreamer.needsSessionReopenForZoom(nextZ)
+                                    proState = proState.copy(
+                                        zoomRatio = nextZ,
+                                        lens = when {
+                                            ui.source == CaptureSource.FRONT_CAM -> "Front"
+                                            nextZ < 0.85f -> "0.5x"
+                                            nextZ >= 4.2f -> "5x"
+                                            nextZ >= 1.85f -> "2x"
+                                            else -> "1x"
+                                        }
+                                    )
+                                    cameraStreamer.setZoomRatio(nextZ)
+                                    if (reopen) cameraHealEpoch++
+                                    postTouchToast("Зум ${"%.1f".format(nextZ)}×")
+                                    event.changes.forEach { it.consume() }
+                                }
+                                axis = 0
+                            } else if (pressed.size == 1) {
+                                val ch = pressed.first()
+                                val dx = ch.position.x - ch.previousPosition.x
+                                val dy = ch.position.y - ch.previousPosition.y
+                                accumX += dx
+                                accumY += dy
+                                if (axis == 0 && (abs(accumX) > 20f || abs(accumY) > 20f)) {
+                                    axis = if (abs(accumY) >= abs(accumX)) 1 else 2
+                                    startEv = proState.exposureEv
+                                    startFocus = proState.focusDist
+                                }
+                                if (axis == 1) {
+                                    val nextEv = (startEv - (accumY / (size.height.coerceAtLeast(300) * 0.45f)) * 3f).coerceIn(-3f, 3f)
+                                    proState = proState.copy(exposureEv = nextEv, shutterLocked = false, isoLocked = false)
+                                    cameraStreamer.setExposureCompensationEv(nextEv)
+                                    postTouchToast("Експозиція %+.1f EV".format(nextEv))
+                                    ch.consume()
+                                } else if (axis == 2) {
+                                    val nextF = (startFocus + accumX / (size.width.coerceAtLeast(300) * 0.65f)).coerceIn(0f, 1f)
+                                    proState = proState.copy(focusDist = nextF, focusLocked = true)
+                                    cameraStreamer.setManualFocusNormalized(nextF)
+                                    postTouchToast("Фокус MF ${(nextF * 100).toInt()}%")
+                                    ch.consume()
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+                    }
+                }
+        ) {
+            // Animated Touch Focus & Exposure Reticle (visible in both normal HUD and clean feed)
+            reticleNorm?.let { pt ->
+                val tint = if (proState.aeAfLocked) Studio.amber else Studio.yellow
+                Canvas(Modifier.fillMaxSize()) {
+                    val px = pt.x * size.width
+                    val py = pt.y * size.height
+                    val boxSz = 64.dp.toPx()
+                    drawRoundRect(
+                        color = tint,
+                        topLeft = Offset(px - boxSz / 2f, py - boxSz / 2f),
+                        size = Size(boxSz, boxSz),
+                        cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                    val barX = if (pt.x > 0.75f) px - boxSz * 0.8f else px + boxSz * 0.8f
+                    val barH = 72.dp.toPx()
+                    drawLine(Color.White.copy(alpha = 0.35f), Offset(barX, py - barH / 2f), Offset(barX, py + barH / 2f), strokeWidth = 2.5.dp.toPx())
+                    val evNorm = ((proState.exposureEv + 3f) / 6f).coerceIn(0f, 1f)
+                    val dotY = (py + barH / 2f) - evNorm * barH
+                    drawCircle(tint, radius = 5.dp.toPx(), center = Offset(barX, dotY))
+                }
+            }
+        }
+
         // 2. Operator-only frame guides overlay (rule of thirds + 90% broadcast safe area)
         if (!hudHidden && ui.frameGuides) {
             FrameGuidesOverlay(Modifier.fillMaxSize())
@@ -1929,44 +2073,73 @@ fun BroadcastScreen(
                 }
             }
         } else if (hudHidden) {
+            // Clean Camera Image Mode: zero HUD cards/bars, full camera touchscreen gestures stay active below,
+            // only transient gesture toast (if touching) and discreet corner button to restore HUD.
             Box(
                 Modifier
                     .fillMaxSize()
                     .windowInsetsPadding(safeInsets)
                     .padding(12.dp)
             ) {
-                TallyBadge(tally, Modifier.align(Alignment.TopStart))
-                if (ui.mode == BroadcastMode.SENDER) {
-                    CameraNumberBadge(
-                        state = proState,
-                        onOpenNetwork = {
-                            hudHidden = false
-                            selectedTool = HudTool.NETWORK
-                        },
-                        modifier = Modifier.align(Alignment.TopEnd)
+                touchToast?.let { toast ->
+                    Text(
+                        toast,
+                        style = Bm.sans(11.5.sp, FontWeight.SemiBold),
+                        color = Studio.primaryFg,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 6.dp)
+                            .background(Studio.primaryBg, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
                     )
                 }
-                if (ui.showTimer || ui.showTraffic) {
-                    TrafficAndTimerCard(
-                        traffic = traffic,
-                        isSender = ui.mode == BroadcastMode.SENDER,
-                        showTimer = ui.showTimer,
-                        showTraffic = ui.showTraffic,
-                        modifier = Modifier.align(Alignment.BottomStart)
-                    )
-                }
-                Text(
-                    "◉ HUD",
-                    style = Bm.mono(12.sp),
-                    color = Color.White.copy(alpha = 0.8f),
-                    modifier = Modifier
+                Box(
+                    Modifier
                         .align(Alignment.BottomEnd)
-                        .background(Color.Black.copy(alpha = 0.5f), CircleShape)
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .absorbHudTouches()
+                        .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                        .border(0.75.dp, Color.White.copy(alpha = 0.22f), CircleShape)
                         .clickableNoRipple { hudHidden = false }
-                )
+                        .padding(horizontal = 14.dp, vertical = 9.dp)
+                ) {
+                    Text(
+                        "◉ HUD",
+                        style = Bm.mono(12.sp, FontWeight.SemiBold),
+                        color = Color.White.copy(alpha = 0.88f)
+                    )
+                }
             }
         } else {
+            // Modal dismiss scrim behind open drawers/popovers: blocks 100% of drags/pinches from reaching
+            // the camera viewfinder (no EV/MF changes!) and dismisses the open window on tap outside.
+            if (anyOverlayOpen) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                down.consume()
+                                var moved = false
+                                do {
+                                    val ev = awaitPointerEvent()
+                                    ev.changes.forEach { ch ->
+                                        if ((ch.position - down.position).getDistance() > 18f) moved = true
+                                        ch.consume()
+                                    }
+                                } while (ev.changes.any { it.pressed })
+                                if (!moved) {
+                                    selectedTool = null
+                                    showManualDeck = false
+                                    showEncoderDrawer = false
+                                    ullcCardExpanded = false
+                                    badgeTooltipOpen = false
+                                }
+                            }
+                        }
+                )
+            }
+
             Column(
                 Modifier
                     .fillMaxSize()
@@ -1980,17 +2153,22 @@ fun BroadcastScreen(
                     traffic = traffic,
                     txStats = txStats,
                     rxStats = rxStats,
+                    ullcLiveState = ullcLiveState,
                     battery = battery,
                     onHideHud = {
                         selectedTool = null
                         showManualDeck = false
                         showEncoderDrawer = false
+                        ullcCardExpanded = false
+                        badgeTooltipOpen = false
                         hudHidden = true
                     },
                     onTouchLock = {
                         selectedTool = null
                         showManualDeck = false
                         showEncoderDrawer = false
+                        ullcCardExpanded = false
+                        badgeTooltipOpen = false
                         touchLocked = true
                     },
                     onSwitchMode = {
@@ -1998,6 +2176,8 @@ fun BroadcastScreen(
                         selectedTool = null
                         showManualDeck = false
                         showEncoderDrawer = false
+                        ullcCardExpanded = false
+                        badgeTooltipOpen = false
                         ui = ui.copy(mode = if (ui.mode == BroadcastMode.SENDER) BroadcastMode.RECEIVER else BroadcastMode.SENDER)
                     }
                 )
@@ -2013,6 +2193,8 @@ fun BroadcastScreen(
                             if (showManualDeck) {
                                 showEncoderDrawer = false
                                 selectedTool = null
+                                ullcCardExpanded = false
+                                badgeTooltipOpen = false
                             }
                         },
                         onToggleEncoder = {
@@ -2020,127 +2202,36 @@ fun BroadcastScreen(
                             if (showEncoderDrawer) {
                                 showManualDeck = false
                                 selectedTool = null
+                                ullcCardExpanded = false
+                                badgeTooltipOpen = false
                             }
                         }
                     )
                 }
 
-                // 4c. Center Viewfinder Zone (interactive touch gestures: tap focus, long-press lock, double-tap reset, pinch zoom, ↕ EV, ↔ MF)
+                // 4c. Center HUD Overlay Zone (gestures live on Layer 1.5 below so open drawers NEVER leak touches!)
                 Box(
                     Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .pointerInput(ui.mode, ui.source) {
-                            if (ui.mode != BroadcastMode.SENDER || ui.source == CaptureSource.SCREEN) return@pointerInput
-                            detectTapGestures(
-                                onTap = { offset ->
-                                    if (selectedTool != null || showManualDeck || showEncoderDrawer) {
-                                        selectedTool = null
-                                        showManualDeck = false
-                                        showEncoderDrawer = false
-                                    }
-                                    val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
-                                    val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
-                                    reticleNorm = Offset(nx, ny)
-                                    proState = proState.copy(aeAfLocked = false, exposureEv = 0f, focusLocked = false)
-                                    cameraStreamer.focusAndMeterAt(nx, ny, lockAfter = false)
-                                    postTouchToast("Фокус і експозиція")
-                                },
-                                onDoubleTap = {
-                                    reticleNorm = Offset(0.5f, 0.5f)
-                                    proState = proState.copy(aeAfLocked = false, exposureEv = 0f, focusLocked = false, isoLocked = false, shutterLocked = false)
-                                    cameraStreamer.resetAutoFocusAndExposure()
-                                    postTouchToast("AF / AE Авто · 0.0 EV")
-                                },
-                                onLongPress = { offset ->
-                                    val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
-                                    val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
-                                    reticleNorm = Offset(nx, ny)
-                                    proState = proState.copy(aeAfLocked = true)
-                                    cameraStreamer.focusAndMeterAt(nx, ny, lockAfter = true)
-                                    postTouchToast("AE / AF заблоковано")
-                                }
-                            )
-                        }
-                        .pointerInput(ui.mode, ui.source) {
-                            if (ui.mode != BroadcastMode.SENDER || ui.source == CaptureSource.SCREEN) return@pointerInput
-                            awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false)
-                                var axis = 0 // 0=none, 1=vertical EV, 2=horizontal MF
-                                var accumX = 0f
-                                var accumY = 0f
-                                var startEv = proState.exposureEv
-                                var startFocus = proState.focusDist
-                                do {
-                                    val event = awaitPointerEvent()
-                                    val pressed = event.changes.filter { it.pressed }
-                                    if (pressed.size >= 2) {
-                                        val zoomDelta = event.calculateZoom()
-                                        if (abs(zoomDelta - 1f) > 0.005f) {
-                                            val nextZ = (proState.zoomRatio * zoomDelta).coerceIn(cameraStreamer.minZoomRatio, cameraStreamer.maxZoomRatio)
-                                            proState = proState.copy(zoomRatio = nextZ)
-                                            cameraStreamer.setZoomRatio(nextZ)
-                                            postTouchToast("Зум ${"%.1f".format(nextZ)}×")
-                                            event.changes.forEach { it.consume() }
-                                        }
-                                        axis = 0
-                                    } else if (pressed.size == 1) {
-                                        val ch = pressed.first()
-                                        val dx = ch.position.x - ch.previousPosition.x
-                                        val dy = ch.position.y - ch.previousPosition.y
-                                        accumX += dx
-                                        accumY += dy
-                                        if (axis == 0 && (abs(accumX) > 20f || abs(accumY) > 20f)) {
-                                            axis = if (abs(accumY) >= abs(accumX)) 1 else 2
-                                            startEv = proState.exposureEv
-                                            startFocus = proState.focusDist
-                                        }
-                                        if (axis == 1) {
-                                            val nextEv = (startEv - (accumY / (size.height.coerceAtLeast(300) * 0.45f)) * 3f).coerceIn(-3f, 3f)
-                                            proState = proState.copy(exposureEv = nextEv)
-                                            cameraStreamer.setExposureCompensationEv(nextEv)
-                                            postTouchToast("Експозиція %+.1f EV".format(nextEv))
-                                            ch.consume()
-                                        } else if (axis == 2) {
-                                            val nextF = (startFocus + accumX / (size.width.coerceAtLeast(300) * 0.65f)).coerceIn(0f, 1f)
-                                            proState = proState.copy(focusDist = nextF, focusLocked = true)
-                                            cameraStreamer.setManualFocusNormalized(nextF)
-                                            postTouchToast("Фокус MF ${(nextF * 100).toInt()}%")
-                                            ch.consume()
-                                        }
-                                    }
-                                } while (event.changes.any { it.pressed })
-                            }
-                        }
                 ) {
-                    // Animated Touch Focus & Exposure Reticle
-                    reticleNorm?.let { pt ->
-                        val tint = if (proState.aeAfLocked) Studio.amber else Studio.yellow
-                        Canvas(Modifier.fillMaxSize()) {
-                            val px = pt.x * size.width
-                            val py = pt.y * size.height
-                            val boxSz = 64.dp.toPx()
-                            drawRoundRect(
-                                color = tint,
-                                topLeft = Offset(px - boxSz / 2f, py - boxSz / 2f),
-                                size = Size(boxSz, boxSz),
-                                cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
-                                style = Stroke(width = 2.dp.toPx())
-                            )
-                            // Vertical EV indicator bar beside reticle
-                            val barX = if (pt.x > 0.75f) px - boxSz * 0.8f else px + boxSz * 0.8f
-                            val barH = 72.dp.toPx()
-                            drawLine(Color.White.copy(alpha = 0.35f), Offset(barX, py - barH / 2f), Offset(barX, py + barH / 2f), strokeWidth = 2.5.dp.toPx())
-                            val evNorm = ((proState.exposureEv + 3f) / 6f).coerceIn(0f, 1f)
-                            val dotY = (py + barH / 2f) - evNorm * barH
-                            drawCircle(tint, radius = 5.dp.toPx(), center = Offset(barX, dotY))
-                        }
-                    }
-
                     if (ui.mode == BroadcastMode.SENDER) {
                         CameraNumberBadge(
                             state = proState,
-                            onOpenNetwork = { selectedTool = HudTool.NETWORK },
+                            showTooltip = badgeTooltipOpen,
+                            onTooltipChange = { open ->
+                                badgeTooltipOpen = open
+                                if (open) {
+                                    ullcCardExpanded = false
+                                    showManualDeck = false
+                                    showEncoderDrawer = false
+                                    selectedTool = null
+                                }
+                            },
+                            onOpenNetwork = {
+                                badgeTooltipOpen = false
+                                selectedTool = HudTool.NETWORK
+                            },
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .padding(horizontal = 10.dp, vertical = 4.dp)
@@ -2168,7 +2259,18 @@ fun BroadcastScreen(
                                 fpsLabel = proState.fps,
                                 configuredMbps = ui.ullcProfile.onAirMbps,
                                 tempC = batteryTempC,
+                                expanded = ullcCardExpanded,
+                                onExpandedChange = { open ->
+                                    ullcCardExpanded = open
+                                    if (open) {
+                                        badgeTooltipOpen = false
+                                        showManualDeck = false
+                                        showEncoderDrawer = false
+                                        selectedTool = null
+                                    }
+                                },
                                 onSwitchToHevc = {
+                                    ullcCardExpanded = false
                                     stopVideoStream()
                                     ui = ui.copy(codec = VideoCodecOption.H265, bitrateMbps = 25.0)
                                     proState = proState.copy(codec = "HEVC", bitrateMbps = 25f)
@@ -2226,7 +2328,8 @@ fun BroadcastScreen(
                             Modifier
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .absorbHudTouches(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -2299,6 +2402,44 @@ fun BroadcastScreen(
                     if (ui.mode == BroadcastMode.SENDER && showManualDeck) {
                         ProManualDeckDrawer(
                             state = proState,
+                            onClose = { showManualDeck = false },
+                            onResetAuto = {
+                                val wasFront = (ui.source == CaptureSource.FRONT_CAM)
+                                val reopen = !wasFront && cameraStreamer.needsSessionReopenForZoom(1.0f)
+                                proState = proState.copy(
+                                    lens = "1x",
+                                    zoomRatio = 1.0f,
+                                    exposureEv = 0f,
+                                    aeAfLocked = false,
+                                    shutterLocked = false,
+                                    isoLocked = false,
+                                    wbLocked = false,
+                                    focusLocked = false
+                                )
+                                reticleNorm = null
+                                cameraStreamer.setZoomRatio(1.0f)
+                                cameraStreamer.resetAutoFocusAndExposure()
+                                cameraStreamer.applyManualControls(
+                                    manualExposure = false,
+                                    iso = 400,
+                                    shutterAngleDeg = 180,
+                                    fps = proState.fps.toIntOrNull() ?: 60,
+                                    manualWb = false,
+                                    wbKelvin = 5600,
+                                    manualFocus = false,
+                                    focusNormalized = 0.5f
+                                )
+                                if (wasFront) {
+                                    ui = ui.copy(source = CaptureSource.BACK_CAM)
+                                } else if (reopen) {
+                                    cameraHealEpoch++
+                                } else if (ullcLiveState.running) {
+                                    scope.launch(Dispatchers.IO) {
+                                        LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
+                                    }
+                                }
+                                postTouchToast("Камера: Скинуто в Авто (1×)")
+                            },
                             onStateChange = { next ->
                                 val prev = proState
                                 proState = next
@@ -2315,26 +2456,24 @@ fun BroadcastScreen(
                                     }
                                     pushLocalConfigSync(nextUi, next)
                                 }
-                                val expChanged = next.iso != prev.iso || next.shutterAngleDeg != prev.shutterAngleDeg
-                                val wbChanged = next.wbKelvin != prev.wbKelvin
-                                val focusChanged = next.focusDist != prev.focusDist
-                                if (expChanged || wbChanged || focusChanged) {
-                                    val nextLocked = next.copy(
-                                        shutterLocked = next.shutterLocked || expChanged,
-                                        isoLocked = next.isoLocked || expChanged,
-                                        wbLocked = next.wbLocked || wbChanged,
-                                        focusLocked = next.focusLocked || focusChanged
-                                    )
-                                    proState = nextLocked
+                                val manualChanged = next.iso != prev.iso ||
+                                    next.shutterAngleDeg != prev.shutterAngleDeg ||
+                                    next.shutterLocked != prev.shutterLocked ||
+                                    next.isoLocked != prev.isoLocked ||
+                                    next.wbKelvin != prev.wbKelvin ||
+                                    next.wbLocked != prev.wbLocked ||
+                                    next.focusDist != prev.focusDist ||
+                                    next.focusLocked != prev.focusLocked
+                                if (manualChanged) {
                                     cameraStreamer.applyManualControls(
-                                        manualExposure = nextLocked.isoLocked || nextLocked.shutterLocked,
-                                        iso = nextLocked.iso,
-                                        shutterAngleDeg = nextLocked.shutterAngleDeg,
-                                        fps = nextLocked.fps.toIntOrNull() ?: 60,
-                                        manualWb = nextLocked.wbLocked,
-                                        wbKelvin = nextLocked.wbKelvin,
-                                        manualFocus = nextLocked.focusLocked,
-                                        focusNormalized = nextLocked.focusDist
+                                        manualExposure = next.isoLocked || next.shutterLocked,
+                                        iso = next.iso,
+                                        shutterAngleDeg = next.shutterAngleDeg,
+                                        fps = next.fps.toIntOrNull() ?: 60,
+                                        manualWb = next.wbLocked,
+                                        wbKelvin = next.wbKelvin,
+                                        manualFocus = next.focusLocked,
+                                        focusNormalized = next.focusDist
                                     )
                                 }
                             },
@@ -2346,10 +2485,20 @@ fun BroadcastScreen(
                                 postTouchToast("Стабілізація: ${lvl.title}")
                             },
                             onExposureEvChange = { ev ->
+                                proState = proState.copy(exposureEv = ev, shutterLocked = false, isoLocked = false)
                                 cameraStreamer.setExposureCompensationEv(ev)
                             },
                             onZoomRatioChange = { z ->
+                                val wasFront = (ui.source == CaptureSource.FRONT_CAM)
+                                val reopen = !wasFront && cameraStreamer.needsSessionReopenForZoom(z)
                                 cameraStreamer.setZoomRatio(z)
+                                if (!wasFront && reopen) {
+                                    cameraHealEpoch++
+                                } else if (!wasFront && ullcLiveState.running) {
+                                    scope.launch(Dispatchers.IO) {
+                                        LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
+                                    }
+                                }
                             },
                             modifier = Modifier.align(Alignment.CenterStart)
                         )
@@ -2358,6 +2507,7 @@ fun BroadcastScreen(
                     if (ui.mode == BroadcastMode.SENDER && showEncoderDrawer) {
                         ProEncoderDrawer(
                             state = proState,
+                            onClose = { showEncoderDrawer = false },
                             onStateChange = { next ->
                                 val prevPro = proState
                                 val prevUi = ui
@@ -2378,8 +2528,6 @@ fun BroadcastScreen(
                                     "ULLC" -> VideoCodecOption.ULLC
                                     "HEVC", "H.265" -> VideoCodecOption.H265
                                     "H.264" -> VideoCodecOption.H264
-                                    "SRT" -> VideoCodecOption.SRT
-                                    "NDI" -> VideoCodecOption.NDI
                                     else -> VideoCodecOption.DCT
                                 }
                                 val nextFpsInt = (next.fps.toIntOrNull() ?: 60).coerceIn(15, 60)
@@ -2488,10 +2636,12 @@ fun BroadcastScreen(
                             simdInfo = simdInfo,
                             txStats = txStats,
                             rxStats = rxStats,
+                            ullcLiveState = ullcLiveState,
                             videoPeers = videoPeers,
                             intercomPeers = intercomPeers,
                             scanning = scanning,
                             onScanLan = { discovery.refreshNow() },
+                            onClose = { selectedTool = null },
                             onSelectPeerAndGoLive = { peer ->
                                 userManuallyPickedIp = true
                                 selectedTool = null
@@ -2568,8 +2718,6 @@ fun BroadcastScreen(
                                             VideoCodecOption.ULLC -> "ULLC"
                                             VideoCodecOption.H265 -> "HEVC"
                                             VideoCodecOption.H264 -> "H.264"
-                                            VideoCodecOption.SRT -> "SRT"
-                                            VideoCodecOption.NDI -> "NDI"
                                             VideoCodecOption.DCT -> "DCT"
                                         },
                                         ullcAutoTally = next.ullcProfile.autoTally,
@@ -2755,6 +2903,8 @@ fun BroadcastScreen(
                         if (next != null) {
                             showManualDeck = false
                             showEncoderDrawer = false
+                            ullcCardExpanded = false
+                            badgeTooltipOpen = false
                         }
                     },
                     onToggleLive = { toggleLive() }
@@ -2787,6 +2937,7 @@ private fun TopHudBar(
     traffic: TrafficState,
     txStats: SenderStats,
     rxStats: ReceiverStats,
+    ullcLiveState: UllcLiveState,
     battery: Int,
     onHideHud: () -> Unit,
     onTouchLock: () -> Unit,
@@ -2796,6 +2947,7 @@ private fun TopHudBar(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 5.dp)
+            .absorbHudTouches()
             .background(Studio.hudBar, RoundedCornerShape(13.dp))
             .border(0.75.dp, Studio.borderStrong, RoundedCornerShape(13.dp))
             .padding(horizontal = 9.dp, vertical = 6.dp),
@@ -2830,14 +2982,20 @@ private fun TopHudBar(
                 Chip("$arrow %.1f Мбіт/с".format(traffic.instantMbps), if (traffic.live) Studio.accent else Studio.text3)
             }
             if (ui.mode == BroadcastMode.SENDER) {
-                val fmtLabel = if (ui.codec == VideoCodecOption.DCT) {
-                    "${ui.resolution.label} · $fpsLabel · DCT Q${ui.quality}"
-                } else {
-                    "${ui.resolution.label} · $fpsLabel · ${ui.codec.shortLabel} ${ui.bitrateMbps.toInt()}M"
+                val fmtLabel = when (ui.codec) {
+                    VideoCodecOption.ULLC -> "${ui.resolution.label} · $fpsLabel · ULLC ${ui.ullcProfile.shortLabel}"
+                    VideoCodecOption.DCT -> "${ui.resolution.label} · $fpsLabel · DCT Q${ui.quality}"
+                    else -> "${ui.resolution.label} · $fpsLabel · ${ui.codec.shortLabel} ${ui.bitrateMbps.toInt()}M"
                 }
                 Text(fmtLabel, style = Bm.mono(10.sp), color = Studio.text2, maxLines = 1, softWrap = false)
                 if (ui.senderActive) {
-                    Chip("%.1f fps".format(txStats.fps), if (txStats.fps >= 55.0) Studio.green else Studio.amber)
+                    val liveFps = if (ui.codec == VideoCodecOption.ULLC && ullcLiveState.running) {
+                        ullcLiveState.fps.toDouble()
+                    } else {
+                        txStats.fps
+                    }
+                    val targetFps = (fpsLabel.toDoubleOrNull() ?: 60.0) * 0.90
+                    Chip("%.0f fps".format(liveFps), if (liveFps >= targetFps) Studio.green else Studio.amber)
                 }
                 if (ui.destIp.isNotBlank()) {
                     val extraTag = if (ui.activeVideoReceiverCount > 1) " +${ui.activeVideoReceiverCount - 1}" else ""
@@ -2906,6 +3064,7 @@ private fun TrafficAndTimerCard(
 ) {
     Row(
         modifier
+            .absorbHudTouches()
             .background(Studio.hudBar, RoundedCornerShape(12.dp))
             .border(0.75.dp, Studio.border, RoundedCornerShape(12.dp))
             .padding(horizontal = 11.dp, vertical = 7.dp),

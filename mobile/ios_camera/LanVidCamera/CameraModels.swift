@@ -198,8 +198,6 @@ enum CineCodec: String, CaseIterable, Identifiable, Codable {
     case ullc = "ULLC v12.2 (Ultra-Low Latency)"
     case hevc = "H.265 (HEVC)"
     case h264 = "H.264 (AVC)"
-    case srt  = "SRT"
-    case ndi  = "NDI"
     case dct  = "LanVid DCT"
     var id: String { rawValue }
 
@@ -208,16 +206,14 @@ enum CineCodec: String, CaseIterable, Identifiable, Codable {
         case .ullc: return "ULLC"
         case .hevc: return "HEVC"
         case .h264: return "H.264"
-        case .srt:  return "SRT"
-        case .ndi:  return "NDI"
         case .dct:  return "DCT"
         }
     }
 
     var lvCodecValue: Int32 {
         switch self {
-        case .dct, .ndi: return 0
-        case .h264, .srt: return 1
+        case .dct:  return 0
+        case .h264: return 1
         case .hevc: return 2
         case .ullc: return 3
         }

@@ -729,6 +729,9 @@ final class CameraEngine: NSObject, ObservableObject {
         didSet {
             guard oldValue != codec else { return }
             if codec == .ullc {
+                // ULLC forces software EIS off (hardware OIS only): keep the UI honest instead of showing a stale EIS level.
+                stabilizationLevel = .off
+                activeHardwareStabilization = .off
                 if duoMode.isMultiCam {
                     duoMode = .singleHUD
                     showTouchToast(tr("ULLC працює в режимі однієї камери", "ULLC uses Single Camera mode"), icon: "bolt.fill")
@@ -1940,12 +1943,21 @@ final class CameraEngine: NSObject, ObservableObject {
         let currentLens = lens
         if currentLens != .front {
             let nextLens: CineLens
-            if clampedDisplay < 0.85 { nextLens = .ultraWide }
+            if clampedDisplay < 0.95 { nextLens = .ultraWide }
             else if clampedDisplay < 1.75 { nextLens = .wide }
             else if clampedDisplay < 2.65 { nextLens = .tele }
             else { nextLens = .tele3x }
-            if lens != nextLens && Self.selectPhysicalDevice(for: nextLens).lensKey == configuredLensKey {
-                lens = nextLens
+            if lens != nextLens {
+                let nextKey = Self.selectPhysicalDevice(for: nextLens).lensKey
+                if nextKey == configuredLensKey {
+                    lens = nextLens
+                } else if !isDemoMode && !duoMode.isMultiCam && nextKey != lensSwitchInFlightKey {
+                    // Crossing an optical boundary (e.g. pinch/"−" below 1×): switch the physical camera once,
+                    // instead of silently clamping the zoom at the current lens' base factor.
+                    lensSwitchInFlightKey = nextKey
+                    selectLens(nextLens)
+                    return
+                }
             }
         }
 
@@ -1974,6 +1986,9 @@ final class CameraEngine: NSObject, ObservableObject {
             } catch {}
         }
     }
+
+    /// Physical lens key currently being opened by a zoom-driven lens switch (debounces repeated pinch events).
+    private var lensSwitchInFlightKey: String = ""
 
     func stepZoom(up: Bool) {
         let steps: [CGFloat] = [0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 8.0, 10.0].filter { $0 >= minDisplayZoom && $0 <= maxDisplayZoom }
@@ -3409,12 +3424,15 @@ final class CameraEngine: NSObject, ObservableObject {
         }
 
         autoFocus = (ctrl.focus_auto != 0)
-        if !autoFocus {
+        if autoFocus {
+            aeAfLocked = false
+            touchHUD.locked = false
+        } else {
             focusPosition = Float(min(1000, ctrl.focus_pos)) / 1000.0
         }
         applyManualCameraControls()
 
-        if ctrl.zoom_x100 >= 100 {
+        if ctrl.zoom_x100 >= 50 {
             setDisplayZoom(CGFloat(ctrl.zoom_x100) / 100.0, animated: true, showOverlay: true)
         }
     }
@@ -3465,8 +3483,13 @@ final class CameraEngine: NSObject, ObservableObject {
             setExposureBias(Float(cmd.ev_x10) / 10.0, activeDrag: false)
         }
 
-        if cmd.ae_lock == 0 || cmd.ae_lock == 1 {
+        // AE lock/unlock from the PC: keep UI state in sync and never override a manual ISO/shutter with auto AE.
+        if cmd.ae_lock == 1 || (cmd.ae_lock == 0 && autoExposure) {
             let lockAe = (cmd.ae_lock == 1)
+            if !lockAe {
+                aeAfLocked = false
+                touchHUD.locked = false
+            }
             sessionQueue.async { [weak self] in
                 guard let dev = self?.primaryDevice else { return }
                 do {
@@ -3485,7 +3508,8 @@ final class CameraEngine: NSObject, ObservableObject {
         case 1:
             autoFocus = true
             aeAfLocked = false
-            applyManualCameraControls()
+            touchHUD.locked = false
+            if cmd.ae_lock != 1 { applyManualCameraControls() }
         case 2:
             lockFocusAndExposure(atDevicePoint: CGPoint(x: 0.5, y: 0.5), viewNormalizedPoint: CGPoint(x: 0.5, y: 0.5))
         case 3:
@@ -3920,6 +3944,12 @@ final class CameraEngine: NSObject, ObservableObject {
     /// Deliberately avoids virtual multi-camera fusion devices (.builtInTripleCamera / .builtInDualWideCamera)
     /// which keep 2–3 physical sensors synchronized in hardware, add 30–100+ ms of multi-cam ISP lookahead/warp
     /// latency, increase thermal throttling 2–3x, and disable custom manual focus lensPosition.
+    /// Lowest zoom reachable from the current lens family: 0.5× whenever a rear ultra-wide exists (zoom-out switches lenses).
+    private nonisolated static func minimumDisplayZoom(for targetLens: CineLens) -> CGFloat {
+        if targetLens == .front { return 1.0 }
+        return AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) != nil ? 0.5 : 1.0
+    }
+
     private nonisolated static func selectPhysicalDevice(
         for targetLens: CineLens
     ) -> (device: AVCaptureDevice?, lensKey: String, baseZoom: CGFloat) {
@@ -4109,10 +4139,12 @@ final class CameraEngine: NSObject, ObservableObject {
                     self.configuredFps = targetFps
                     let supportedStab = Self.querySupportedStabilizationLevels(format: cam.activeFormat)
                     let maxDisp = min(10.0, max(base * 2.0, cam.activeFormat.videoMaxZoomFactor * base))
+                    let minDisp = Self.minimumDisplayZoom(for: targetLens)
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.isPreviewActive = true
-                        self.minDisplayZoom = base
+                        self.lensSwitchInFlightKey = ""
+                        self.minDisplayZoom = minDisp
                         self.maxDisplayZoom = maxDisp
                         self.activeHardwareStabilization = appliedStab
                         self.supportedStabilizationLevels = supportedStab
@@ -4240,10 +4272,12 @@ final class CameraEngine: NSObject, ObservableObject {
 
                 let supportedStab = cam.map { Self.querySupportedStabilizationLevels(format: $0.activeFormat) } ?? StabilizationLevel.allCases
                 let maxDisp = cam.map { min(10.0, max(baseZoom * 2.0, $0.activeFormat.videoMaxZoomFactor * baseZoom)) } ?? 10.0
+                let minDisp = Self.minimumDisplayZoom(for: targetLens)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isPreviewActive = true
-                    self.minDisplayZoom = baseZoom
+                    self.lensSwitchInFlightKey = ""
+                    self.minDisplayZoom = minDisp
                     self.maxDisplayZoom = maxDisp
                     self.activeHardwareStabilization = appliedStab
                     self.supportedStabilizationLevels = supportedStab
@@ -4643,17 +4677,9 @@ final class CameraEngine: NSObject, ObservableObject {
             }
             self.singleSession.commitConfiguration()
 
-            if let cam = self.primaryDevice, (try? cam.lockForConfiguration()) != nil {
-                if cam.isExposureModeSupported(.continuousAutoExposure) {
-                    cam.exposureMode = .continuousAutoExposure
-                }
-                if cam.isFocusModeSupported(.continuousAutoFocus) {
-                    cam.focusMode = .continuousAutoFocus
-                }
-                if cam.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
-                    cam.whiteBalanceMode = .continuousAutoWhiteBalance
-                }
-                cam.unlockForConfiguration()
+            // Restore the operator's own AE/AF/AWB choices (manual ISO / MF / WB) instead of forcing continuous auto.
+            Task { @MainActor [weak self] in
+                self?.applyManualCameraControls()
             }
         }
         // Gate M6 CLI On-Device Certification & Live Radio Harness (`xcrun devicectl device process launch --console`)

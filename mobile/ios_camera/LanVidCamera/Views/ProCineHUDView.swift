@@ -14,8 +14,21 @@ struct ProCineHUDView: View {
     @State private var showSettingsSheet = false
     @State private var showBadgePopover = false
     @State private var touchLocked = false
-    @State private var isHoldingUnlock = false
+    @GestureState private var isHoldingUnlock = false
     @State private var unlockHoldTask: Task<Void, Never>? = nil
+
+    /// True while any drawer / popover is open over the viewfinder: camera gestures must not fire underneath.
+    private var anyOverlayOpen: Bool {
+        activeDrawer != nil || showStabPopover || showBadgePopover
+    }
+
+    private func closeAllOverlays() {
+        withAnimation(.easeOut(duration: 0.15)) {
+            activeDrawer = nil
+            showStabPopover = false
+            showBadgePopover = false
+        }
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -33,16 +46,24 @@ struct ProCineHUDView: View {
                     duoCompanionDesk(isLandscape: isLandscape, safeTop: safeTop, safeBot: safeBot,
                                      safeLead: safeLead, safeTrail: safeTrail)
                 } else {
-                    // Full-bleed interactive viewfinder with touch gestures
-                    ViewfinderStageView(engine: engine, isLandscape: isLandscape) {
-                        if showStabPopover || showBadgePopover {
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                showStabPopover = false
-                                showBadgePopover = false
-                            }
-                        }
-                    }
+                    // Full-bleed interactive viewfinder with touch gestures (works in normal AND clean-HUD mode,
+                    // disabled only by Touch Lock or while a drawer/popover window is open).
+                    ViewfinderStageView(
+                        engine: engine,
+                        isLandscape: isLandscape,
+                        interactionEnabled: !touchLocked && !(anyOverlayOpen && !engine.cleanHUD)
+                    )
                     .ignoresSafeArea()
+
+                    // Dismiss scrim: a tap outside an open drawer/popover closes it without refocusing the camera,
+                    // and drags/pinches are swallowed so they never change EV / focus / zoom underneath.
+                    if anyOverlayOpen && !touchLocked && !engine.cleanHUD {
+                        Color.black.opacity(0.001)
+                            .ignoresSafeArea()
+                            .contentShape(Rectangle())
+                            .onTapGesture { closeAllOverlays() }
+                            .gesture(DragGesture(minimumDistance: 0))
+                    }
 
                     // Crisp broadcast Tally frame border (only in PVW / PGM)
                     if engine.tallyState != .standby {
@@ -157,28 +178,22 @@ struct ProCineHUDView: View {
                     Capsule().stroke(isHoldingUnlock ? s.accent : Color.white.opacity(0.25), lineWidth: 1)
                 )
                 .gesture(
+                    // @GestureState resets automatically when iOS cancels the gesture (Home swipe, call, banner),
+                    // so an interrupted hold can never unlock the screen unattended.
                     DragGesture(minimumDistance: 0)
-                        .onChanged { _ in
-                            if !isHoldingUnlock {
-                                isHoldingUnlock = true
-                                unlockHoldTask?.cancel()
-                                unlockHoldTask = Task { @MainActor in
-                                    try? await Task.sleep(nanoseconds: 950_000_000)
-                                    if !Task.isCancelled && isHoldingUnlock {
-                                        withAnimation(.easeInOut(duration: 0.18)) {
-                                            touchLocked = false
-                                            isHoldingUnlock = false
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .onEnded { _ in
-                            isHoldingUnlock = false
-                            unlockHoldTask?.cancel()
-                            unlockHoldTask = nil
-                        }
+                        .updating($isHoldingUnlock) { _, state, _ in state = true }
                 )
+                .onChange(of: isHoldingUnlock) { holding in
+                    unlockHoldTask?.cancel()
+                    unlockHoldTask = nil
+                    guard holding else { return }
+                    unlockHoldTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 950_000_000)
+                        if !Task.isCancelled && isHoldingUnlock {
+                            withAnimation(.easeInOut(duration: 0.18)) { touchLocked = false }
+                        }
+                    }
+                }
                 .padding(.bottom, 14)
             }
             .padding(.top, safeTop)
@@ -191,21 +206,31 @@ struct ProCineHUDView: View {
     // MARK: - Clean Viewfinder Mode (minimal chrome)
 
     private func cleanHudOverlay(safeTop: CGFloat, safeBot: CGFloat, safeLead: CGFloat, safeTrail: CGFloat) -> some View {
+        // Clean camera image: no bars or pills. Camera gestures stay fully active underneath;
+        // only a discreet 44 pt restore button (shielded so near-misses never refocus the camera).
         VStack {
             HStack {
-                StudioStatusPill(
-                    dotColor: tallyColor,
-                    title: engine.displayBadgeTag,
-                    detail: "\(engine.resolution.rawValue) \(engine.fps)p · \(String(format: "%.1f×", engine.zoomFactor))"
-                )
                 Spacer()
-                StudioIconButton(systemName: "eye.fill", active: true) {
+                Button {
                     withAnimation(.easeInOut(duration: 0.18)) { engine.cleanHUD = false }
+                } label: {
+                    Image(systemName: "eye.fill")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(.white.opacity(0.9))
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(Color.black.opacity(0.5)))
+                        .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.75))
+                        .frame(width: 48, height: 48)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .shieldViewfinderTouches()
+                .accessibilityLabel(tr("Показати інтерфейс", "Show HUD"))
             }
             Spacer()
             if let toast = engine.touchHUD.toastText {
                 touchToastPill(text: toast, icon: engine.touchHUD.toastIcon)
+                    .allowsHitTesting(false)
                     .padding(.bottom, 12)
             }
         }
@@ -274,7 +299,7 @@ struct ProCineHUDView: View {
                                 engine.telemetry.ullcCleanSlots
                             )
                         }
-                        return String(format: "%@ %dp · %.1f Мбіт/с · %.0f мс", engine.resolution.rawValue, engine.fps, engine.telemetry.bitrateMbps, engine.telemetry.latencyMs)
+                        return String(format: "%@ %dp · %.1f %@ · %.0f %@", engine.resolution.rawValue, engine.fps, engine.telemetry.bitrateMbps, tr("Мбіт/с", "Mbps"), engine.telemetry.latencyMs, tr("мс", "ms"))
                     }()
                     StudioStatusPill(dotColor: tallyColor, title: pillLabel, detail: detailText)
                 }
@@ -343,6 +368,7 @@ struct ProCineHUDView: View {
                         withAnimation(.easeInOut(duration: 0.18)) {
                             activeDrawer = nil
                             showStabPopover = false
+                            showBadgePopover = false
                             engine.cleanHUD = true
                         }
                     }
@@ -435,6 +461,7 @@ struct ProCineHUDView: View {
             RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous)
                 .stroke(s.borderStrong, lineWidth: 0.75)
         )
+        .shieldViewfinderTouches()
     }
 
     // MARK: - Floating Top Badges (AE/AF Lock, Studio Sync Popover, Touch Toast, Duo Banner)
@@ -466,6 +493,7 @@ struct ProCineHUDView: View {
                 .padding(.vertical, 7)
                 .background(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).fill(s.hudSurface))
                 .overlay(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).stroke(s.borderStrong, lineWidth: 0.75))
+                .shieldViewfinderTouches()
             }
 
             if engine.duoMode.isMultiCam || !engine.browser.duoPeers.isEmpty {
@@ -489,6 +517,7 @@ struct ProCineHUDView: View {
                 .padding(.vertical, 6)
                 .background(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).fill(s.hudBar))
                 .overlay(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).stroke(s.border, lineWidth: 0.75))
+                .shieldViewfinderTouches()
             }
 
             HStack(spacing: 6) {
@@ -559,6 +588,7 @@ struct ProCineHUDView: View {
 
             if let toast = engine.touchHUD.toastText {
                 touchToastPill(text: toast, icon: engine.touchHUD.toastIcon)
+                    .allowsHitTesting(false)
                     .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
         }
@@ -630,6 +660,11 @@ struct ProCineHUDView: View {
 
             // Main tactile quick strip: Stabilization | Zoom/Lenses | Flip
             HStack(spacing: 8) {
+                if engine.codec == .ullc {
+                    // ULLC forces EIS off (hardware OIS only): show a status chip instead of a dead selector.
+                    StudioBadge(text: "OIS · 0 ms", tone: .green)
+                        .shieldViewfinderTouches()
+                } else {
                 // Quick Stabilization pill (tap opens 5-level selector)
                 Button {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
@@ -653,8 +688,11 @@ struct ProCineHUDView: View {
                     .overlay(
                         Capsule().stroke(showStabPopover ? s.accent : s.borderStrong, lineWidth: 0.9)
                     )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .shieldViewfinderTouches()
+                }
 
                 Spacer(minLength: 2)
 
@@ -665,6 +703,7 @@ struct ProCineHUDView: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(s.text2)
                             .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
 
@@ -682,6 +721,7 @@ struct ProCineHUDView: View {
                                 .background(
                                     Capsule().fill(isSelected ? s.accentSoft : Color.clear)
                                 )
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                     }
@@ -691,12 +731,14 @@ struct ProCineHUDView: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(s.text2)
                             .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
                 .padding(3)
                 .background(Capsule().fill(s.hudBar))
                 .overlay(Capsule().stroke(s.borderStrong, lineWidth: 0.85))
+                .shieldViewfinderTouches()
 
                 Spacer(minLength: 2)
 
@@ -709,6 +751,7 @@ struct ProCineHUDView: View {
                 ) {
                     engine.selectLens(engine.lens == .front ? .wide : .front)
                 }
+                .shieldViewfinderTouches()
             }
         }
     }
@@ -842,6 +885,8 @@ struct ProCineHUDView: View {
                     title: { $0.title },
                     compact: true
                 )
+                .disabled(engine.codec == .ullc)
+                .opacity(engine.codec == .ullc ? 0.45 : 1.0)
             }
 
             Divider().overlay(s.border)
@@ -990,8 +1035,11 @@ struct ProCineHUDView: View {
                             engine.applyManualCameraControls()
                         }
                         .tint(s.accent)
-                    StudioPresetChip(title: "A", active: false) { engine.rackFocus(to: engine.focusPointA) }
-                    StudioPresetChip(title: "B", active: false) { engine.rackFocus(to: engine.focusPointB) }
+                    StudioPresetChip(title: "AF", active: engine.autoFocus) {
+                        engine.autoFocus = true
+                        engine.aeAfLocked = false
+                        engine.applyManualCameraControls()
+                    }
                 }
             }
 
@@ -1113,8 +1161,8 @@ struct ProCineHUDView: View {
                         }
                         Spacer()
                         StudioBadge(
-                            text: engine.tallyState == .program ? "ON AIR" : "PREVIEW",
-                            tone: engine.tallyState == .program ? .red : .green
+                            text: !engine.isStreaming ? "STANDBY" : (engine.tallyState == .program ? "ON AIR" : "PREVIEW"),
+                            tone: !engine.isStreaming ? .neutral : (engine.tallyState == .program ? .red : .green)
                         )
                     }
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -1209,9 +1257,10 @@ struct ProCineHUDView: View {
                 }
             }
 
+            if engine.codec != .ullc {
             Divider().overlay(s.border)
 
-            // Static / Adaptive Playout Delay control (synced live to OBS / LanVid Studio!)
+            // Static / Adaptive Playout Delay control (legacy LVSP receivers only; ULLC has a zero-copy buffer)
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
@@ -1266,7 +1315,7 @@ struct ProCineHUDView: View {
                 Slider(
                     value: Binding(
                         get: { Double(engine.syncedDelayMs) },
-                        set: { engine.syncedDelayMs = Int($0.rounded()) }
+                        set: { engine.setStaticPlayoutDelay(ms: Int($0.rounded()), fixed: true) }
                     ),
                     in: 5...500,
                     step: 5
@@ -1315,6 +1364,7 @@ struct ProCineHUDView: View {
                     }
                 }
                 .tint(s.accent)
+            }
             }
         }
     }
@@ -1605,6 +1655,7 @@ struct ProCineHUDView: View {
             .overlay(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).stroke(engine.isIntercomActive ? s.green.opacity(0.45) : s.border, lineWidth: 0.75))
 
             // Vertical Intercom Mixer Strips (exact .mixer strips from ref3!)
+            if engine.showHistogram {
             HStack(spacing: 12) {
                 let micOpen = engine.isIntercomActive && (engine.pttActive || engine.latchActive)
                 let ifbOpen = engine.isIntercomActive && engine.ifbEnabled
@@ -1634,7 +1685,8 @@ struct ProCineHUDView: View {
                     onToggleExtra: {}
                 )
 
-                // Luma Histogram Card beside mixer
+                // Luma Histogram Card beside mixer (only in Demo mode: real hardware has no live histogram feed)
+                if engine.isDemoMode {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(tr("Гістограма", "Histogram"))
                         .font(.system(size: 11, weight: .medium))
@@ -1658,8 +1710,10 @@ struct ProCineHUDView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).fill(s.surface))
                 .overlay(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).stroke(s.border, lineWidth: 0.75))
+                }
             }
             .frame(height: 146)
+            }
         }
     }
 
@@ -1871,7 +1925,7 @@ struct ProCineHUDView: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundColor(s.text2)
                 Spacer()
-                if engine.activeVideoReceiverCount > 1 {
+                if engine.activeVideoReceiverCount > 1 && engine.codec != .ullc {
                     StudioBadge(text: "\(engine.activeVideoReceiverCount) \(tr("акт.", "active"))", tone: .green)
                 }
             }
@@ -1931,7 +1985,7 @@ struct ProCineHUDView: View {
                             if selected {
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundColor(s.accent)
-                            } else {
+                            } else if engine.codec != .ullc {
                                 Button {
                                     engine.toggleExtraVideoDestination(st)
                                 } label: {
@@ -2139,6 +2193,7 @@ struct ProCineHUDView: View {
                                 .fill(isActive ? s.segActive : Color.clear)
                                 .shadow(color: isActive ? Color.black.opacity(s.isDark ? 0.30 : 0.08) : .clear, radius: 2, y: 1)
                         )
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -2220,6 +2275,7 @@ struct ProCineHUDView: View {
         .padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).fill(s.hudBar))
         .overlay(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).stroke(s.borderStrong, lineWidth: 0.75))
+        .shieldViewfinderTouches()
     }
 
     // MARK: - Mode 3: iPhone Duo Director Companion Desk
@@ -2290,13 +2346,13 @@ struct ProCineHUDView: View {
                             }
                             .tint(s.accent)
                         HStack(spacing: 8) {
-                            Button(tr("Точка A (25%)", "Mark A (25%)")) { engine.rackFocus(to: engine.focusPointA) }
+                            Button(tr("Точка A", "Mark A") + " (\(Int(engine.focusPointA * 100))%)") { engine.rackFocus(to: engine.focusPointA) }
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(s.text)
                                 .frame(maxWidth: .infinity, minHeight: 36)
                                 .background(RoundedRectangle(cornerRadius: StudioPalette.rSm).fill(s.surface2))
                                 .overlay(RoundedRectangle(cornerRadius: StudioPalette.rSm).stroke(s.borderStrong, lineWidth: 0.75))
-                            Button(tr("Точка B (78%)", "Mark B (78%)")) { engine.rackFocus(to: engine.focusPointB) }
+                            Button(tr("Точка B", "Mark B") + " (\(Int(engine.focusPointB * 100))%)") { engine.rackFocus(to: engine.focusPointB) }
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(s.text)
                                 .frame(maxWidth: .infinity, minHeight: 36)
@@ -2305,9 +2361,6 @@ struct ProCineHUDView: View {
                         }
                     }
                 }
-
-                StudioCard(padding: 14) { cameraDrawerBody(isCompact: false) }
-                bottomStudioDock(isLandscape: isLandscape, isCompact: false)
             }
             .padding(.top, safeTop)
             .padding(.bottom, safeBot)
