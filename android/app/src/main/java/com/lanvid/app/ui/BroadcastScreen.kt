@@ -1027,10 +1027,125 @@ fun BroadcastScreen(
         var wifiLowLatLock: WifiManager.WifiLock? = null
         val syncJob = scope.launch {
             var lastHandledRev = -1L
+            var lastHandledCamCtrlRev = LanVidNative.ullcLiveState().camCtrlRev
             var prevRunning = false
             while (isActive) {
                 val st = withContext(Dispatchers.IO) { LanVidNative.ullcLiveState() }
                 ullcLiveState = st
+
+                if (st.camCtrlRev != lastHandledCamCtrlRev) {
+                    lastHandledCamCtrlRev = st.camCtrlRev
+                    // Studio PC Remote Camera Control (works even when operator Touch Lock is engaged!)
+                    if ((st.remCtrlFlags and 1) != 0) {
+                        val wasFront = (ui.source == CaptureSource.FRONT_CAM)
+                        val reopen = !wasFront && cameraStreamer.needsSessionReopenForZoom(1.0f)
+                        proState = proState.copy(
+                            lens = "1x",
+                            zoomRatio = 1.0f,
+                            exposureEv = 0.0f,
+                            shutterLocked = false,
+                            isoLocked = false,
+                            focusLocked = false
+                        )
+                        cameraStreamer.setZoomRatio(1.0f)
+                        cameraStreamer.resetAutoFocusAndExposure()
+                        if (wasFront) {
+                            ui = ui.copy(source = CaptureSource.BACK_CAM)
+                        } else if (reopen) {
+                            cameraHealEpoch++
+                        } else if (st.running) {
+                            scope.launch(Dispatchers.IO) {
+                                LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
+                            }
+                        }
+                        postTouchToast("Пульт ПК: Скидання (1× Авто)")
+                    } else {
+                        var toastMsg: String? = null
+                        if (st.remLens in 0..3) {
+                            when (st.remLens) {
+                                3 -> {
+                                    val wasFront = (ui.source == CaptureSource.FRONT_CAM)
+                                    proState = proState.copy(lens = "Front", zoomRatio = 1.0f)
+                                    cameraStreamer.setZoomRatio(1.0f)
+                                    if (!wasFront) {
+                                        ui = ui.copy(source = CaptureSource.FRONT_CAM)
+                                    } else if (st.running) {
+                                        scope.launch(Dispatchers.IO) {
+                                            LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
+                                        }
+                                    }
+                                    toastMsg = "Пульт ПК: Front"
+                                }
+                                else -> {
+                                    val (lbl, z) = when (st.remLens) {
+                                        1 -> "0.5x" to 0.5f
+                                        2 -> "5x" to 5.0f
+                                        else -> "1x" to 1.0f
+                                    }
+                                    val effZoom = if (st.remZoomX100 in 50..800) (st.remZoomX100 / 100f) else z
+                                    val wasFront = (ui.source == CaptureSource.FRONT_CAM)
+                                    val reopen = !wasFront && cameraStreamer.needsSessionReopenForZoom(effZoom)
+                                    proState = proState.copy(lens = lbl, zoomRatio = effZoom)
+                                    cameraStreamer.setZoomRatio(effZoom)
+                                    if (wasFront) {
+                                        ui = ui.copy(source = CaptureSource.BACK_CAM)
+                                    } else if (reopen) {
+                                        cameraHealEpoch++
+                                    } else if (st.running) {
+                                        scope.launch(Dispatchers.IO) {
+                                            LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
+                                        }
+                                    }
+                                    toastMsg = "Пульт ПК: Лінза ${lbl.replace("x", "×")}"
+                                }
+                            }
+                        } else if (st.remZoomX100 in 50..800) {
+                            val z = st.remZoomX100 / 100f
+                            val reopen = (ui.source == CaptureSource.BACK_CAM) && cameraStreamer.needsSessionReopenForZoom(z)
+                            proState = proState.copy(zoomRatio = z)
+                            cameraStreamer.setZoomRatio(z)
+                            if (reopen) cameraHealEpoch++
+                            toastMsg = String.format("Пульт ПК: Зум %.1f×", z)
+                        }
+                        if (st.remEvX10 in -30..30) {
+                            val ev = st.remEvX10 / 10f
+                            proState = proState.copy(exposureEv = ev)
+                            cameraStreamer.setExposureCompensationEv(ev)
+                            if (toastMsg == null) {
+                                val sgn = if (ev >= 0f) "+" else ""
+                                toastMsg = String.format("Пульт ПК: %s%.1f EV", sgn, ev)
+                            }
+                        }
+                        if (st.remAeLock == 0 || st.remAeLock == 1) {
+                            cameraStreamer.setAeLock(st.remAeLock == 1)
+                            if (toastMsg == null) {
+                                toastMsg = if (st.remAeLock == 1) "Пульт ПК: AE Lock" else "Пульт ПК: AE Авто"
+                            }
+                        }
+                        when (st.remAfMode) {
+                            1 -> {
+                                proState = proState.copy(focusLocked = false)
+                                cameraStreamer.resetAutoFocusAndExposure()
+                                if (st.remEvX10 in -30..30) {
+                                    cameraStreamer.setExposureCompensationEv(st.remEvX10 / 10f)
+                                }
+                                if (toastMsg == null) toastMsg = "Пульт ПК: Автофокус"
+                            }
+                            2 -> {
+                                proState = proState.copy(focusLocked = true)
+                                cameraStreamer.focusAndMeterAt(0.5f, 0.5f, lockAfter = true)
+                                if (toastMsg == null) toastMsg = "Пульт ПК: AF Lock"
+                            }
+                            3 -> {
+                                val fNorm = (st.remFocusPermil.coerceIn(0, 1000)) / 1000f
+                                proState = proState.copy(focusLocked = true, focusDist = fNorm)
+                                cameraStreamer.setManualFocusNormalized(fNorm)
+                                if (toastMsg == null) toastMsg = "Пульт ПК: Фокус ${(fNorm * 100).toInt()}%"
+                            }
+                        }
+                        if (toastMsg != null) postTouchToast(toastMsg)
+                    }
+                }
 
                 if (st.running && (!prevRunning || st.sessionRev != lastHandledRev)) {
                     lastHandledRev = st.sessionRev
@@ -1105,7 +1220,7 @@ fun BroadcastScreen(
                         }
                     }
                 }
-                delay(250L)
+                delay(if (st.running) 120L else 250L)
             }
         }
         onDispose {
@@ -2143,10 +2258,13 @@ fun BroadcastScreen(
                                             .background(if (active) Studio.accentSoft else Color.Transparent, RoundedCornerShape(999.dp))
                                             .clickableNoRipple {
                                                 val wasFront = (ui.source == CaptureSource.FRONT_CAM)
+                                                val reopen = !wasFront && cameraStreamer.needsSessionReopenForZoom(z)
                                                 proState = proState.copy(lens = lbl.replace("×", "x"), zoomRatio = z)
                                                 cameraStreamer.setZoomRatio(z)
                                                 if (wasFront) {
                                                     ui = ui.copy(source = CaptureSource.BACK_CAM)
+                                                } else if (reopen) {
+                                                    cameraHealEpoch++
                                                 } else if (ullcLiveState.running) {
                                                     scope.launch(Dispatchers.IO) {
                                                         LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)

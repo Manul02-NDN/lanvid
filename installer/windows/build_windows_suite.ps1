@@ -14,6 +14,7 @@ param(
   [string]$IntercomDir = "",
   [string]$ObsDir = "",
   [string]$CrossLinkDir = "",
+  [string]$UllcDir = "",
   [string]$AndroidApk = "",
   [string]$OutDir = "",
   [string]$Version = "",
@@ -32,6 +33,7 @@ if (-not $MonitorDir)   { $MonitorDir = Join-Path (Split-Path -Parent $Root) "La
 if (-not $IntercomDir)  { $IntercomDir = Join-Path (Split-Path -Parent $Root) "LanVid-Intercom" }
 if (-not $ObsDir)       { $ObsDir = Join-Path (Split-Path -Parent $Root) "obs-lanvid" }
 if (-not $CrossLinkDir) { $CrossLinkDir = Join-Path (Split-Path -Parent $Root) "CrossLink" }
+if (-not $UllcDir)      { $UllcDir = Join-Path (Split-Path -Parent $Root) "ullc-codec" }
 
 foreach ($d in @($MonitorDir, $IntercomDir, $ObsDir, $CrossLinkDir)) {
   if (-not (Test-Path $d)) { throw "Required repository directory not found: $d" }
@@ -125,10 +127,16 @@ Copy-Item "$Root\sdk\README.md" "$Stage\SDK\CrossLinkSDK\"
 
 # 2. Build & Test LanVid Monitor
 Write-Host "=== [2/7] Building & Testing LanVid Monitor ==="
-cmake -S $MonitorDir -B "$BuildRoot\monitor-build" -G Ninja `
-  -DCMAKE_BUILD_TYPE=Release `
-  -DLVM_BUILD_UI=ON `
+$monArgs = @(
+  "-S", $MonitorDir, "-B", "$BuildRoot\monitor-build", "-G", "Ninja",
+  "-DCMAKE_BUILD_TYPE=Release",
+  "-DLVM_BUILD_UI=ON",
   "-DLANVID_SDK_DIR=$SdkInstall"
+)
+if ($UllcDir -and (Test-Path "$UllcDir\CMakeLists.txt")) {
+  $monArgs += @("-DULLC_SOURCE_DIR=$UllcDir", "-DULLC_BUILD_TESTS=OFF", "-DULLC_BUILD_BENCH=OFF")
+}
+& cmake @monArgs
 if ($LASTEXITCODE -ne 0) { throw "LanVid Monitor configure failed" }
 cmake --build "$BuildRoot\monitor-build" --parallel
 if ($LASTEXITCODE -ne 0) { throw "LanVid Monitor build failed" }
@@ -187,7 +195,11 @@ Copy-Item "$CrossLinkDir\README.md" "$Stage\CrossLink\"
 
 # 5. Build & Test obs-lanvid (REAL OBS Studio Plugin obs-lanvid.dll + Control Center)
 Write-Host "=== [5/7] Building & Testing obs-lanvid (Plugin DLL + Control Center) ==="
+$ParentDeps = Join-Path (Split-Path -Parent $Root) "deps"
 $Qt6Dir = Join-Path $ObsDir ".deps\qt6"
+if (-not (Test-Path "$Qt6Dir\bin\Qt6Core.dll") -and (Test-Path "$ParentDeps\qt6\bin\Qt6Core.dll")) {
+  $Qt6Dir = "$ParentDeps\qt6"
+}
 if (-not (Test-Path "$Qt6Dir\bin\Qt6Core.dll")) {
   New-Item -ItemType Directory -Force -Path $Qt6Dir | Out-Null
   $qtZip = Join-Path $BuildRoot "qt6.zip"
@@ -196,46 +208,64 @@ if (-not (Test-Path "$Qt6Dir\bin\Qt6Core.dll")) {
 }
 
 $BuildObsDll = $false
+$LocalObsSdk = "$ParentDeps\obs-sdk"
 $ObsSrcDir = Join-Path $ObsDir ".deps\obs-studio-src"
 $ObsWinLibDir = Join-Path $ObsDir ".deps\obs-win-libs"
+$UseFlatObsSdk = $false
 if (-not $SkipObsPluginDll) {
-  try {
-    if (-not (Test-Path "$ObsSrcDir\libobs\obs-module.h")) {
-      New-Item -ItemType Directory -Force -Path $ObsSrcDir | Out-Null
-      $obsSrcTgz = Join-Path $BuildRoot "obs-src.tar.gz"
-      Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/archive/refs/tags/31.1.1.tar.gz" -OutFile $obsSrcTgz
-      & tar -xzf $obsSrcTgz --strip-components=1 -C $ObsSrcDir obs-studio-31.1.1/libobs obs-studio-31.1.1/frontend/api
+  if ((Test-Path "$LocalObsSdk\include\obs-module.h") -and (Test-Path "$LocalObsSdk\lib\obs.lib") -and (Test-Path "$LocalObsSdk\lib\obs-frontend-api.lib")) {
+    $UseFlatObsSdk = $true
+    $BuildObsDll = $true
+  } else {
+    try {
+      if (-not (Test-Path "$ObsSrcDir\libobs\obs-module.h")) {
+        New-Item -ItemType Directory -Force -Path $ObsSrcDir | Out-Null
+        $obsSrcTgz = Join-Path $BuildRoot "obs-src.tar.gz"
+        Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/archive/refs/tags/31.1.1.tar.gz" -OutFile $obsSrcTgz
+        & tar -xzf $obsSrcTgz --strip-components=1 -C $ObsSrcDir obs-studio-31.1.1/libobs obs-studio-31.1.1/frontend/api
+      }
+      if (-not (Test-Path "$ObsWinLibDir\obs.lib") -or -not (Test-Path "$ObsWinLibDir\obs-frontend-api.lib")) {
+        New-Item -ItemType Directory -Force -Path $ObsWinLibDir | Out-Null
+        $obsWinZip = Join-Path $BuildRoot "obs-win64.zip"
+        $obsWinExt = Join-Path $BuildRoot "obs-win64"
+        Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-Windows-x64.zip" -OutFile $obsWinZip
+        Expand-Archive -Path $obsWinZip -DestinationPath $obsWinExt -Force
+        New-ImportLibFromDll "$obsWinExt\bin\64bit\obs.dll" "$ObsWinLibDir\obs.lib" "$ObsWinLibDir\obs.def"
+        New-ImportLibFromDll "$obsWinExt\bin\64bit\obs-frontend-api.dll" "$ObsWinLibDir\obs-frontend-api.lib" "$ObsWinLibDir\obs-frontend-api.def"
+      }
+      if ((Test-Path "$ObsWinLibDir\obs.lib") -and (Test-Path "$ObsWinLibDir\obs-frontend-api.lib")) {
+        $BuildObsDll = $true
+      }
+    } catch {
+      Write-Warning "Could not prepare Windows OBS import libs ($_). Falling back to standalone Control Center only."
+      $BuildObsDll = $false
     }
-    if (-not (Test-Path "$ObsWinLibDir\obs.lib") -or -not (Test-Path "$ObsWinLibDir\obs-frontend-api.lib")) {
-      New-Item -ItemType Directory -Force -Path $ObsWinLibDir | Out-Null
-      $obsWinZip = Join-Path $BuildRoot "obs-win64.zip"
-      $obsWinExt = Join-Path $BuildRoot "obs-win64"
-      Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-Windows-x64.zip" -OutFile $obsWinZip
-      Expand-Archive -Path $obsWinZip -DestinationPath $obsWinExt -Force
-      New-ImportLibFromDll "$obsWinExt\bin\64bit\obs.dll" "$ObsWinLibDir\obs.lib" "$ObsWinLibDir\obs.def"
-      New-ImportLibFromDll "$obsWinExt\bin\64bit\obs-frontend-api.dll" "$ObsWinLibDir\obs-frontend-api.lib" "$ObsWinLibDir\obs-frontend-api.def"
-    }
-    if ((Test-Path "$ObsWinLibDir\obs.lib") -and (Test-Path "$ObsWinLibDir\obs-frontend-api.lib")) {
-      $BuildObsDll = $true
-    }
-  } catch {
-    Write-Warning "Could not prepare Windows OBS import libs ($_). Falling back to standalone Control Center only."
-    $BuildObsDll = $false
   }
 }
 
 $obsPluginFlag = if ($BuildObsDll) { "ON" } else { "OFF" }
 Write-Host "obs-lanvid Windows plugin DLL build: $obsPluginFlag"
-cmake -S $ObsDir -B "$BuildRoot\obs-build" -G Ninja `
-  -DCMAKE_BUILD_TYPE=RelWithDebInfo `
-  "-DCMAKE_PREFIX_PATH=$Qt6Dir" `
-  "-DOBS_STUDIO_SRC_DIR=$ObsSrcDir" `
-  "-DOBS_WIN_LIB_DIR=$ObsWinLibDir" `
-  "-DOBS_LANVID_BUILD_PLUGIN=$obsPluginFlag" `
-  -DOBS_LANVID_BUILD_PREVIEW=ON `
-  -DOBS_LANVID_ENABLE_SDK=ON `
-  -DOBS_LANVID_BUILD_TESTS=ON `
+$obsArgs = @(
+  "-S", $ObsDir, "-B", "$BuildRoot\obs-build", "-G", "Ninja",
+  "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+  "-DCMAKE_PREFIX_PATH=$Qt6Dir",
+  "-DOBS_LANVID_BUILD_PLUGIN=$obsPluginFlag",
+  "-DOBS_LANVID_BUILD_PREVIEW=ON",
+  "-DOBS_LANVID_ENABLE_SDK=ON",
+  "-DOBS_LANVID_ENABLE_ULLC=ON",
+  "-DOBS_LANVID_BUILD_TESTS=ON",
   "-DLANVID_SDK_DIR=$SdkInstall"
+)
+if ($UseFlatObsSdk) {
+  $obsArgs += "-DOBS_SDK_DIR=$LocalObsSdk"
+} else {
+  $obsArgs += "-DOBS_STUDIO_SRC_DIR=$ObsSrcDir"
+  $obsArgs += "-DOBS_WIN_LIB_DIR=$ObsWinLibDir"
+}
+if ($UllcDir -and (Test-Path "$UllcDir\CMakeLists.txt")) {
+  $obsArgs += @("-DULLC_CODEC_DIR=$UllcDir", "-DULLC_BUILD_TESTS=OFF", "-DULLC_BUILD_BENCH=OFF")
+}
+& cmake @obsArgs
 if ($LASTEXITCODE -ne 0) { throw "obs-lanvid configure failed" }
 cmake --build "$BuildRoot\obs-build" --parallel
 if ($LASTEXITCODE -ne 0) { throw "obs-lanvid build failed" }
@@ -252,10 +282,11 @@ Copy-Item "$ObsDir\README.md" "$Stage\OBS\"
 
 if ($BuildObsDll -and (Test-Path "$BuildRoot\obs-build\obs-lanvid.dll")) {
   Copy-Item "$BuildRoot\obs-build\obs-lanvid.dll" "$Stage\OBSPlugin\bin\64bit\"
+  Get-ChildItem "$SdkInstall\bin" -Filter "*lanvid*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\OBSPlugin\bin\64bit\"
   if (Test-Path "$ObsDir\data") {
     Copy-Item -Recurse -Force "$ObsDir\data\*" "$Stage\OBSPlugin\data\"
   }
-  Write-Host "[OK] Staged real Windows OBS Studio plugin: obs-lanvid.dll + locale data"
+  Write-Host "[OK] Staged real Windows OBS Studio plugin: obs-lanvid.dll + lanvid_core.dll + locale data"
 }
 
 # 6. Bundle VC++ 2015-2022 x64 Redistributable + lanvid-doctor + CLI Shims
@@ -300,8 +331,13 @@ LanVid Camera Mobile Apps (v$Version)
 
 Copy-Item "$Root\installer\README.md" "$Stage\README.md"
 
-$Iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-if (-not (Test-Path $Iscc)) {
+$IsccCandidates = @(
+  "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+  "C:\Program Files\Inno Setup 6\ISCC.exe",
+  (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+)
+$Iscc = $IsccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $Iscc) {
   $found = Get-Command iscc -ErrorAction SilentlyContinue
   if ($found) { $Iscc = $found.Source } else { throw "Inno Setup 6 (ISCC.exe) not found." }
 }

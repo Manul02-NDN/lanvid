@@ -193,6 +193,10 @@ jobs:
         with:
           repository: Manul02-NDN/CrossLink
           path: .suite-repos/CrossLink
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ullc-codec
+          path: .suite-repos/ullc-codec
       - uses: actions/download-artifact@v4
         with:
           name: suite-android-apk
@@ -208,6 +212,7 @@ jobs:
             -IntercomDir "$PWD\.suite-repos\LanVid-Intercom" `
             -ObsDir "$PWD\.suite-repos\obs-lanvid" `
             -CrossLinkDir "$PWD\.suite-repos\CrossLink" `
+            -UllcDir "$PWD\.suite-repos\ullc-codec" `
             -AndroidApk "$PWD\.suite-repos\apk\LanVid-Camera-v$env:V-android.apk" `
             -Version "$env:V"
       - uses: actions/upload-artifact@v4

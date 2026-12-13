@@ -125,8 +125,13 @@ TEST(ullc_lvsp_tcp_start_reconfig_epoch_stop_and_discovery) {
         std::atomic<int>      starts{0};
         std::atomic<int>      reconfigs{0};
         std::atomic<int>      stops{0};
+        std::atomic<int>      cam_ctrls{0};
         std::atomic<uint32_t> last_kbps{0};
         std::atomic<uint32_t> last_w{0};
+        std::atomic<uint8_t>  last_lens{255};
+        std::atomic<uint16_t> last_zoom{0};
+        std::atomic<int16_t>  last_ev{-32768};
+        std::atomic<uint8_t>  last_af{0};
         std::string           got_rx_ip;
     } ctx;
 
@@ -162,6 +167,18 @@ TEST(ullc_lvsp_tcp_start_reconfig_epoch_stop_and_discovery) {
         [](const LV_UllcStopCmd*, void* ud) {
             auto* c = static_cast<CamCtx*>(ud);
             c->stops.fetch_add(1);
+        },
+        &ctx);
+
+    lv_ullc_cam_server_set_camera_ctrl_callback(
+        srv,
+        [](const LV_UllcCameraCtrlCmd* cmd, void* ud) {
+            auto* c = static_cast<CamCtx*>(ud);
+            c->last_lens.store(cmd->lens);
+            c->last_zoom.store(cmd->zoom_x100);
+            c->last_ev.store(cmd->ev_x10);
+            c->last_af.store(cmd->af_mode);
+            c->cam_ctrls.fetch_add(1);
         },
         &ctx);
 
@@ -261,6 +278,43 @@ TEST(ullc_lvsp_tcp_start_reconfig_epoch_stop_and_discovery) {
     CHECK(rx_ep.epoch_id == 2u);
     CHECK(rx_ep.thermal_level == 3u);
     CHECK(rx_ep.tx_frames_sent == 128ull);
+
+    // 4b) Studio -> Camera remote camera control (persistent Primary socket + concurrent stateless Secondary direct)
+    LV_UllcCameraCtrlCmd ccmd1{};
+    lv_ullc_camera_ctrl_init(&ccmd1);
+    ccmd1.stream_id = qcam.stream_id;
+    ccmd1.lens      = LV_ULLC_CAM_LENS_TELE;
+    ccmd1.zoom_x100 = 500u;
+    ccmd1.ev_x10    = -10;
+    ccmd1.af_mode   = LV_ULLC_CAM_AF_LOCK;
+    ccmd1.ctrl_seq  = 1u;
+    REQUIRE(lv_ullc_pc_client_send_camera_ctrl(cli, &ccmd1) == LV_OK);
+    for (int w = 0; w < 40 && ctx.cam_ctrls.load() < 1; ++w) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(ctx.cam_ctrls.load() == 1);
+    CHECK(ctx.last_lens.load() == LV_ULLC_CAM_LENS_TELE);
+    CHECK(ctx.last_zoom.load() == 500u);
+    CHECK(ctx.last_ev.load() == -10);
+    CHECK(ctx.last_af.load() == LV_ULLC_CAM_AF_LOCK);
+
+    LV_UllcCameraCtrlCmd ccmd2{};
+    lv_ullc_camera_ctrl_init(&ccmd2);
+    ccmd2.stream_id = qcam.stream_id;
+    ccmd2.lens      = LV_ULLC_CAM_LENS_ULTRAWIDE;
+    ccmd2.zoom_x100 = 50u;
+    ccmd2.ev_x10    = 15;
+    ccmd2.af_mode   = LV_ULLC_CAM_AF_AUTO;
+    ccmd2.ctrl_seq  = 2u;
+    REQUIRE(lv_ullc_pc_client_send_camera_ctrl_direct("127.0.0.1", cam_port, &ccmd2, 500) == LV_OK);
+    for (int w = 0; w < 40 && ctx.cam_ctrls.load() < 2; ++w) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(ctx.cam_ctrls.load() == 2);
+    CHECK(ctx.last_lens.load() == LV_ULLC_CAM_LENS_ULTRAWIDE);
+    CHECK(ctx.last_zoom.load() == 50u);
+    CHECK(ctx.last_ev.load() == 15);
+    CHECK(ctx.last_af.load() == LV_ULLC_CAM_AF_AUTO);
 
     lv_ullc_pc_client_destroy(cli);
 

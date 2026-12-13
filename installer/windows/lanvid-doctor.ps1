@@ -79,7 +79,7 @@ if ($vcReg -and $vcReg.Installed -eq 1) {
   }
 }
 
-# OBS Studio detection
+# OBS Studio & Discrete GPU detection
 $obsExe = @(
   "$env:ProgramFiles\obs-studio\bin\64bit\obs64.exe",
   "${env:ProgramFiles(x86)}\obs-studio\bin\64bit\obs64.exe"
@@ -91,6 +91,17 @@ if ($obsExe) {
 } else {
   Write-Warn "OBS Studio не знайдено у Program Files (якщо потрібен OBS-плагін, встановіть OBS Studio 30+)"
 }
+
+try {
+  $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
+  $discreteGpus = @($gpus | Where-Object { $_.Name -match 'NVIDIA|Radeon|AMD|Arc' -and $_.AdapterRAM -ge 1500000000 })
+  if ($discreteGpus.Count -gt 0) {
+    $gNames = ($discreteGpus | ForEach-Object { "$($_.Name) ($($_.DriverVersion))" }) -join "; "
+    Write-Ok "Дискретні GPU для D3D11 Zero-Copy ULLC: $gNames"
+  } elseif ($gpus.Count -gt 0) {
+    Write-Warn "Виявлено лише інтегровану/базову графіку ($(($gpus | ForEach-Object { $_.Name }) -join ', ')) — для 4 камер 1080p60 рекомендовано дискретну відеокарту"
+  }
+} catch {}
 
 # ------------------------------------------------------------------------------
 # 2. Installed Suite Components & Drivers
@@ -113,17 +124,35 @@ if ($InstallDir) {
   }
 }
 
-# OBS Plugin DLL
-$obsPluginDll = "$env:ProgramData\obs-studio\plugins\obs-lanvid\bin\64bit\obs-lanvid.dll"
+# OBS Plugin DLL + paired lanvid_core.dll
+$obsPluginDir = "$env:ProgramData\obs-studio\plugins\obs-lanvid\bin\64bit"
+$obsPluginDll = "$obsPluginDir\obs-lanvid.dll"
+$obsCoreDll   = "$obsPluginDir\lanvid_core.dll"
 $obsLegacyDll = "$env:ProgramFiles\obs-studio\obs-plugins\64bit\obs-lanvid.dll"
+$obsUserDll   = "$env:APPDATA\obs-studio\plugins\obs-lanvid\bin\64bit\obs-lanvid.dll"
 if (Test-Path $obsPluginDll) {
-  Write-Ok "OBS плагін obs-lanvid.dll встановлено глобально ($obsPluginDll)"
-  if (Test-Path $obsLegacyDll) {
-    if ($Fix -and $IsAdmin) {
-      Remove-Item -Force $obsLegacyDll -ErrorAction SilentlyContinue
-      Write-Ok "Видалено застарілий дублікат $obsLegacyDll"
+  $dllHash = (Get-FileHash -Algorithm SHA256 $obsPluginDll).Hash.Substring(0, 12)
+  Write-Ok "OBS плагін obs-lanvid.dll встановлено глобально ($obsPluginDll, SHA256:$dllHash...)"
+  if (Test-Path $obsCoreDll) {
+    Write-Ok "Парна бібліотека lanvid_core.dll присутня поруч з obs-lanvid.dll"
+  } else {
+    $srcCore = if ($InstallDir -and (Test-Path "$InstallDir\SDK\LanVidSDK\bin\lanvid_core.dll")) { "$InstallDir\SDK\LanVidSDK\bin\lanvid_core.dll" }
+               elseif ($InstallDir -and (Test-Path "$InstallDir\Monitor\lanvid_core.dll")) { "$InstallDir\Monitor\lanvid_core.dll" } else { "" }
+    if ($Fix -and $IsAdmin -and $srcCore) {
+      Copy-Item -Force $srcCore $obsCoreDll
+      Write-Ok "Скопійовано lanvid_core.dll у $obsPluginDir"
     } else {
-      Write-Warn "Знайдено старий дублікат $obsLegacyDll (запустіть lanvid-doctor -Fix від адміністратора)"
+      Write-Warn "lanvid_core.dll відсутня поруч з obs-lanvid.dll у $obsPluginDir (запустіть lanvid-doctor -Fix від адміністратора)"
+    }
+  }
+  foreach ($dup in @($obsLegacyDll, $obsUserDll)) {
+    if (Test-Path $dup) {
+      if ($Fix -and $IsAdmin) {
+        Remove-Item -Force $dup -ErrorAction SilentlyContinue
+        Write-Ok "Видалено застарілий дублікат $dup"
+      } else {
+        Write-Warn "Знайдено старий дублікат $dup (запустіть lanvid-doctor -Fix від адміністратора)"
+      }
     }
   }
 } else {
@@ -187,23 +216,49 @@ try {
   }
 } catch {}
 
+# QWAVE service & DSCP 48 (CS6) QoS policies for ULLC C(t) feedback
+$qosScript = @(
+  (Join-Path $PSScriptRoot "setup_windows_qos_firewall.ps1"),
+  (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) "scripts\setup_windows_qos_firewall.ps1")
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+$qwaveSvc = Get-Service -Name QWAVE -ErrorAction SilentlyContinue
+$qosObs   = Get-NetQosPolicy -Name "LanVid Ct CS6 OBS" -ErrorAction SilentlyContinue
+$qosMon   = Get-NetQosPolicy -Name "LanVid Ct CS6 Monitor" -ErrorAction SilentlyContinue
+$fwUllc   = Get-NetFirewallRule -DisplayName "LanVid ULLC UDP 51220-51235" -ErrorAction SilentlyContinue
+
+if (($qwaveSvc -and $qwaveSvc.Status -eq "Running") -and $qosObs -and $qosMon -and $fwUllc) {
+  Write-Ok "ULLC QoS & Firewall: QWAVE Running, NetQosPolicy DSCP 48 (OBS + Monitor) та UDP 51220-51235 активні"
+} elseif ($Fix -and $IsAdmin -and $qosScript) {
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $qosScript | Out-Null
+  Write-Ok "ULLC QoS (QWAVE + DSCP 48 CS6) та брандмауер UDP 51220-51235 / LVSP 5028-5029 налаштовано"
+} else {
+  if ($qwaveSvc -and $qwaveSvc.Status -ne "Running") {
+    Write-Warn "Служба QWAVE зупинена ($($qwaveSvc.Status)) — зворотний канал C(t) працює без пріоритету CS6 / DSCP 48 (lanvid-doctor -Fix)"
+  }
+  if (-not $fwUllc) {
+    Write-Warn "Правило Windows Firewall 'LanVid ULLC UDP 51220-51235' відсутнє (запустіть від адміністратора: lanvid-doctor -Fix)"
+  }
+}
+
 # Firewall rules
 $fwRule = Get-NetFirewallRule -DisplayName "LanVid & CrossLink Suite UDP" -ErrorAction SilentlyContinue
-if ($fwRule) {
-  Write-Ok "Windows Defender Firewall: правило 'LanVid & CrossLink Suite UDP' (5000, 5004-5024, 5099, 5353) активне"
+$fwDevRule = Get-NetFirewallRule -DisplayName "LanVid Studio Audio Tally Discovery*" -ErrorAction SilentlyContinue
+if ($fwRule -or ($fwDevRule -and $fwUllc)) {
+  Write-Ok "Windows Defender Firewall: правила LanVid Studio & ULLC UDP (5000-5100, 5353, 51220-51235) активні"
 } else {
   if ($Fix -and $IsAdmin) {
-    & netsh.exe advfirewall firewall add rule name="LanVid & CrossLink Suite UDP" dir=in action=allow protocol=UDP localport=5000,5004-5024,5099,5353 profile=private,domain | Out-Null
-    & netsh.exe advfirewall firewall add rule name="LanVid & CrossLink Suite UDP Out" dir=out action=allow protocol=UDP remoteport=5000,5004-5024,5099,5353 profile=private,domain | Out-Null
+    & netsh.exe advfirewall firewall add rule name="LanVid & CrossLink Suite UDP" dir=in action=allow protocol=UDP localport=5000,5004-5028,5099,5353,51220-51235 profile=any | Out-Null
+    & netsh.exe advfirewall firewall add rule name="LanVid & CrossLink Suite UDP Out" dir=out action=allow protocol=UDP remoteport=5000,5004-5028,5099,5353,51220-51235 profile=any | Out-Null
     if ($InstallDir) {
       foreach ($exe in @("$InstallDir\Monitor\LanVidMonitor.exe", "$InstallDir\Intercom\LanVidIntercom.exe", "$InstallDir\CrossLink\CrossLinkController.exe", "$InstallDir\OBS-LanVid\lanvid_obs_ui_preview.exe")) {
         if (Test-Path $exe) {
           $bn = [System.IO.Path]::GetFileNameWithoutExtension($exe)
-          & netsh.exe advfirewall firewall add rule name="LanVid Suite - $bn" dir=in action=allow program="$exe" enable=yes profile=private,domain | Out-Null
+          & netsh.exe advfirewall firewall add rule name="LanVid Suite - $bn" dir=in action=allow program="$exe" enable=yes profile=any | Out-Null
         }
       }
     }
-    Write-Ok "Windows Defender Firewall: усі правила LanVid & CrossLink додано"
+    Write-Ok "Windows Defender Firewall: усі правила LanVid & CrossLink (Profile Any) додано"
   } else {
     Write-Warn "Правило Windows Firewall 'LanVid & CrossLink Suite UDP' відсутнє (запустіть від адміністратора: lanvid-doctor -Fix)"
   }
@@ -211,7 +266,7 @@ if ($fwRule) {
 
 # UDP port conflicts
 try {
-  $ports = @(5000, 5004, 5006, 5020, 5021, 5022, 5023, 5099)
+  $ports = @(5000, 5004, 5006, 5020, 5021, 5022, 5023, 5028, 5099, 51220, 51221, 51222, 51223)
   $busy = @()
   $endpoints = Get-NetUDPEndpoint -ErrorAction SilentlyContinue | Where-Object { $ports -contains $_.LocalPort }
   foreach ($ep in $endpoints) {

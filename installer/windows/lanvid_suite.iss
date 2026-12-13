@@ -64,7 +64,7 @@ Name: "sysconfig";      Description: "Zero-Config OS Setup (VC++ Runtime, Window
 
 [Tasks]
 Name: "desktopicon"; Description: "Create Desktop shortcuts (Створити ярлики на робочому столі)"; GroupDescription: "Shortcuts:"
-Name: "firewall";    Description: "Automatically allow LanVid & CrossLink apps and UDP ports (5000, 5004-5024, 5099, 5353) in Windows Firewall"; GroupDescription: "Zero-Config Network:"; Components: sysconfig
+Name: "firewall";    Description: "Automatically configure ULLC QoS (DSCP 48 / QWAVE) and Windows Firewall ports (51220-51235, 5028-5029, 5000-5099, 5353)"; GroupDescription: "Zero-Config Network:"; Components: sysconfig
 Name: "addpath";     Description: "Add LanVid CLI tools & lanvid-doctor to system PATH"; GroupDescription: "Zero-Config Environment:"; Components: sysconfig
 Name: "envsdk";      Description: "Set LANVID_SDK_DIR and CROSSLINK_SDK_DIR environment variables"; GroupDescription: "Developer SDK:"; Components: sdk
 
@@ -134,23 +134,23 @@ Filename: "cmd.exe"; Parameters: "/c if exist ""%ProgramFiles%\obs-studio\obs-pl
 ;     qWAVE service Automatic, inbound UDP 51220-51235. Idempotent, safe on every upgrade.
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\setup_windows_qos_firewall.ps1"""; StatusMsg: "Configuring ULLC QoS (DSCP 48) and firewall..."; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
 
-; 3. Configure Windows Defender Firewall rules (UDP ports + per-app executables + OBS if installed)
+; 3. Configure Windows Defender Firewall rules (UDP/TCP ports + per-app executables, profile=any so Public Wi-Fi never blocks cameras)
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid & CrossLink Suite UDP"""; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid & CrossLink Suite UDP"" dir=in action=allow protocol=UDP localport=5000,5004-5024,5099,5353 profile=private,domain"; StatusMsg: "Configuring Windows Firewall for LanVid & CrossLink UDP..."; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid & CrossLink Suite UDP"" dir=in action=allow protocol=UDP localport=5000,5004-5028,5099,5353,51220-51235 profile=any"; StatusMsg: "Configuring Windows Firewall for LanVid & CrossLink UDP..."; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid & CrossLink Suite UDP Out"""; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid & CrossLink Suite UDP Out"" dir=out action=allow protocol=UDP remoteport=5000,5004-5024,5099,5353 profile=private,domain"; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid & CrossLink Suite UDP Out"" dir=out action=allow protocol=UDP remoteport=5000,5004-5028,5099,5353,51220-51235 profile=any"; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
 
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - Monitor"""; Components: monitor; Tasks: firewall; Flags: runhidden waituntilterminated
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - Monitor"" dir=in action=allow program=""{app}\Monitor\LanVidMonitor.exe"" enable=yes profile=private,domain"; Components: monitor; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - Monitor"" dir=in action=allow program=""{app}\Monitor\LanVidMonitor.exe"" enable=yes profile=any"; Components: monitor; Tasks: firewall; Flags: runhidden waituntilterminated
 
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - Intercom"""; Components: intercom; Tasks: firewall; Flags: runhidden waituntilterminated
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - Intercom"" dir=in action=allow program=""{app}\Intercom\LanVidIntercom.exe"" enable=yes profile=private,domain"; Components: intercom; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - Intercom"" dir=in action=allow program=""{app}\Intercom\LanVidIntercom.exe"" enable=yes profile=any"; Components: intercom; Tasks: firewall; Flags: runhidden waituntilterminated
 
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - CrossLink"""; Components: crosslink; Tasks: firewall; Flags: runhidden waituntilterminated
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - CrossLink"" dir=in action=allow program=""{app}\CrossLink\CrossLinkController.exe"" enable=yes profile=private,domain"; Components: crosslink; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - CrossLink"" dir=in action=allow program=""{app}\CrossLink\CrossLinkController.exe"" enable=yes profile=any"; Components: crosslink; Tasks: firewall; Flags: runhidden waituntilterminated
 
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - OBS Control Center"""; Components: obs; Tasks: firewall; Flags: runhidden waituntilterminated
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - OBS Control Center"" dir=in action=allow program=""{app}\OBS-LanVid\lanvid_obs_ui_preview.exe"" enable=yes profile=private,domain"; Components: obs; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - OBS Control Center"" dir=in action=allow program=""{app}\OBS-LanVid\lanvid_obs_ui_preview.exe"" enable=yes profile=any"; Components: obs; Tasks: firewall; Flags: runhidden waituntilterminated
 
 ; 4. Post-install interactive Doctor & Launch options
 Filename: "powershell.exe"; Parameters: "-NoExit -NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\lanvid-doctor.ps1"" -InstallDir ""{app}"""; Description: "Run LanVid Doctor to verify everything is ready (Перевірити готовність системи)"; Components: sysconfig; Flags: nowait postinstall skipifsilent

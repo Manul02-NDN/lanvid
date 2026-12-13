@@ -472,6 +472,7 @@ typedef struct LvUllcPcClientHandle  LvUllcPcClientHandle;
 typedef int  (*LV_UllcOnStartCallback)(const LV_UllcStartCmd* cmd, LV_UllcStartAck* out_ack, void* user_data);
 typedef void (*LV_UllcOnReconfigCallback)(const LV_UllcReconfigCmd* cmd, void* user_data);
 typedef void (*LV_UllcOnStopCallback)(const LV_UllcStopCmd* cmd, void* user_data);
+typedef void (*LV_UllcOnCameraCtrlCallback)(const LV_UllcCameraCtrlCmd* cmd, void* user_data);
 
 /* Deterministic 16-bit canonical stream_id = fnv1a_16_nonzero(camera_uuid) in [1..65535]. */
 LV_API uint16_t lv_ullc_stream_id_from_uuid(const char* camera_uuid);
@@ -488,6 +489,9 @@ LV_API void     lv_ullc_cam_server_set_callbacks(LvUllcCamServerHandle*    srv,
                                                  LV_UllcOnReconfigCallback on_reconfig,
                                                  LV_UllcOnStopCallback     on_stop,
                                                  void*                     user_data);
+LV_API void     lv_ullc_cam_server_set_camera_ctrl_callback(LvUllcCamServerHandle*      srv,
+                                                            LV_UllcOnCameraCtrlCallback on_cam_ctrl,
+                                                            void*                       user_data);
 LV_API void     lv_ullc_cam_server_update_state(LvUllcCamServerHandle*   srv,
                                                 uint8_t                  tally_state,
                                                 const LV_UllcEpochInfo*  latest_epoch);
@@ -509,6 +513,8 @@ LV_API int  lv_ullc_pc_client_send_start(LvUllcPcClientHandle*  cli,
                                          int                    timeout_ms);
 LV_API int  lv_ullc_pc_client_send_reconfig(LvUllcPcClientHandle*     cli,
                                             const LV_UllcReconfigCmd* cmd);
+LV_API int  lv_ullc_pc_client_send_camera_ctrl(LvUllcPcClientHandle*       cli,
+                                               const LV_UllcCameraCtrlCmd* cmd);
 LV_API int  lv_ullc_pc_client_poll_epoch_info(LvUllcPcClientHandle* cli,
                                               LV_UllcEpochInfo*     out_info);
 LV_API int  lv_ullc_pc_client_is_connected(LvUllcPcClientHandle* cli);
@@ -518,6 +524,12 @@ LV_API int  lv_ullc_pc_client_send_stop_direct(const char*           camera_ip,
                                                uint16_t              lvsp_port,
                                                const LV_UllcStopCmd* cmd,
                                                int                   timeout_ms);
+
+/* Direct stateless remote camera control sender (works from both Primary and Secondary PC consumers). */
+LV_API int  lv_ullc_pc_client_send_camera_ctrl_direct(const char*                 camera_ip,
+                                                      uint16_t                    lvsp_port,
+                                                      const LV_UllcCameraCtrlCmd* cmd,
+                                                      int                         timeout_ms);
 
 /* Discovers Standby/Active LanVid Cameras via _lanvid._tcp mDNS/DNS-SD + UDP camera probe. */
 LV_API int  lv_camera_discover(int timeout_ms, LV_DiscoveredCamera* out_cams, int max_cams);

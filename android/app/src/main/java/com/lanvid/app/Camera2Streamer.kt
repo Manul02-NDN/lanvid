@@ -429,9 +429,29 @@ class Camera2Streamer(private val context: Context) {
                 CameraCharacteristics.LENS_FACING_BACK
             }
             val camId = try {
-                mgr.cameraIdList.firstOrNull { id ->
+                val matching = mgr.cameraIdList.filter { id ->
                     mgr.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == targetFacing
-                } ?: mgr.cameraIdList.firstOrNull()
+                }
+                val primaryId = matching.firstOrNull()
+                if (!frontFacing && currentZoomRatio < 0.85f && primaryId != null) {
+                    val pChars = mgr.getCameraCharacteristics(primaryId)
+                    val zLo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        pChars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower ?: 1.0f
+                    } else 1.0f
+                    if (zLo < 0.85f) {
+                        primaryId
+                    } else {
+                        // Devices without logical <1.0x zoom on cam "0" (e.g. standalone ultra-wide camera ID):
+                        // pick the rear camera with the shortest focal length.
+                        matching.minByOrNull { id ->
+                            mgr.getCameraCharacteristics(id)
+                                .get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                                ?.minOrNull() ?: 999f
+                        } ?: primaryId
+                    }
+                } else {
+                    primaryId ?: mgr.cameraIdList.firstOrNull()
+                }
             } catch (e: Exception) {
                 reportError("Немає доступу до списку камер: ${e.message}")
                 return@post
@@ -505,9 +525,10 @@ class Camera2Streamer(private val context: Context) {
             val useUllcPipeline = (ullcCameraMode || ullcLiveTxActive) && !labCaptureActive
             // For 24 / 25 / 30 fps (`targetFps <= 30`), open a regular unbinned PRIVATE session even on Galaxy S21
             // so the main sensor gets full 33..41 ms low-light exposure and full HQ ISP sharpness.
-            // For 50 / 60 fps (`targetFps > 30`) on S21 (`!hasRegular60`), open ConstrainedHighSpeed 120 -> 60/50.
+            // For 50 / 60 fps (`targetFps > 30`) on S21 (`!hasRegular60`), open ConstrainedHighSpeed 120 -> 60/50
+            // when using >= 1.0x primary lens; fall back cleanly to regular 30 fps PRIVATE session for 0.5x Ultra-Wide.
             val chosenHsRange: Range<Int>? = if (useUllcPipeline &&
-                targetFps > 30 && !hasRegular60 && hsRanges.isNotEmpty()
+                targetFps > 30 && !hasRegular60 && hsRanges.isNotEmpty() && currentZoomRatio >= 0.85f
             ) {
                 hsRanges.firstOrNull { it.lower == 120 && it.upper == 120 }
                     ?: hsRanges.firstOrNull { it.upper == 120 }
@@ -1055,19 +1076,42 @@ class Camera2Streamer(private val context: Context) {
         }
     }
 
+    fun needsSessionReopenForZoom(nextRatio: Float): Boolean {
+        val prevUltra = (currentZoomRatio < 0.85f)
+        val nextUltra = (nextRatio < 0.85f)
+        if (prevUltra == nextUltra) return false
+        synchronized(cameraLock) {
+            val s = session ?: return false
+            if (s is CameraConstrainedHighSpeedCaptureSession) return true
+            val chars = activeChars ?: return false
+            val zLo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower ?: 1.0f
+            } else 1.0f
+            if (zLo >= 0.85f) return true
+            val aeRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+            val hasReg60 = aeRanges.any { it.lower >= 60 && it.upper >= 60 }
+            if (!hasReg60 && prevUltra && !nextUltra) return true
+        }
+        return false
+    }
+
     fun setZoomRatio(ratio: Float) {
+        val prevRatio = currentZoomRatio
         currentZoomRatio = ratio
         val h = synchronized(cameraLock) { bgHandler } ?: return
         h.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
-                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
                 val req = activeReqBuilder ?: return@post
                 val chars = activeChars ?: return@post
                 applyZoomToBuilder(req, chars, ratio)
                 try {
                     submitRepeatingSafe(s, req, labCaptureCallback, h)
-                } catch (_: Exception) {}
+                } catch (_: Exception) {
+                    if (s is CameraConstrainedHighSpeedCaptureSession) {
+                        applyZoomToBuilder(req, chars, prevRatio)
+                    }
+                }
             }
         }
     }
@@ -1121,15 +1165,35 @@ class Camera2Streamer(private val context: Context) {
         h.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
-                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
                 val req = activeReqBuilder ?: return@post
                 val chars = activeChars ?: return@post
                 val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: return@post
                 val step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.333f
                 if (step <= 0f) return@post
+                val prevIdx = req.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION) ?: 0
                 val index = (ev / step).roundToInt().coerceIn(range.lower, range.upper)
                 req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, index)
+                try {
+                    submitRepeatingSafe(s, req, labCaptureCallback, h)
+                } catch (_: Exception) {
+                    if (s is CameraConstrainedHighSpeedCaptureSession) {
+                        req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, prevIdx)
+                    }
+                }
+            }
+        }
+    }
+
+    fun setAeLock(locked: Boolean) {
+        val h = synchronized(cameraLock) { bgHandler } ?: return
+        h.post {
+            synchronized(cameraLock) {
+                val s = session ?: return@post
+                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
+                val req = activeReqBuilder ?: return@post
+                req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                req.set(CaptureRequest.CONTROL_AE_LOCK, locked)
                 try {
                     submitRepeatingSafe(s, req, labCaptureCallback, h)
                 } catch (_: Exception) {}

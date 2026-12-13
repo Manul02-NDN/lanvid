@@ -2644,6 +2644,18 @@ final class CameraEngine: NSObject, ObservableObject {
             },
             ctx
         )
+        lv_ullc_cam_server_set_camera_ctrl_callback(
+            srv,
+            { cmdPtr, userData in
+                guard let cmdPtr, let userData else { return }
+                let ccmd = cmdPtr.pointee
+                let engine = Unmanaged<CameraEngine>.fromOpaque(userData).takeUnretainedValue()
+                Task { @MainActor in
+                    engine.handleLvspCameraCtrlOnMain(cmd: ccmd)
+                }
+            },
+            ctx
+        )
 
         ullcTxLock.lock()
         ullcCamServerHandle = srv
@@ -3404,6 +3416,83 @@ final class CameraEngine: NSObject, ObservableObject {
 
         if ctrl.zoom_x100 >= 100 {
             setDisplayZoom(CGFloat(ctrl.zoom_x100) / 100.0, animated: true, showOverlay: true)
+        }
+    }
+
+    private func handleLvspCameraCtrlOnMain(cmd: LV_UllcCameraCtrlCmd) {
+        isApplyingRemoteSync = true
+        defer { isApplyingRemoteSync = false }
+
+        if (cmd.flags & UInt8(LV_ULLC_CAM_FLAG_RESET_AUTO)) != 0 {
+            if lens != .wide { selectLens(.wide) }
+            setDisplayZoom(1.0, animated: true, showOverlay: false)
+            resetTouchFocusAndExposure()
+            return
+        }
+
+        if cmd.lens <= 3 {
+            let targetLens: CineLens = {
+                switch cmd.lens {
+                case 1: return .ultraWide
+                case 2: return .tele
+                case 3: return .front
+                default: return .wide
+                }
+            }()
+            if targetLens != lens {
+                let prevKey = configuredLensKey
+                selectLens(targetLens)
+                if configuredLensKey == prevKey && codec == .ullc {
+                    var bumped: UInt8 = 0
+                    ullcTxLock.lock()
+                    if let utx = ullcTxHandle, lv_ios_ullc_tx_is_running(utx) != 0 {
+                        bumped = lv_ios_ullc_tx_bump_epoch_lens(utx, 0.0, 0.0, 0.0, 0.0, targetLens == .front ? 1 : 0)
+                    }
+                    ullcTxLock.unlock()
+                    if bumped > 0 {
+                        telemetry.ullcEpochId = bumped
+                        broadcastCurrentUllcEpochInfo()
+                    }
+                }
+            }
+        }
+
+        if cmd.zoom_x100 >= 50 && cmd.zoom_x100 <= 1000 {
+            setDisplayZoom(CGFloat(cmd.zoom_x100) / 100.0, animated: true, showOverlay: true)
+        }
+
+        if cmd.ev_x10 >= -30 && cmd.ev_x10 <= 30 {
+            setExposureBias(Float(cmd.ev_x10) / 10.0, activeDrag: false)
+        }
+
+        if cmd.ae_lock == 0 || cmd.ae_lock == 1 {
+            let lockAe = (cmd.ae_lock == 1)
+            sessionQueue.async { [weak self] in
+                guard let dev = self?.primaryDevice else { return }
+                do {
+                    try dev.lockForConfiguration()
+                    if lockAe, dev.isExposureModeSupported(.locked) {
+                        dev.exposureMode = .locked
+                    } else if !lockAe, dev.isExposureModeSupported(.continuousAutoExposure) {
+                        dev.exposureMode = .continuousAutoExposure
+                    }
+                    dev.unlockForConfiguration()
+                } catch {}
+            }
+        }
+
+        switch cmd.af_mode {
+        case 1:
+            autoFocus = true
+            aeAfLocked = false
+            applyManualCameraControls()
+        case 2:
+            lockFocusAndExposure(atDevicePoint: CGPoint(x: 0.5, y: 0.5), viewNormalizedPoint: CGPoint(x: 0.5, y: 0.5))
+        case 3:
+            let pos = Float(min(1000, cmd.focus_permil)) / 1000.0
+            setTouchManualFocus(pos, activeDrag: false)
+        default:
+            break
         }
     }
 

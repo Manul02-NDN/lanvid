@@ -2077,6 +2077,12 @@ void lv_ullc_cam_server_set_callbacks(LvUllcCamServerHandle*    srv,
     if (srv) srv->srv.set_callbacks(on_start, on_reconfig, on_stop, user_data);
 }
 
+void lv_ullc_cam_server_set_camera_ctrl_callback(LvUllcCamServerHandle*      srv,
+                                                 LV_UllcOnCameraCtrlCallback on_cam_ctrl,
+                                                 void*                       user_data) {
+    if (srv) srv->srv.set_camera_ctrl_callback(on_cam_ctrl, user_data);
+}
+
 void lv_ullc_cam_server_update_state(LvUllcCamServerHandle*  srv,
                                      uint8_t                 tally_state,
                                      const LV_UllcEpochInfo* latest_epoch) {
@@ -2121,6 +2127,12 @@ int lv_ullc_pc_client_send_reconfig(LvUllcPcClientHandle*     cli,
     return cli->cli.send_reconfig(*cmd);
 }
 
+int lv_ullc_pc_client_send_camera_ctrl(LvUllcPcClientHandle*       cli,
+                                       const LV_UllcCameraCtrlCmd* cmd) {
+    if (!cli || !cmd) return LV_ERR_INVALID_ARG;
+    return cli->cli.send_camera_ctrl(*cmd);
+}
+
 int lv_ullc_pc_client_poll_epoch_info(LvUllcPcClientHandle* cli,
                                       LV_UllcEpochInfo*     out_info) {
     if (!cli || !out_info) return 0;
@@ -2137,6 +2149,14 @@ int lv_ullc_pc_client_send_stop_direct(const char*           camera_ip,
                                        int                   timeout_ms) {
     if (!cmd) return LV_ERR_INVALID_ARG;
     return lv::UllcPcClient::send_stop_direct(camera_ip, lvsp_port, *cmd, timeout_ms);
+}
+
+int lv_ullc_pc_client_send_camera_ctrl_direct(const char*                 camera_ip,
+                                              uint16_t                    lvsp_port,
+                                              const LV_UllcCameraCtrlCmd* cmd,
+                                              int                         timeout_ms) {
+    if (!cmd) return LV_ERR_INVALID_ARG;
+    return lv::UllcPcClient::send_camera_ctrl_direct(camera_ip, lvsp_port, *cmd, timeout_ms);
 }
 
 int lv_camera_discover(int timeout_ms, LV_DiscoveredCamera* out_cams, int max_cams) {

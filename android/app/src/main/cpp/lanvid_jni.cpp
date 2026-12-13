@@ -1028,6 +1028,14 @@ struct RemoteUllcSessionState {
     bool     auto_tally        = true;
     float    last_fx_px        = 1400.0f;
     float    last_fy_px        = 1400.0f;
+    uint64_t cam_ctrl_rev      = 0ull;
+    uint8_t  rem_lens          = LV_ULLC_CAM_LENS_UNCHANGED;
+    uint8_t  rem_af_mode       = LV_ULLC_CAM_AF_UNCHANGED;
+    uint8_t  rem_ae_lock       = LV_ULLC_CAM_AE_UNCHANGED;
+    uint8_t  rem_ctrl_flags    = 0u;
+    uint16_t rem_zoom_x100     = 0u;
+    uint16_t rem_focus_permil  = 500u;
+    int16_t  rem_ev_x10        = LV_ULLC_CAM_EV_UNCHANGED;
 };
 static std::mutex g_remote_ullc_mu;
 static RemoteUllcSessionState g_remote_ullc{};
@@ -1204,6 +1212,23 @@ static void on_lvsp_ullc_stop_cb(const LV_UllcStopCmd* cmd, void*) {
 #endif
 }
 
+static void on_lvsp_ullc_cam_ctrl_cb(const LV_UllcCameraCtrlCmd* cmd, void*) {
+    if (!cmd) return;
+    std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
+    g_remote_ullc.rem_lens         = cmd->lens;
+    g_remote_ullc.rem_af_mode      = cmd->af_mode;
+    g_remote_ullc.rem_ae_lock      = cmd->ae_lock;
+    g_remote_ullc.rem_ctrl_flags   = cmd->flags;
+    g_remote_ullc.rem_zoom_x100    = cmd->zoom_x100;
+    g_remote_ullc.rem_focus_permil = cmd->focus_permil;
+    g_remote_ullc.rem_ev_x10       = cmd->ev_x10;
+    ++g_remote_ullc.cam_ctrl_rev;
+    LV_LOGI("LVSP_ULLC_CAM_CTRL rev=%llu lens=%u zoom=%u af=%u ae=%u ev_x10=%d flags=0x%x",
+            static_cast<unsigned long long>(g_remote_ullc.cam_ctrl_rev),
+            unsigned(cmd->lens), unsigned(cmd->zoom_x100), unsigned(cmd->af_mode),
+            unsigned(cmd->ae_lock), int(cmd->ev_x10), unsigned(cmd->flags));
+}
+
 JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcStreamIdFromUuid(
     JNIEnv* env, jclass, jstring uuid) {
     const char* c_u = uuid ? env->GetStringUTFChars(uuid, nullptr) : "";
@@ -1231,6 +1256,8 @@ JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcCamServerStart
         if (g_ullc_cam_srv) {
             lv_ullc_cam_server_set_callbacks(
                 g_ullc_cam_srv, on_lvsp_ullc_start_cb, on_lvsp_ullc_reconfig_cb, on_lvsp_ullc_stop_cb, nullptr);
+            lv_ullc_cam_server_set_camera_ctrl_callback(
+                g_ullc_cam_srv, on_lvsp_ullc_cam_ctrl_cb, nullptr);
             port = lv_ullc_cam_server_port(g_ullc_cam_srv);
         }
     }
@@ -1510,7 +1537,7 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxGetLiveJs
     }
     const std::string gpu_esc = json_escape(st.gpu_name.c_str(), st.gpu_name.size());
     const std::string ip_esc  = json_escape(rem.rx_ip, sizeof(rem.rx_ip));
-    char buf[1400];
+    char buf[1660];
     std::snprintf(
         buf, sizeof(buf),
         "{\"running\":%s,\"remote\":%s,\"rev\":%llu,"
@@ -1520,7 +1547,9 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxGetLiveJs
         "\"encMs\":%.2f,\"gpuMs\":%.2f,\"ransMs\":%.2f,\"rttMs\":%.2f,"
         "\"tHalP50Ms\":%.2f,\"tHalP95Ms\":%.2f,\"sensorFps\":%.2f,"
         "\"gpuName\":\"%s\",\"gpuFreqMhz\":%.0f,\"cleanSlots\":%u,\"epochId\":%u,"
-        "\"thermalStatus\":%u,\"warmStandby\":%s,\"framesEncoded\":%llu}",
+        "\"thermalStatus\":%u,\"warmStandby\":%s,\"framesEncoded\":%llu,"
+        "\"camCtrlRev\":%llu,\"remLens\":%u,\"remAfMode\":%u,\"remAeLock\":%u,"
+        "\"remCtrlFlags\":%u,\"remZoomX100\":%u,\"remFocusPermil\":%u,\"remEvX10\":%d}",
         running ? "true" : "false",
         rem.remote_controlled ? "true" : "false",
         static_cast<unsigned long long>(rem.session_rev),
@@ -1535,7 +1564,11 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxGetLiveJs
         st.t_hal_p50_ms, st.t_hal_p95_ms, st.sensor_fps,
         gpu_esc.c_str(), st.gpu_freq_mhz, unsigned(st.clean_slot_count), unsigned(st.active_epoch_id),
         unsigned(st.thermal_status), st.warm_standby ? "true" : "false",
-        static_cast<unsigned long long>(st.frames_encoded));
+        static_cast<unsigned long long>(st.frames_encoded),
+        static_cast<unsigned long long>(rem.cam_ctrl_rev),
+        unsigned(rem.rem_lens), unsigned(rem.rem_af_mode), unsigned(rem.rem_ae_lock),
+        unsigned(rem.rem_ctrl_flags), unsigned(rem.rem_zoom_x100), unsigned(rem.rem_focus_permil),
+        int(rem.rem_ev_x10));
     return env->NewStringUTF(buf);
 #else
     (void)rem;

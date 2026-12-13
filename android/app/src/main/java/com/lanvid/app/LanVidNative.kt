@@ -91,7 +91,15 @@ data class UllcLiveState(
     val epochId: Int = 1,
     val thermalStatus: Int = 0,
     val warmStandby: Boolean = false,
-    val framesEncoded: Long = 0L
+    val framesEncoded: Long = 0L,
+    val camCtrlRev: Long = 0L,
+    val remLens: Int = 255,
+    val remAfMode: Int = 0,
+    val remAeLock: Int = 255,
+    val remCtrlFlags: Int = 0,
+    val remZoomX100: Int = 0,
+    val remFocusPermil: Int = 500,
+    val remEvX10: Int = -32768
 )
 
 object LanVidNative {
@@ -429,7 +437,15 @@ object LanVidNative {
             epochId = o.optInt("epochId", 1),
             thermalStatus = o.optInt("thermalStatus", 0),
             warmStandby = o.optBoolean("warmStandby", false),
-            framesEncoded = o.optLong("framesEncoded", 0L)
+            framesEncoded = o.optLong("framesEncoded", 0L),
+            camCtrlRev = o.optLong("camCtrlRev", 0L),
+            remLens = o.optInt("remLens", 255),
+            remAfMode = o.optInt("remAfMode", 0),
+            remAeLock = o.optInt("remAeLock", 255),
+            remCtrlFlags = o.optInt("remCtrlFlags", 0),
+            remZoomX100 = o.optInt("remZoomX100", 0),
+            remFocusPermil = o.optInt("remFocusPermil", 500),
+            remEvX10 = o.optInt("remEvX10", -32768)
         )
     }.getOrDefault(UllcLiveState())
 

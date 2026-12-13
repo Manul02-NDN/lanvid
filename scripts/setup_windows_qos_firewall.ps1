@@ -37,7 +37,9 @@ $policies = @(
     @{ Name = "LanVid Ct CS6 OBS";     App = "obs64.exe" },
     @{ Name = "LanVid Ct CS6 Monitor"; App = "LanVidMonitor.exe" }
 )
-$fwName = "LanVid ULLC UDP $PortStart-$PortEnd"
+$fwName     = "LanVid ULLC UDP $PortStart-$PortEnd"
+$fwLvspUdp  = "LanVid LVSP Discovery UDP 5028"
+$fwLvspTcp  = "LanVid LVSP Control TCP 5029"
 $changed = 0
 
 function Say([string]$m) { Write-Host "[lanvid-qos] $m" }
@@ -49,9 +51,11 @@ if ($Uninstall) {
             Say "removed NetQosPolicy '$($p.Name)'"
         }
     }
-    if (Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue) {
-        Remove-NetFirewallRule -DisplayName $fwName
-        Say "removed firewall rule '$fwName'"
+    foreach ($rn in @($fwName, $fwLvspUdp, $fwLvspTcp)) {
+        if (Get-NetFirewallRule -DisplayName $rn -ErrorAction SilentlyContinue) {
+            Remove-NetFirewallRule -DisplayName $rn
+            Say "removed firewall rule '$rn'"
+        }
     }
     exit 0
 }
@@ -81,23 +85,51 @@ if ($svc) {
     Say "QWAVE service not present on this edition (DSCP via NetQosPolicy still applies)"
 }
 
-# 3. Inbound UDP for the ULLC camera streams.
+# 3. Inbound UDP for the ULLC camera streams + LVSP discovery/control (Profile Any so Public Wi-Fi profiles never block cameras).
 $rule = Get-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue
 $want = "$PortStart-$PortEnd"
 $ruleOk = $false
 if ($rule -and @($rule).Count -eq 1) {
     $pf = $rule | Get-NetFirewallPortFilter
     $ruleOk = ($rule.Enabled -eq "True") -and ("$($rule.Direction)" -eq "Inbound") -and ("$($rule.Action)" -eq "Allow") -and
-              ("$($pf.Protocol)" -eq "UDP") -and ("$($pf.LocalPort)" -eq $want)
+              ("$($pf.Protocol)" -eq "UDP") -and ("$($pf.LocalPort)" -eq $want) -and ("$($rule.Profile)" -eq "Any")
 }
 if ($ruleOk) {
     Say "firewall rule '$fwName' already set"
 } else {
     if ($rule) { Remove-NetFirewallRule -DisplayName $fwName }
     New-NetFirewallRule -DisplayName $fwName -Direction Inbound -Action Allow -Protocol UDP -LocalPort $want `
-        -Profile Private,Domain -Description "LanVid ULLC camera streams (OBS plug-in + LanVid Monitor receive pool)" | Out-Null
-    Say "firewall rule '$fwName': inbound UDP $want (Private, Domain)"
+        -Profile Any -Description "LanVid ULLC camera streams (OBS plug-in + LanVid Monitor receive pool)" | Out-Null
+    Say "firewall rule '$fwName': inbound UDP $want (Profile Any)"
     $changed++
+}
+
+$lvspRules = @(
+    @{ Name = $fwLvspUdp; Dir = "Inbound";  Proto = "UDP"; Local = "5028"; Remote = "Any";  Desc = "LanVid LVSP camera discovery probe UDP 5028" },
+    @{ Name = $fwLvspTcp; Dir = "Outbound"; Proto = "TCP"; Local = "Any";  Remote = "5029"; Desc = "LanVid LVSP camera control & remote settings TCP 5029" }
+)
+foreach ($lr in $lvspRules) {
+    $r = Get-NetFirewallRule -DisplayName $lr.Name -ErrorAction SilentlyContinue
+    $okLr = $false
+    if ($r -and @($r).Count -eq 1) {
+        $pf = $r | Get-NetFirewallPortFilter
+        $okLr = ($r.Enabled -eq "True") -and ("$($r.Direction)" -eq $lr.Dir) -and ("$($r.Action)" -eq "Allow") -and
+                ("$($pf.Protocol)" -eq $lr.Proto) -and ("$($r.Profile)" -eq "Any")
+    }
+    if ($okLr) {
+        Say "firewall rule '$($lr.Name)' already set"
+    } else {
+        if ($r) { Remove-NetFirewallRule -DisplayName $lr.Name }
+        if ($lr.Dir -eq "Inbound") {
+            New-NetFirewallRule -DisplayName $lr.Name -Direction Inbound -Action Allow -Protocol $lr.Proto `
+                -LocalPort $lr.Local -Profile Any -Description $lr.Desc | Out-Null
+        } else {
+            New-NetFirewallRule -DisplayName $lr.Name -Direction Outbound -Action Allow -Protocol $lr.Proto `
+                -RemotePort $lr.Remote -Profile Any -Description $lr.Desc | Out-Null
+        }
+        Say "firewall rule '$($lr.Name)' configured (Profile Any)"
+        $changed++
+    }
 }
 
 Say ("done, {0} change(s)" -f $changed)

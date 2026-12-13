@@ -317,6 +317,50 @@ typedef struct LV_UllcStopCmd {
     uint16_t reason;               /* 0 = last PC consumer closed, 1 = codec switch */
 } LV_UllcStopCmd;
 
+/* Studio PC -> Camera remote lens / zoom / AF / AE / EV control over LVSP (:5029). */
+#define LV_ULLC_CAM_LENS_WIDE        0u
+#define LV_ULLC_CAM_LENS_ULTRAWIDE   1u
+#define LV_ULLC_CAM_LENS_TELE        2u
+#define LV_ULLC_CAM_LENS_FRONT       3u
+#define LV_ULLC_CAM_LENS_UNCHANGED   255u
+
+#define LV_ULLC_CAM_AF_UNCHANGED     0u
+#define LV_ULLC_CAM_AF_AUTO          1u
+#define LV_ULLC_CAM_AF_LOCK          2u
+#define LV_ULLC_CAM_AF_MANUAL        3u
+
+#define LV_ULLC_CAM_AE_AUTO          0u
+#define LV_ULLC_CAM_AE_LOCK          1u
+#define LV_ULLC_CAM_AE_UNCHANGED     255u
+
+#define LV_ULLC_CAM_EV_UNCHANGED     (-32768)
+#define LV_ULLC_CAM_FLAG_RESET_AUTO  0x01u
+
+typedef struct LV_UllcCameraCtrlCmd {
+    uint16_t stream_id;
+    uint8_t  lens;         /* 0=Wide (1x), 1=UltraWide (0.5x), 2=Tele (5x), 3=Front, 255=unchanged */
+    uint8_t  af_mode;      /* 0=unchanged, 1=Auto AF, 2=AF Lock, 3=Manual focus_permil */
+    uint8_t  ae_lock;      /* 0=Auto AE, 1=Lock AE, 255=unchanged */
+    uint8_t  flags;        /* bit0 = reset all to auto (1x, AF, AE auto, 0.0 EV) */
+    uint16_t zoom_x100;    /* 0=unchanged, else 50..800 (100 = 1.00x) */
+    uint16_t focus_permil; /* 0..1000 when af_mode==3 */
+    int16_t  ev_x10;       /* -30..+30 (-3.0..+3.0 EV); -32768 = unchanged */
+    uint32_t ctrl_seq;     /* Monotonic command counter */
+} LV_UllcCameraCtrlCmd;
+
+static inline void lv_ullc_camera_ctrl_init(LV_UllcCameraCtrlCmd* cmd) {
+    if (!cmd) return;
+    cmd->stream_id    = 0u;
+    cmd->lens         = LV_ULLC_CAM_LENS_UNCHANGED;
+    cmd->af_mode      = LV_ULLC_CAM_AF_UNCHANGED;
+    cmd->ae_lock      = LV_ULLC_CAM_AE_UNCHANGED;
+    cmd->flags        = 0u;
+    cmd->zoom_x100    = 0u;
+    cmd->focus_permil = 500u;
+    cmd->ev_x10       = (int16_t)LV_ULLC_CAM_EV_UNCHANGED;
+    cmd->ctrl_seq     = 0u;
+}
+
 /* Returns human-readable static string describing an LV_ErrorCode. */
 LV_API const char* lv_error_string(int err);
 

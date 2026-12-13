@@ -29,6 +29,7 @@ public:
                        LV_UllcOnReconfigCallback on_reconfig,
                        LV_UllcOnStopCallback on_stop,
                        void* user_data);
+    void set_camera_ctrl_callback(LV_UllcOnCameraCtrlCallback on_cam_ctrl, void* user_data);
 
     void update_state(uint8_t tally_state, const LV_UllcEpochInfo* latest_epoch);
     int broadcast_epoch_info(const LV_UllcEpochInfo& info);
@@ -52,11 +53,13 @@ private:
     std::thread           accept_thread_;
     std::thread           disc_thread_;
 
-    std::mutex                cb_mu_;
-    LV_UllcOnStartCallback    on_start_    = nullptr;
-    LV_UllcOnReconfigCallback on_reconfig_ = nullptr;
-    LV_UllcOnStopCallback     on_stop_     = nullptr;
-    void*                     cb_user_     = nullptr;
+    std::mutex                  cb_mu_;
+    LV_UllcOnStartCallback      on_start_         = nullptr;
+    LV_UllcOnReconfigCallback   on_reconfig_      = nullptr;
+    LV_UllcOnStopCallback       on_stop_          = nullptr;
+    void*                       cb_user_          = nullptr;
+    LV_UllcOnCameraCtrlCallback on_cam_ctrl_      = nullptr;
+    void*                       cam_ctrl_cb_user_ = nullptr;
 
     std::mutex              state_mu_;
     uint8_t                 tally_state_ = 0u;
@@ -83,6 +86,7 @@ public:
 
     int send_start(const LV_UllcStartCmd& cmd, LV_UllcStartAck& out_ack, int timeout_ms);
     int send_reconfig(const LV_UllcReconfigCmd& cmd);
+    int send_camera_ctrl(const LV_UllcCameraCtrlCmd& cmd);
     int poll_epoch_info(LV_UllcEpochInfo& out_info);
     bool is_connected() const noexcept;
     void disconnect();
@@ -91,6 +95,10 @@ public:
                                 uint16_t lvsp_port,
                                 const LV_UllcStopCmd& cmd,
                                 int timeout_ms);
+    static int send_camera_ctrl_direct(const char* camera_ip,
+                                       uint16_t lvsp_port,
+                                       const LV_UllcCameraCtrlCmd& cmd,
+                                       int timeout_ms);
 
 private:
     mutable std::mutex            mu_;
