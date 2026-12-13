@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -187,6 +188,27 @@ void set_sock_nosigpipe_and_nodelay(SockT s) noexcept {
 #endif
 }
 
+// FD_SETSIZE-safe single-socket readiness wait (uses poll() on POSIX so Android/iOS FDs >= 1024 never abort or spin).
+bool wait_sock_ready(SockT s, bool for_write, int timeout_ms) noexcept {
+    if (s == kBadSock) return false;
+    const int tms = std::max(0, timeout_ms);
+#if defined(_WIN32)
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(s, &fds);
+    timeval tv{};
+    tv.tv_sec  = static_cast<long>(tms / 1000);
+    tv.tv_usec = static_cast<long>((tms % 1000) * 1000);
+    return ::select(0, for_write ? nullptr : &fds, for_write ? &fds : nullptr, nullptr, &tv) > 0;
+#else
+    pollfd pfd{};
+    pfd.fd     = s;
+    pfd.events = for_write ? POLLOUT : POLLIN;
+    const int rc = ::poll(&pfd, 1, tms);
+    return rc > 0 && (pfd.revents & (for_write ? POLLOUT : (POLLIN | POLLHUP | POLLERR))) != 0;
+#endif
+}
+
 bool send_all_timeout(SockT s, const uint8_t* data, size_t len, int timeout_ms) noexcept {
     size_t sent = 0u;
     const uint64_t dl = steady_ms() + static_cast<uint64_t>(std::max(20, timeout_ms));
@@ -204,14 +226,7 @@ bool send_all_timeout(SockT s, const uint8_t* data, size_t len, int timeout_ms) 
         if (n < 0 && sock_would_block()) {
             const uint64_t now = steady_ms();
             if (now >= dl) return false;
-            fd_set wfds;
-            FD_ZERO(&wfds);
-            FD_SET(s, &wfds);
-            timeval tv{};
-            const uint64_t rem = dl - now;
-            tv.tv_sec  = static_cast<long>(rem / 1000ull);
-            tv.tv_usec = static_cast<int>((rem % 1000ull) * 1000ull);
-            if (::select(static_cast<int>(s) + 1, nullptr, &wfds, nullptr, &tv) <= 0) return false;
+            if (!wait_sock_ready(s, true, static_cast<int>(dl - now))) return false;
             continue;
         }
         return false;
@@ -238,14 +253,7 @@ bool recv_lvsp_frame_blocking(SockT s, uint8_t& out_type, std::vector<uint8_t>& 
     while (got < kLvspFrameHdrBytes) {
         const uint64_t now = steady_ms();
         if (now >= dl) return false;
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(s, &rfds);
-        timeval tv{};
-        const uint64_t rem = dl - now;
-        tv.tv_sec  = static_cast<long>(rem / 1000ull);
-        tv.tv_usec = static_cast<int>((rem % 1000ull) * 1000ull);
-        if (::select(static_cast<int>(s) + 1, &rfds, nullptr, nullptr, &tv) <= 0) return false;
+        if (!wait_sock_ready(s, false, static_cast<int>(dl - now))) return false;
         const auto n = ::recv(s, reinterpret_cast<char*>(hdr + got), static_cast<int>(kLvspFrameHdrBytes - got), 0);
         if (n > 0) {
             got += static_cast<size_t>(n);
@@ -262,14 +270,7 @@ bool recv_lvsp_frame_blocking(SockT s, uint8_t& out_type, std::vector<uint8_t>& 
     while (pgot < plen) {
         const uint64_t now = steady_ms();
         if (now >= dl) return false;
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(s, &rfds);
-        timeval tv{};
-        const uint64_t rem = dl - now;
-        tv.tv_sec  = static_cast<long>(rem / 1000ull);
-        tv.tv_usec = static_cast<int>((rem % 1000ull) * 1000ull);
-        if (::select(static_cast<int>(s) + 1, &rfds, nullptr, nullptr, &tv) <= 0) return false;
+        if (!wait_sock_ready(s, false, static_cast<int>(dl - now))) return false;
         const auto n = ::recv(s, reinterpret_cast<char*>(out_payload.data() + pgot), static_cast<int>(plen - pgot), 0);
         if (n > 0) {
             pgot += static_cast<size_t>(n);
@@ -299,14 +300,8 @@ SockT connect_tcp_timeout(const char* ip, uint16_t port, int timeout_ms, std::st
             close_sock(s);
             return kBadSock;
         }
-        fd_set wfds;
-        FD_ZERO(&wfds);
-        FD_SET(s, &wfds);
-        timeval tv{};
         const int tms = std::max(25, timeout_ms);
-        tv.tv_sec  = tms / 1000;
-        tv.tv_usec = (tms % 1000) * 1000;
-        if (::select(static_cast<int>(s) + 1, nullptr, &wfds, nullptr, &tv) <= 0) {
+        if (!wait_sock_ready(s, true, tms)) {
             close_sock(s);
             return kBadSock;
         }
@@ -525,6 +520,25 @@ size_t build_mdns_lanvid_ptr_query(uint8_t out[64]) noexcept {
     return sizeof(kWire);
 }
 
+bool parse_ipv4_host_order(const char* ip, uint32_t& out_host_u32) noexcept {
+    if (!ip || !*ip) return false;
+    in_addr ia{};
+    if (::inet_pton(AF_INET, ip, &ia) != 1) return false;
+    out_host_u32 = ntohl(ia.s_addr);
+    return true;
+}
+
+// Rejects cellular CGNAT (100.64.0.0/10, e.g. Android rmnet16 100.80.x.x), link-local (169.254.0.0/16),
+// loopback (127.0.0.0/8), 0.0.0.0/8, and multicast/broadcast (>= 224.0.0.0) when choosing LAN camera IP.
+bool is_usable_lan_ipv4(uint32_t h) noexcept {
+    const uint8_t a = static_cast<uint8_t>((h >> 24u) & 0xFFu);
+    const uint8_t b = static_cast<uint8_t>((h >> 16u) & 0xFFu);
+    if (a == 0u || a == 127u || a >= 224u) return false;
+    if (a == 169u && b == 254u) return false;
+    if (a == 100u && (b >= 64u && b <= 127u)) return false; // RFC 6598 Carrier-Grade NAT (cellular rmnet)
+    return true;
+}
+
 void merge_camera(std::vector<LV_DiscoveredCamera>& list, int max_cams, const LV_DiscoveredCamera& cand) {
     if (!cand.ip[0] || !cand.uuid[0]) return;
     for (auto& existing : list) {
@@ -583,9 +597,11 @@ bool parse_mdns_lanvid_response(const uint8_t* pkt, size_t len, const char* fall
     bool matched_lanvid_service = false;
     bool has_txt = false;
     std::string srv_instance_label;
-    std::string ipv4_a;
+    std::vector<std::string> ipv4_a_list;
     uint16_t srv_port = 0u;
     std::string txt_uuid, txt_name, txt_codecs, txt_lvsp, txt_os;
+    uint32_t src_host_u32 = 0u;
+    const bool has_valid_src = parse_ipv4_host_order(fallback_src_ip, src_host_u32) && is_usable_lan_ipv4(src_host_u32);
 
     for (uint32_t rr = 0u; rr < total_rr && off < len; ++rr) {
         std::string rr_name;
@@ -638,7 +654,7 @@ bool parse_mdns_lanvid_response(const uint8_t* pkt, size_t len, const char* fall
         } else if (rtype == 1u && rdlen == 4u) { // A (IPv4)
             char ip_s[INET_ADDRSTRLEN]{};
             if (::inet_ntop(AF_INET, pkt + rdata_off, ip_s, sizeof(ip_s)) != nullptr) {
-                ipv4_a = ip_s;
+                ipv4_a_list.emplace_back(ip_s);
             }
         }
     }
@@ -646,7 +662,34 @@ bool parse_mdns_lanvid_response(const uint8_t* pkt, size_t len, const char* fall
     if (!matched_lanvid_service || (!has_txt && srv_port == 0u)) return false;
 
     std::memset(&out_cam, 0, sizeof(out_cam));
-    const std::string eff_ip = !ipv4_a.empty() ? ipv4_a : (fallback_src_ip ? fallback_src_ip : "");
+    std::string best_a;
+    // 1) Prefer an A-record in the exact same /24 subnet as the mDNS UDP sender IP (never cellular rmnet CGNAT!)
+    if (has_valid_src) {
+        for (const auto& cand_ip : ipv4_a_list) {
+            uint32_t ch = 0u;
+            if (parse_ipv4_host_order(cand_ip.c_str(), ch) && is_usable_lan_ipv4(ch) &&
+                (ch & 0xFFFFFF00u) == (src_host_u32 & 0xFFFFFF00u)) {
+                best_a = cand_ip;
+                break;
+            }
+        }
+    }
+    // 2) Otherwise pick the first usable LAN IPv4 A-record (excluding cellular CGNAT 100.64/10, loopback, link-local)
+    if (best_a.empty() && !has_valid_src) {
+        for (const auto& cand_ip : ipv4_a_list) {
+            uint32_t ch = 0u;
+            if (parse_ipv4_host_order(cand_ip.c_str(), ch) && is_usable_lan_ipv4(ch)) {
+                best_a = cand_ip;
+                break;
+            }
+        }
+    }
+    // 3) If A-records were absent or listed a different/cellular interface, use the verified UDP sender IPv4!
+    const std::string eff_ip = !best_a.empty()
+                                   ? best_a
+                                   : (has_valid_src ? std::string(fallback_src_ip)
+                                                    : (!ipv4_a_list.empty() ? ipv4_a_list.front()
+                                                                            : (fallback_src_ip ? fallback_src_ip : "")));
     if (eff_ip.empty()) return false;
 
     uint16_t eff_port = srv_port;
@@ -846,11 +889,7 @@ int UllcCamServer::broadcast_epoch_info(const LV_UllcEpochInfo& info) {
 void UllcCamServer::tcp_accept_loop() {
     const SockT ls = from_raw(listen_sock_);
     while (running_.load(std::memory_order_acquire)) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(ls, &rfds);
-        timeval tv{0, 100'000}; // 100 ms
-        if (::select(static_cast<int>(ls) + 1, &rfds, nullptr, nullptr, &tv) <= 0) {
+        if (!wait_sock_ready(ls, false, 100)) {
             continue;
         }
         sockaddr_in peer{};
@@ -970,11 +1009,7 @@ void UllcCamServer::udp_discovery_loop() {
     char rx_buf[512]{};
 
     while (running_.load(std::memory_order_acquire)) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(ds, &rfds);
-        timeval tv{0, 100'000};
-        if (::select(static_cast<int>(ds) + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+        if (!wait_sock_ready(ds, false, 100)) continue;
 
         sockaddr_in from{};
 #if defined(_WIN32)
@@ -1206,6 +1241,50 @@ int discover_lanvid_cameras(int timeout_ms, LV_DiscoveredCamera* out_cams, int m
     (void)::inet_pton(AF_INET, "224.0.0.251", &mdns_dst.sin_addr);
 
     const auto ifaces = list_network_interfaces();
+
+    // Multicast mDNS listener on 0.0.0.0:5353 joined to 224.0.0.251 across all active LAN NICs:
+    // Android 14–16 MdnsAdvertiser responds to `_lanvid._tcp.local.` PTR queries exclusively via multicast
+    // 224.0.0.251:5353 (not unicast to ephemeral ports), so joining :5353 guarantees 100% discovery even if
+    // the Wi-Fi router filters subnet-directed UDP broadcast :5028!
+    SockT mdns_mcast_sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (mdns_mcast_sock != kBadSock) {
+        (void)::setsockopt(mdns_mcast_sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+#if defined(SO_REUSEPORT) && !defined(_WIN32)
+        (void)::setsockopt(mdns_mcast_sock, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+        sockaddr_in mbind{};
+        mbind.sin_family      = AF_INET;
+        mbind.sin_addr.s_addr = htonl(INADDR_ANY);
+        mbind.sin_port        = htons(5353);
+        if (::bind(mdns_mcast_sock, reinterpret_cast<const sockaddr*>(&mbind), sizeof(mbind)) == 0) {
+            (void)set_nonblocking(mdns_mcast_sock, true);
+            in_addr grp{};
+            (void)::inet_pton(AF_INET, "224.0.0.251", &grp);
+            bool joined_any = false;
+            for (const auto& nif : ifaces) {
+                if (nif.is_loopback || nif.ipv4.empty()) continue;
+                ip_mreq mr{};
+                mr.imr_multiaddr = grp;
+                if (::inet_pton(AF_INET, nif.ipv4.c_str(), &mr.imr_interface) == 1) {
+                    if (::setsockopt(mdns_mcast_sock, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                                     reinterpret_cast<const char*>(&mr), sizeof(mr)) == 0) {
+                        joined_any = true;
+                    }
+                }
+            }
+            if (!joined_any) {
+                ip_mreq mr{};
+                mr.imr_multiaddr        = grp;
+                mr.imr_interface.s_addr = htonl(INADDR_ANY);
+                (void)::setsockopt(mdns_mcast_sock, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                                   reinterpret_cast<const char*>(&mr), sizeof(mr));
+            }
+        } else {
+            close_sock(mdns_mcast_sock);
+            mdns_mcast_sock = kBadSock;
+        }
+    }
+
     auto send_queries = [&]() {
         // 1) Localhost loopback (supports local unit tests + USB reverse tether)
         sockaddr_in lo{};
@@ -1258,21 +1337,36 @@ int discover_lanvid_cameras(int timeout_ms, LV_DiscoveredCamera* out_cams, int m
             send_queries();
             sent_retry = true;
         }
+#if defined(_WIN32)
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(udp_sock, &rfds);
-        int max_fd = static_cast<int>(udp_sock);
-        if (mdns_sock != kBadSock) {
-            FD_SET(mdns_sock, &rfds);
-            max_fd = std::max(max_fd, static_cast<int>(mdns_sock));
-        }
+        if (mdns_sock != kBadSock) FD_SET(mdns_sock, &rfds);
+        if (mdns_mcast_sock != kBadSock) FD_SET(mdns_mcast_sock, &rfds);
         timeval tv{};
         const uint64_t rem = std::min<uint64_t>(25ull, deadline - now);
         tv.tv_sec  = 0;
         tv.tv_usec = static_cast<int>(rem * 1000ull);
-        if (::select(max_fd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+        if (::select(0, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+        const bool udp_ready        = FD_ISSET(udp_sock, &rfds) != 0;
+        const bool mdns_uni_ready   = (mdns_sock != kBadSock) && (FD_ISSET(mdns_sock, &rfds) != 0);
+        const bool mdns_mcast_ready = (mdns_mcast_sock != kBadSock) && (FD_ISSET(mdns_mcast_sock, &rfds) != 0);
+#else
+        pollfd pfds[3]{};
+        nfds_t nfds = 0;
+        pfds[nfds++] = pollfd{udp_sock, POLLIN, 0};
+        const int idx_uni = (mdns_sock != kBadSock) ? static_cast<int>(nfds) : -1;
+        if (mdns_sock != kBadSock) pfds[nfds++] = pollfd{mdns_sock, POLLIN, 0};
+        const int idx_mc = (mdns_mcast_sock != kBadSock) ? static_cast<int>(nfds) : -1;
+        if (mdns_mcast_sock != kBadSock) pfds[nfds++] = pollfd{mdns_mcast_sock, POLLIN, 0};
+        const int rem_ms = static_cast<int>(std::min<uint64_t>(25ull, deadline - now));
+        if (::poll(pfds, nfds, rem_ms) <= 0) continue;
+        const bool udp_ready        = (pfds[0].revents & POLLIN) != 0;
+        const bool mdns_uni_ready   = (idx_uni >= 0) && ((pfds[idx_uni].revents & POLLIN) != 0);
+        const bool mdns_mcast_ready = (idx_mc >= 0) && ((pfds[idx_mc].revents & POLLIN) != 0);
+#endif
 
-        if (FD_ISSET(udp_sock, &rfds)) {
+        if (udp_ready) {
             char buf[512]{};
             sockaddr_in from{};
 #if defined(_WIN32)
@@ -1325,7 +1419,7 @@ int discover_lanvid_cameras(int timeout_ms, LV_DiscoveredCamera* out_cams, int m
             }
         }
 
-        if (mdns_sock != kBadSock && FD_ISSET(mdns_sock, &rfds)) {
+        auto drain_mdns_sock = [&](SockT ms) {
             uint8_t mpkt[1500]{};
             sockaddr_in from{};
 #if defined(_WIN32)
@@ -1334,7 +1428,8 @@ int discover_lanvid_cameras(int timeout_ms, LV_DiscoveredCamera* out_cams, int m
             socklen_t flen = sizeof(from);
 #endif
             while (true) {
-                const auto n = ::recvfrom(mdns_sock, reinterpret_cast<char*>(mpkt), sizeof(mpkt), 0,
+                flen = sizeof(from);
+                const auto n = ::recvfrom(ms, reinterpret_cast<char*>(mpkt), sizeof(mpkt), 0,
                                           reinterpret_cast<sockaddr*>(&from), &flen);
                 if (n <= 12) break;
                 char ip_s[INET_ADDRSTRLEN]{};
@@ -1345,11 +1440,14 @@ int discover_lanvid_cameras(int timeout_ms, LV_DiscoveredCamera* out_cams, int m
                     merge_camera(found, max_cams, cam);
                 }
             }
-        }
+        };
+        if (mdns_uni_ready) drain_mdns_sock(mdns_sock);
+        if (mdns_mcast_ready) drain_mdns_sock(mdns_mcast_sock);
     }
 
     close_sock(udp_sock);
     if (mdns_sock != kBadSock) close_sock(mdns_sock);
+    if (mdns_mcast_sock != kBadSock) close_sock(mdns_mcast_sock);
 
     const int cnt = std::min<int>(static_cast<int>(found.size()), max_cams);
     for (int i = 0; i < cnt; ++i) {

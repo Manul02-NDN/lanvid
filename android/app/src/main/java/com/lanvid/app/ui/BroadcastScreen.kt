@@ -192,6 +192,8 @@ fun BroadcastScreen(
     val simdInfo = remember { LanVidNative.nativeGetSimdInfo() }
 
     var isAppResumed by remember { mutableStateOf(true) }
+    var resumeEpoch by remember { mutableIntStateOf(0) }
+    var cameraHealEpoch by remember { mutableIntStateOf(0) }
     var isTogglingLive by remember { mutableStateOf(false) }
 
     val prefs = remember { context.getSharedPreferences("lanvid_camera", Context.MODE_PRIVATE) }
@@ -284,6 +286,7 @@ fun BroadcastScreen(
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
                     isAppResumed = true
+                    resumeEpoch++
                     discovery.start()
                     scope.launch(Dispatchers.IO) {
                         if (LanVidNative.senderStats().running) {
@@ -294,9 +297,6 @@ fun BroadcastScreen(
                 Lifecycle.Event.ON_PAUSE -> {
                     isAppResumed = false
                     discovery.stop()
-                    if (!cameraStreamer.ullcLiveTxActive) {
-                        cameraStreamer.stop()
-                    }
                 }
                 else -> Unit
             }
@@ -1037,6 +1037,9 @@ fun BroadcastScreen(
                     prevRunning = true
                     ullcControlledByUi = true
                     cameraStreamer.ullcLiveTxActive = true
+                    if (isAppResumed && !cameraStreamer.isCameraSessionOpen()) {
+                        cameraHealEpoch++
+                    }
                     if (wifiLowLatLock == null && wm != null) {
                         val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             WifiManager.WIFI_MODE_FULL_LOW_LATENCY
@@ -1111,11 +1114,9 @@ fun BroadcastScreen(
         }
     }
 
-    // Hysteresis-guarded Camera2 thermal & idle HighSpeed protection:
-    //  1) Under SEVERE/CRITICAL thermal status (>= 3), step Camera2 down out of 120 Hz ConstrainedHighSpeed to 30 fps
-    //     so Exynos/Tensor ISP power drops by 4x and Mali GPU recovers clock; restore full FPS once status <= LIGHT (1).
-    //  2) When idle in Standby (not streaming) for > 45 s, pause 120 Hz HighSpeed down to 30 fps so the phone stays cool
-    //     on the desk; restore full FPS immediately when streaming starts or settings change.
+    // Hysteresis-guarded Camera2 thermal HighSpeed protection:
+    // Under SEVERE/CRITICAL thermal status (>= 3), step Camera2 down out of 120 Hz ConstrainedHighSpeed to 30 fps
+    // so Exynos/Tensor ISP power drops by 4x and Mali GPU recovers clock; restore full FPS once status <= LIGHT (1).
     var thermalCamCap30 by remember { mutableStateOf(false) }
     LaunchedEffect(ullcLiveState.thermalStatus) {
         if (ullcLiveState.thermalStatus >= 3) {
@@ -1124,15 +1125,47 @@ fun BroadcastScreen(
             thermalCamCap30 = false
         }
     }
-    var idleStandbyCap30 by remember { mutableStateOf(false) }
-    val streamCurrentlyActive = ullcLiveState.running || ui.senderActive
-    LaunchedEffect(streamCurrentlyActive, isAppResumed, proState.fps, ui.resolution, ui.source) {
-        if (streamCurrentlyActive || !isAppResumed) {
-            idleStandbyCap30 = false
-        } else {
-            idleStandbyCap30 = false
-            delay(45_000L)
-            idleStandbyCap30 = true
+
+    // Automatic Camera2 live-health watchdog: if the camera was ever evicted by another app, paused/resumed
+    // inside a single Choreographer frame (`singleTop` onNewIntent), or stalled in vendor HAL, self-heal automatically.
+    LaunchedEffect(isAppResumed, ui.mode, ui.source, hasCameraPermission, cameraPreviewSurface) {
+        val surface = cameraPreviewSurface
+        if (!isAppResumed ||
+            ui.mode != BroadcastMode.SENDER ||
+            ui.source == CaptureSource.SCREEN ||
+            !hasCameraPermission ||
+            surface == null ||
+            !surface.isValid
+        ) {
+            return@LaunchedEffect
+        }
+        var lastDelivered = cameraStreamer.totalFramesDelivered()
+        var stalledPolls = 0
+        while (isActive) {
+            delay(1500L)
+            val sinceStartMs = android.os.SystemClock.elapsedRealtime() - cameraStreamer.lastStartMonoMs
+            if (sinceStartMs < 2200L) {
+                lastDelivered = cameraStreamer.totalFramesDelivered()
+                stalledPolls = 0
+                continue
+            }
+            val open = cameraStreamer.isCameraSessionOpen()
+            val curDelivered = cameraStreamer.totalFramesDelivered()
+            if (!open) {
+                android.util.Log.w("UllcLiveTx", "Camera2 session closed while resumed — auto-reopening")
+                cameraHealEpoch++
+                stalledPolls = 0
+            } else if (curDelivered <= lastDelivered) {
+                stalledPolls++
+                if (stalledPolls >= 2) {
+                    android.util.Log.w("UllcLiveTx", "Camera2 frame delivery stalled (>3s) — auto-reopening")
+                    cameraHealEpoch++
+                    stalledPolls = 0
+                }
+            } else {
+                stalledPolls = 0
+            }
+            lastDelivered = curDelivered
         }
     }
 
@@ -1142,9 +1175,11 @@ fun BroadcastScreen(
     cameraStreamer.ullcCameraMode = wantUllcCamMode
     val camSessionRotationKey = if (wantUllcCamMode) 0 else displayRotation
     val userReqFps = (proState.fps.toIntOrNull() ?: 60).coerceIn(15, 60)
-    val effectiveCamFps = if (thermalCamCap30 || idleStandbyCap30) minOf(userReqFps, 30) else userReqFps
+    val effectiveCamFps = if (thermalCamCap30) minOf(userReqFps, 30) else userReqFps
     LaunchedEffect(
         isAppResumed,
+        resumeEpoch,
+        cameraHealEpoch,
         hasCameraPermission,
         ui.mode,
         ui.source,
@@ -1201,7 +1236,7 @@ fun BroadcastScreen(
             ) { err ->
                 ui = ui.copy(statusMessage = err)
             }
-        } else {
+        } else if (!cameraStreamer.ullcLiveTxActive || !hasCameraPermission || ui.mode != BroadcastMode.SENDER || ui.source == CaptureSource.SCREEN) {
             cameraStreamer.stop()
         }
     }
@@ -1659,11 +1694,11 @@ fun BroadcastScreen(
                                 if (!cameraStreamer.ullcLiveTxActive) {
                                     cameraStreamer.stop {
                                         runCatching { oldSurface?.release() }
+                                        runCatching { st.release() }
                                     }
-                                } else {
-                                    runCatching { oldSurface?.release() }
+                                    return false
                                 }
-                                return true
+                                return false
                             }
 
                             override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit

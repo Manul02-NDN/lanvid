@@ -1822,4 +1822,12 @@ JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcAhbDestroyRead
 #endif
 }
 
+JNIEXPORT jlong JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcAhbRxCount(JNIEnv*, jclass) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    return static_cast<jlong>(g_ahb_rx_counter.load(std::memory_order_relaxed));
+#else
+    return 0;
+#endif
+}
+
 }  // extern "C"

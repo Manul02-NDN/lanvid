@@ -64,6 +64,9 @@ class Camera2Streamer(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sessionGen = AtomicLong(0L)
     private val isClosing = AtomicBoolean(false)
+    private val yuvRxCounter = AtomicLong(0L)
+    @Volatile var lastStartMonoMs: Long = 0L
+        private set
 
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
@@ -86,6 +89,17 @@ class Camera2Streamer(private val context: Context) {
     fun attachPreviewSurface(surface: Surface?, st: SurfaceTexture? = null) {
         lastPreviewSurface = surface
         lastPreviewSurfaceTexture = st
+    }
+
+    fun isCameraSessionOpen(): Boolean = synchronized(cameraLock) {
+        cameraDevice != null && session != null && !isClosing.get()
+    }
+
+    fun totalFramesDelivered(): Long {
+        val ahb = if (ahbReaderActive) {
+            try { LanVidNative.nativeUllcAhbRxCount() } catch (_: Throwable) { 0L }
+        } else 0L
+        return yuvRxCounter.get() + ahb
     }
 
     // Reusable direct buffers (accessed exclusively on CameraEncode thread)
@@ -385,6 +399,7 @@ class Camera2Streamer(private val context: Context) {
     ) {
         val gen = sessionGen.incrementAndGet()
         isClosing.set(false)
+        lastStartMonoMs = SystemClock.elapsedRealtime()
         streamFramesEnabled = streamEnabled
         if (previewSurface != null && previewSurface.isValid) {
             lastPreviewSurface = previewSurface
@@ -541,6 +556,7 @@ class Camera2Streamer(private val context: Context) {
                     height = chosenSize.height,
                     sensorFps = chosenHsRange.upper
                 ) { yBuf, uBuf, vBuf, yStride, uvStride, tsNs, expNs ->
+                    yuvRxCounter.incrementAndGet()
                     if (ullcLiveTxActive && gen == sessionGen.get() && !isClosing.get()) {
                         val nowMono = System.nanoTime()
                         val nowBoot = SystemClock.elapsedRealtimeNanos()
@@ -581,6 +597,7 @@ class Camera2Streamer(private val context: Context) {
                 try {
                     if (gen != sessionGen.get() || isClosing.get()) return@setOnImageAvailableListener
                     ullcFrameWatchdog.incrementAndGet()
+                    yuvRxCounter.incrementAndGet()
                     if (img.planes.size >= 3) {
                         val yPlane = img.planes[0]
                         val uPlane = img.planes[1]
@@ -972,14 +989,20 @@ class Camera2Streamer(private val context: Context) {
 
                     override fun onDisconnected(cam: CameraDevice) {
                         synchronized(cameraLock) {
-                            if (cameraDevice === cam) cameraDevice = null
+                            if (cameraDevice === cam) {
+                                cameraDevice = null
+                                session = null
+                            }
                         }
                         try { cam.close() } catch (_: Exception) {}
                     }
 
                     override fun onError(cam: CameraDevice, error: Int) {
                         synchronized(cameraLock) {
-                            if (cameraDevice === cam) cameraDevice = null
+                            if (cameraDevice === cam) {
+                                cameraDevice = null
+                                session = null
+                            }
                         }
                         try { cam.close() } catch (_: Exception) {}
                         reportError("Camera2 error=$error")

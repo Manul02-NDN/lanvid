@@ -237,6 +237,8 @@ object LanVidNative {
 
     @JvmStatic external fun nativeUllcAhbDestroyReader()
 
+    @JvmStatic external fun nativeUllcAhbRxCount(): Long
+
     @JvmStatic external fun nativeUllcTxGetSummary(): String
 
     @JvmStatic external fun nativeUllcTxGetLiveJson(): String
