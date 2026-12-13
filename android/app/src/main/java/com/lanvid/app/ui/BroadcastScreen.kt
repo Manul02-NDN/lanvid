@@ -1111,18 +1111,45 @@ fun BroadcastScreen(
         }
     }
 
+    // Hysteresis-guarded Camera2 thermal & idle HighSpeed protection:
+    //  1) Under SEVERE/CRITICAL thermal status (>= 3), step Camera2 down out of 120 Hz ConstrainedHighSpeed to 30 fps
+    //     so Exynos/Tensor ISP power drops by 4x and Mali GPU recovers clock; restore full FPS once status <= LIGHT (1).
+    //  2) When idle in Standby (not streaming) for > 45 s, pause 120 Hz HighSpeed down to 30 fps so the phone stays cool
+    //     on the desk; restore full FPS immediately when streaming starts or settings change.
+    var thermalCamCap30 by remember { mutableStateOf(false) }
+    LaunchedEffect(ullcLiveState.thermalStatus) {
+        if (ullcLiveState.thermalStatus >= 3) {
+            thermalCamCap30 = true
+        } else if (ullcLiveState.thermalStatus <= 1) {
+            thermalCamCap30 = false
+        }
+    }
+    var idleStandbyCap30 by remember { mutableStateOf(false) }
+    val streamCurrentlyActive = ullcLiveState.running || ui.senderActive
+    LaunchedEffect(streamCurrentlyActive, isAppResumed, proState.fps, ui.resolution, ui.source) {
+        if (streamCurrentlyActive || !isAppResumed) {
+            idleStandbyCap30 = false
+        } else {
+            idleStandbyCap30 = false
+            delay(45_000L)
+            idleStandbyCap30 = true
+        }
+    }
+
     // Restart live Camera2 viewfinder ONLY when lens, resolution, fps, codec pipeline (ULLC vs Legacy), surface, or resume changes.
     // NEVER restart Camera2 when LVSP_ULLC_START toggles ullcLiveState.running OR when tilting/rotating the phone in ULLC mode!
     val wantUllcCamMode = (ui.codec == VideoCodecOption.ULLC)
     cameraStreamer.ullcCameraMode = wantUllcCamMode
     val camSessionRotationKey = if (wantUllcCamMode) 0 else displayRotation
+    val userReqFps = (proState.fps.toIntOrNull() ?: 60).coerceIn(15, 60)
+    val effectiveCamFps = if (thermalCamCap30 || idleStandbyCap30) minOf(userReqFps, 30) else userReqFps
     LaunchedEffect(
         isAppResumed,
         hasCameraPermission,
         ui.mode,
         ui.source,
         ui.resolution,
-        proState.fps,
+        effectiveCamFps,
         wantUllcCamMode,
         camSessionRotationKey,
         cameraPreviewSurface
@@ -1137,7 +1164,7 @@ fun BroadcastScreen(
         ) {
             val reqW = if (wantUllcCamMode) (if (ui.resolution == ResolutionPreset.HD_720) 1280 else 1920) else ui.resolution.width
             val reqH = if (wantUllcCamMode) (if (ui.resolution == ResolutionPreset.HD_720) 720 else 1080) else ui.resolution.height
-            val reqFps = (proState.fps.toIntOrNull() ?: 60).coerceIn(15, 60)
+            val reqFps = effectiveCamFps
             val pushLegacyYuv = ui.senderActive && !wantUllcCamMode
             cameraStreamer.start(
                 width = reqW,
