@@ -134,7 +134,7 @@ $monArgs = @(
   "-DLANVID_SDK_DIR=$SdkInstall"
 )
 if ($UllcDir -and (Test-Path "$UllcDir\CMakeLists.txt")) {
-  $monArgs += @("-DULLC_SOURCE_DIR=$UllcDir", "-DULLC_BUILD_TESTS=OFF", "-DULLC_BUILD_BENCH=OFF")
+  $monArgs += @("-DULLC_CODEC_DIR=$UllcDir", "-DULLC_SOURCE_DIR=$UllcDir", "-DULLC_BUILD_TESTS=OFF", "-DULLC_BUILD_BENCH=OFF")
 }
 & cmake @monArgs
 if ($LASTEXITCODE -ne 0) { throw "LanVid Monitor configure failed" }

@@ -53,7 +53,7 @@ Name: "audio";  Description: "CrossLink Audio Studio — CrossLink Controller + 
 Name: "custom"; Description: "Manual Component Selection (Ручний вибір компонентів)"; Flags: iscustom
 
 [Components]
-Name: "monitor";        Description: "LanVid Monitor v{#AppVersion} — Native Studio Video Monitor & CLI"; Types: auto video custom
+Name: "monitor";        Description: "LanVid Monitor v{#AppVersion} — 3x3 9-Camera Multiview, Virtual Cameras (Slots 1-9) & CLI"; Types: auto video custom
 Name: "intercom";       Description: "LanVid Intercom v{#AppVersion} — Full-Duplex Studio Intercom, Noise Suppressor & CLI"; Types: auto video custom
 Name: "obs";            Description: "obs-lanvid v{#AppVersion} — OBS Studio Plugin (obs-lanvid.dll) & Control Center"; Types: auto video custom
 Name: "crosslink";      Description: "CrossLink Controller — 64ch AoIP (CLAP v1), MIDI 2.0, Personal Monitor & Grid L2"; Types: auto audio custom
@@ -69,8 +69,9 @@ Name: "addpath";     Description: "Add LanVid CLI tools & lanvid-doctor to syste
 Name: "envsdk";      Description: "Set LANVID_SDK_DIR and CROSSLINK_SDK_DIR environment variables"; GroupDescription: "Developer SDK:"; Components: sdk
 
 [Files]
-; 1. LanVid Monitor
-Source: "{#StageDir}\Monitor\*"; DestDir: "{app}\Monitor"; Components: monitor; Flags: ignoreversion recursesubdirs createallsubdirs
+; 1. LanVid Monitor + Proprietary 9-Slot DirectShow Virtual Camera Driver (LanVidVirtualCam.dll)
+Source: "{#StageDir}\Monitor\*"; Excludes: "LanVidVirtualCam.dll"; DestDir: "{app}\Monitor"; Components: monitor; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\Monitor\LanVidVirtualCam.dll"; DestDir: "{app}\Monitor"; Components: monitor; Flags: ignoreversion regserver 64bit restartreplace uninsrestartdelete
 
 ; 2. LanVid Intercom
 Source: "{#StageDir}\Intercom\*"; DestDir: "{app}\Intercom"; Components: intercom; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -159,6 +160,7 @@ Filename: "{app}\CrossLink\CrossLinkController.exe"; Description: "Launch CrossL
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\setup_windows_qos_firewall.ps1"" -Uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "DelUllcQos"
+Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\Monitor\LanVidVirtualCam.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregLanVidVCam"
 Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\CrossLink\CrossLinkASIO.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregCrossLinkASIO"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid & CrossLink Suite UDP"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwUdpIn"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid & CrossLink Suite UDP Out"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwUdpOut"

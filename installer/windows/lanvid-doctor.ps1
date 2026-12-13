@@ -159,6 +159,23 @@ if (Test-Path $obsPluginDll) {
   Write-Info "OBS плагін obs-lanvid.dll не встановлено у $obsPluginDll"
 }
 
+# LanVid Virtual Camera DirectShow driver (Slots 1..9)
+$vcamDll = if ($InstallDir) { "$InstallDir\Monitor\LanVidVirtualCam.dll" } else { "" }
+$vcamClsid = "{B4C8E310-7A2D-4F91-9E52-3D6A1C8F4B01}"
+$vcamReg = (Test-Path "HKLM:\SOFTWARE\Classes\CLSID\$vcamClsid\InprocServer32") -or `
+           (Test-Path "HKCU:\Software\Classes\CLSID\$vcamClsid\InprocServer32")
+if ($vcamReg -and (-not $vcamDll -or (Test-Path $vcamDll))) {
+  Write-Ok "LanVid Virtual Camera (DirectShow слоти 1..9 для OBS / Zoom / Teams) зареєстровано в ОС"
+} elseif ($vcamDll -and (Test-Path $vcamDll)) {
+  if ($Fix) {
+    & "$env:SystemRoot\System32\regsvr32.exe" /s $vcamDll
+    Start-Sleep -Milliseconds 300
+    Write-Ok "LanVidVirtualCam.dll успішно зареєстровано"
+  } else {
+    Write-Warn "LanVidVirtualCam.dll знайдено, але не зареєстровано (запустіть: lanvid-doctor -Fix)"
+  }
+}
+
 # CrossLink Virtual ASIO 64ch driver
 $asioDll = if ($InstallDir) { "$InstallDir\CrossLink\CrossLinkASIO.dll" } else { "" }
 $asioReg = Get-ItemProperty -Path "HKLM:\SOFTWARE\ASIO\CrossLink Virtual ASIO" -ErrorAction SilentlyContinue
