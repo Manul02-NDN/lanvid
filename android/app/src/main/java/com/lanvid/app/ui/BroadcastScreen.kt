@@ -346,6 +346,9 @@ fun BroadcastScreen(
     var proState by remember {
         mutableStateOf(
             ProCameraState(
+                fps = (prefs.getString("videoFps", "60") ?: "60").let { if (it in listOf("24", "25", "30", "50", "60")) it else "60" },
+                ullcAutoTally = ui.ullcProfile.autoTally,
+                bitrateMbps = ui.bitrateMbps.toFloat(),
                 syncedDelayMs = prefs.getInt("playoutDelayMs", 33).coerceIn(5, 500),
                 syncedFixedDelay = prefs.getBoolean("playoutFixedDelay", true),
                 micGain = prefs.getFloat("icMicGain", 1.0f).coerceIn(0f, 2f),
@@ -399,9 +402,13 @@ fun BroadcastScreen(
         }
     }
 
-    // Push persisted Intercom V2 voice profile & DSP settings to native JNI once on startup
+    // Push persisted Intercom V2 voice profile & ULLC target FPS to native JNI once on startup
     LaunchedEffect(Unit) {
         applyIntercomVoiceConfig(proState)
+        val initFps = (proState.fps.toIntOrNull() ?: 60).coerceIn(15, 60)
+        withContext(Dispatchers.IO) {
+            LanVidNative.nativeUllcTxSetTargetFps(initFps)
+        }
     }
     var tallyControlConnected by remember { mutableStateOf(false) }
     var dedicatedIntercomConnected by remember { mutableStateOf(false) }
@@ -1049,19 +1056,13 @@ fun BroadcastScreen(
                         ui = ui.copy(statusMessage = null)
                     }
                     if (st.remoteControlled && st.rxIp.isNotBlank()) {
-                        val nextProf = when {
-                            st.autoTally -> UllcBitrateProfile.AUTO_TALLY
-                            st.onAirKbps <= 28_000 -> UllcBitrateProfile.MBPS_25
-                            st.onAirKbps <= 39_000 -> UllcBitrateProfile.MBPS_35
-                            st.onAirKbps <= 49_000 -> UllcBitrateProfile.MBPS_45
-                            st.onAirKbps <= 59_000 -> UllcBitrateProfile.MBPS_55
-                            else -> UllcBitrateProfile.MBPS_65
-                        }
+                        val nextProf = UllcBitrateProfile.fromKbps(st.onAirKbps, st.autoTally)
+                        val remFps = st.fps.coerceIn(15, 60)
                         ui = ui.copy(
                             codec = VideoCodecOption.ULLC,
                             ullcProfile = nextProf,
                             resolution = targetRes,
-                            bitrateMbps = (st.onAirKbps / 1000.0).coerceIn(10.0, 80.0),
+                            bitrateMbps = (st.onAirKbps / 1000.0).coerceIn(3.0, 80.0),
                             destIp = st.rxIp,
                             destPort = st.audioPort.takeIf { it > 0 } ?: 5006,
                             destTallyPort = st.icPort.takeIf { it > 0 } ?: 5022,
@@ -1071,8 +1072,8 @@ fun BroadcastScreen(
                             codec = "ULLC",
                             ullcAutoTally = st.autoTally,
                             resolution = if (targetRes == ResolutionPreset.HD_720) "720p" else "1080p",
-                            fps = "60",
-                            bitrateMbps = (st.onAirKbps / 1000f).coerceIn(10f, 80f)
+                            fps = remFps.toString(),
+                            bitrateMbps = (st.onAirKbps / 1000f).coerceIn(3f, 80f)
                         )
                         // Start parallel LVSP 48 kHz camera mic audio stream (video frames disabled on LvSenderHandle!)
                         cameraStreamer.setStreamingEnabled(false)
@@ -1080,7 +1081,7 @@ fun BroadcastScreen(
                         if (hasMic && ui.audioSource == AudioSourceOption.MIC && st.audioPort > 0) {
                             withContext(Dispatchers.IO) {
                                 val aOk = LanVidNative.nativeStartSender(
-                                    st.rxIp, st.audioPort, st.width, st.height, 60, 80, 0, false, VideoCodecOption.ULLC.id, 128
+                                    st.rxIp, st.audioPort, st.width, st.height, remFps, 80, 0, false, VideoCodecOption.ULLC.id, 128
                                 )
                                 if (aOk) micStreamer.start(null)
                             }
@@ -1136,7 +1137,7 @@ fun BroadcastScreen(
         ) {
             val reqW = if (wantUllcCamMode) (if (ui.resolution == ResolutionPreset.HD_720) 1280 else 1920) else ui.resolution.width
             val reqH = if (wantUllcCamMode) (if (ui.resolution == ResolutionPreset.HD_720) 720 else 1080) else ui.resolution.height
-            val reqFps = if (wantUllcCamMode) 60 else (proState.fps.toIntOrNull() ?: 60)
+            val reqFps = (proState.fps.toIntOrNull() ?: 60).coerceIn(15, 60)
             val pushLegacyYuv = ui.senderActive && !wantUllcCamMode
             cameraStreamer.start(
                 width = reqW,
@@ -1453,7 +1454,9 @@ fun BroadcastScreen(
                     scope.launch {
                         if (snap.codec == VideoCodecOption.ULLC) {
                             val ullcPort = if (targetPort in 51220..51235) targetPort else (51220 + (ullcStreamId and 0xFFFF) % 16)
+                            val launchFps = (proState.fps.toIntOrNull() ?: 60).coerceIn(15, 60)
                             val ok = withContext(Dispatchers.IO) {
+                                LanVidNative.nativeUllcTxSetTargetFps(launchFps)
                                 val uOk = LanVidNative.nativeUllcTxStartEx(
                                     dstIp = targetIp,
                                     dstPort = ullcPort,
@@ -1469,7 +1472,7 @@ fun BroadcastScreen(
                                 if (uOk && snap.audioSource == AudioSourceOption.MIC &&
                                     context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                                     val audPort = if (targetPort in 51220..51235) 5006 else targetPort
-                                    if (LanVidNative.nativeStartSender(targetIp, audPort, encW, encH, 60, 80, 0, false, VideoCodecOption.ULLC.id, 128)) {
+                                    if (LanVidNative.nativeStartSender(targetIp, audPort, encW, encH, launchFps, 80, 0, false, VideoCodecOption.ULLC.id, 128)) {
                                         micStreamer.start(null)
                                     }
                                 }
@@ -1481,7 +1484,7 @@ fun BroadcastScreen(
                                 cameraStreamer.setStreamingEnabled(false)
                                 ui = ui.copy(
                                     senderActive = true,
-                                    statusMessage = "ULLC v12.2 → $targetIp:$ullcPort (${encW}×${encH}@60)"
+                                    statusMessage = "ULLC → $targetIp:$ullcPort (${encW}×${encH}@$launchFps)"
                                 )
                             } else {
                                 ui = ui.copy(statusMessage = "Не вдалося запустити ULLC v12.2 на $targetIp:$ullcPort")
@@ -1985,6 +1988,7 @@ fun BroadcastScreen(
                                 ullc = ullcLiveState,
                                 tally = effectiveTallyStatus,
                                 resolutionLabel = ui.resolution.label,
+                                fpsLabel = proState.fps,
                                 configuredMbps = ui.ullcProfile.onAirMbps,
                                 tempC = batteryTempC,
                                 onSwitchToHevc = {
@@ -2198,14 +2202,11 @@ fun BroadcastScreen(
                                     "NDI" -> VideoCodecOption.NDI
                                     else -> VideoCodecOption.DCT
                                 }
-                                val nextProf = when {
-                                    next.ullcAutoTally -> UllcBitrateProfile.AUTO_TALLY
-                                    next.bitrateMbps.toInt() <= 28 -> UllcBitrateProfile.MBPS_25
-                                    next.bitrateMbps.toInt() <= 39 -> UllcBitrateProfile.MBPS_35
-                                    next.bitrateMbps.toInt() <= 49 -> UllcBitrateProfile.MBPS_45
-                                    next.bitrateMbps.toInt() <= 59 -> UllcBitrateProfile.MBPS_55
-                                    else -> UllcBitrateProfile.MBPS_65
+                                val nextFpsInt = (next.fps.toIntOrNull() ?: 60).coerceIn(15, 60)
+                                if (next.fps != prevFps) {
+                                    prefs.edit().putString("videoFps", next.fps).apply()
                                 }
+                                val nextProf = UllcBitrateProfile.fromKbps((next.bitrateMbps * 1000f).toInt(), next.ullcAutoTally)
                                 val nextMbps = next.bitrateMbps.toDouble().coerceIn(1.0, 150.0)
                                 val nextUi = ui.copy(
                                     resolution = nextRes,
@@ -2216,6 +2217,9 @@ fun BroadcastScreen(
                                 ui = nextUi
                                 pushLocalConfigSync(nextUi, next)
                                 if (nextCodec == VideoCodecOption.ULLC) {
+                                    scope.launch(Dispatchers.IO) {
+                                        LanVidNative.nativeUllcTxSetTargetFps(nextFpsInt)
+                                    }
                                     if (ullcLiveState.running) {
                                         scope.launch(Dispatchers.IO) {
                                             LanVidNative.nativeUllcTxReconfigure(
@@ -2233,6 +2237,7 @@ fun BroadcastScreen(
                                         scope.launch {
                                             val ok = withContext(Dispatchers.IO) {
                                                 LanVidNative.nativeSetSenderCodec(VideoCodecOption.ULLC.id)
+                                                LanVidNative.nativeUllcTxSetTargetFps(nextFpsInt)
                                                 LanVidNative.nativeUllcTxStartEx(
                                                     dstIp = nextUi.destIp.trim(),
                                                     dstPort = ullcPort,
@@ -2250,7 +2255,7 @@ fun BroadcastScreen(
                                                 ullcControlledByUi = true
                                                 cameraStreamer.ullcLiveTxActive = true
                                                 cameraStreamer.setStreamingEnabled(false)
-                                                ui = ui.copy(statusMessage = "ULLC v12.2 → ${nextUi.destIp.trim()}:$ullcPort (${encW}×${encH}@60)")
+                                                ui = ui.copy(statusMessage = "ULLC → ${nextUi.destIp.trim()}:$ullcPort (${encW}×${encH}@$nextFpsInt)")
                                             }
                                         }
                                     }
@@ -2344,8 +2349,22 @@ fun BroadcastScreen(
                                 )
                             },
                             onProStateChange = { next ->
+                                val prevFps = proState.fps
                                 proState = next
-                                applyIntercomVoiceConfig(next)
+                                if (next.fps != prevFps) {
+                                    val fpsVal = (next.fps.toIntOrNull() ?: 60).coerceIn(15, 60)
+                                    prefs.edit().putString("videoFps", next.fps).apply()
+                                    pushLocalConfigSync(ui, next)
+                                    scope.launch(Dispatchers.IO) {
+                                        LanVidNative.nativeUllcTxSetTargetFps(fpsVal)
+                                        if (ui.senderActive && ui.codec != VideoCodecOption.ULLC) {
+                                            LanVidNative.nativeSetSenderFps(fpsVal)
+                                            LanVidNative.nativeForceKeyframe()
+                                        }
+                                    }
+                                } else {
+                                    applyIntercomVoiceConfig(next)
+                                }
                             },
                             onUpdate = { next ->
                                 val prevUi = ui
@@ -2394,10 +2413,12 @@ fun BroadcastScreen(
                                     } else if (!ullcLiveState.running && next.senderActive && next.destIp.isNotBlank()) {
                                         val encW = if (next.resolution == ResolutionPreset.HD_720) 1280 else 1920
                                         val encH = if (next.resolution == ResolutionPreset.HD_720) 720 else 1080
+                                        val launchFps = (proState.fps.toIntOrNull() ?: 60).coerceIn(15, 60)
                                         val ullcPort = if (next.destPort in 51220..51235) next.destPort else (51220 + (ullcStreamId and 0xFFFF) % 16)
                                         scope.launch {
                                             val ok = withContext(Dispatchers.IO) {
                                                 LanVidNative.nativeSetSenderCodec(VideoCodecOption.ULLC.id)
+                                                LanVidNative.nativeUllcTxSetTargetFps(launchFps)
                                                 LanVidNative.nativeUllcTxStartEx(
                                                     dstIp = next.destIp.trim(),
                                                     dstPort = ullcPort,
@@ -2415,7 +2436,7 @@ fun BroadcastScreen(
                                                 ullcControlledByUi = true
                                                 cameraStreamer.ullcLiveTxActive = true
                                                 cameraStreamer.setStreamingEnabled(false)
-                                                ui = ui.copy(statusMessage = "ULLC v12.2 → ${next.destIp.trim()}:$ullcPort (${encW}×${encH}@60)")
+                                                ui = ui.copy(statusMessage = "ULLC → ${next.destIp.trim()}:$ullcPort (${encW}×${encH}@$launchFps)")
                                             }
                                         }
                                     }

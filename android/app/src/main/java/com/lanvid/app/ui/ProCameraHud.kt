@@ -409,34 +409,45 @@ fun ProEncoderDrawer(
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 val resOpts = if (state.codec == "ULLC") listOf("1080p", "720p") else listOf("720p", "1080p", "4K UHD")
                 resOpts.forEach { r ->
-                    StudioPill(if (state.codec == "ULLC") "${r}60" else r, state.resolution == r) {
-                        onStateChange(state.copy(resolution = r, fps = "60"))
+                    StudioPill(r, state.resolution == r) {
+                        onStateChange(state.copy(resolution = r))
+                    }
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Частота кадрів", color = Studio.text2, fontSize = 11.5.sp)
+                Text("${state.fps} fps", style = Bm.mono(11.5.sp), color = Studio.accent)
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("24", "25", "30", "50", "60").forEach { f ->
+                    StudioPill("${f}p", state.fps == f) {
+                        onStateChange(state.copy(fps = f))
                     }
                 }
             }
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf("ULLC", "HEVC", "H.264", "SRT", "NDI").forEach { c ->
-                    StudioPill(if (c == "ULLC") "ULLC v12.2" else c, state.codec == c) {
+                    StudioPill(if (c == "ULLC") "ULLC" else c, state.codec == c) {
                         val safeRes = if (c == "ULLC" && state.resolution == "4K UHD") "1080p" else state.resolution
-                        onStateChange(state.copy(codec = c, resolution = safeRes, fps = if (c == "ULLC") "60" else state.fps))
+                        onStateChange(state.copy(codec = c, resolution = safeRes))
                     }
                 }
             }
             HorizontalDivider(color = Studio.border)
             if (state.codec == "ULLC") {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Профіль ULLC v12.2", color = Studio.text2, fontSize = 12.sp)
+                    Text("Бітрейт ULLC", color = Studio.text2, fontSize = 12.sp)
                     Text(
-                        if (state.ullcAutoTally) "Авто 35 / 12M" else "${state.bitrateMbps.toInt()} Мбіт/с",
+                        if (state.ullcAutoTally) "Авто 40 / 12M" else "${state.bitrateMbps.toInt()} Мбіт/с",
                         style = Bm.mono(12.sp),
                         color = Studio.accent
                     )
                 }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StudioPill("Авто (35/12M)", state.ullcAutoTally) {
-                        onStateChange(state.copy(ullcAutoTally = true, bitrateMbps = 35f))
+                    StudioPill("Авто", state.ullcAutoTally) {
+                        onStateChange(state.copy(ullcAutoTally = true, bitrateMbps = 40f))
                     }
-                    listOf(25, 35, 50, 65).forEach { mb ->
+                    listOf(6, 10, 15, 25, 40, 55, 65).forEach { mb ->
                         StudioPill("${mb}M", !state.ullcAutoTally && state.bitrateMbps.toInt() == mb) {
                             onStateChange(state.copy(ullcAutoTally = false, bitrateMbps = mb.toFloat()))
                         }
@@ -513,10 +524,11 @@ fun ProEncoderDrawer(
  * Gate M5.2 Minimalist Rounded ULLC Viewfinder Status Pill (tap to expand diagnostics card).
  */
 @Composable
-fun UllcMinimalStatusPill(
+    fun UllcMinimalStatusPill(
     ullc: UllcLiveState,
     tally: TallyStatus,
     resolutionLabel: String,
+    fpsLabel: String = "60",
     configuredMbps: Int,
     tempC: Int,
     onSwitchToHevc: () -> Unit,
@@ -529,10 +541,11 @@ fun UllcMinimalStatusPill(
         tally == TallyStatus.PROGRAM || ullc.tallyOnAir != 0 -> Quad(Studio.red, Color.White, Studio.red, "ON AIR")
         else -> Quad(Studio.greenSoft, Studio.green, Studio.green, "PREVIEW")
     }
+    val dispFps = if (ullc.running && ullc.fps in 15..60) ullc.fps.toString() else fpsLabel.ifBlank { "60" }
     val resShort = if (ullc.running) {
-        if (ullc.height <= 720) "720p60" else "1080p60"
+        if (ullc.height <= 720) "720p$dispFps" else "1080p$dispFps"
     } else {
-        if (resolutionLabel.contains("720")) "720p60" else "1080p60"
+        if (resolutionLabel.contains("720")) "720p$dispFps" else "1080p$dispFps"
     }
     val mbpsNum = if (ullc.running && ullc.instMbps > 0.4) {
         Math.round(ullc.instMbps).toInt()

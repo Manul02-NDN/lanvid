@@ -226,6 +226,9 @@ enum CineCodec: String, CaseIterable, Identifiable, Codable {
 
 enum UllcBitrateProfile: String, CaseIterable, Identifiable, Codable {
     case autoTally = "auto_tally_35_12"
+    case mbps6     = "6m"
+    case mbps10    = "10m"
+    case mbps15    = "15m"
     case mbps25    = "25m"
     case mbps35    = "35m"
     case mbps50    = "50m"
@@ -234,25 +237,37 @@ enum UllcBitrateProfile: String, CaseIterable, Identifiable, Codable {
 
     var displayTitle: String {
         switch self {
-        case .autoTally: return tr("Авто Tally (35 / 12 Мбіт/с)", "Auto Tally (35 / 12 Mbps)")
+        case .autoTally: return tr("Авто Tally (40 / 12 Мбіт/с)", "Auto Tally (40 / 12 Mbps)")
+        case .mbps6:     return tr("6 Мбіт/с (Економ Wi-Fi)", "6 Mbps (Eco Wi-Fi)")
+        case .mbps10:    return tr("10 Мбіт/с (Легкий Wi-Fi)", "10 Mbps (Light Wi-Fi)")
+        case .mbps15:    return tr("15 Мбіт/с (Стандарт Wi-Fi)", "15 Mbps (Standard Wi-Fi)")
         case .mbps25:    return tr("25 Мбіт/с", "25 Mbps")
-        case .mbps35:    return tr("35 Мбіт/с (Студія)", "35 Mbps (Studio)")
-        case .mbps50:    return tr("50 Мбіт/с", "50 Mbps")
+        case .mbps35:    return tr("40 Мбіт/с (Студія HQ)", "40 Mbps (Studio HQ)")
+        case .mbps50:    return tr("55 Мбіт/с", "55 Mbps")
         case .mbps65:    return tr("65 Мбіт/с (Максимум)", "65 Mbps (Max)")
         }
     }
 
     var onAirKbps: UInt32 {
         switch self {
-        case .autoTally, .mbps35: return 35_000
+        case .autoTally, .mbps35: return 40_000
+        case .mbps6:              return 6_000
+        case .mbps10:             return 10_000
+        case .mbps15:             return 15_000
         case .mbps25:             return 25_000
-        case .mbps50:             return 50_000
+        case .mbps50:             return 55_000
         case .mbps65:             return 65_000
         }
     }
 
     var previewKbps: UInt32 {
         self == .autoTally ? 12_000 : onAirKbps
+    }
+
+    static func closest(toKbps kbps: UInt32, autoTally: Bool) -> UllcBitrateProfile {
+        if autoTally { return .autoTally }
+        let fixed: [UllcBitrateProfile] = [.mbps6, .mbps10, .mbps15, .mbps25, .mbps35, .mbps50, .mbps65]
+        return fixed.min(by: { abs(Int($0.onAirKbps) - Int(kbps)) < abs(Int($1.onAirKbps) - Int(kbps)) }) ?? .mbps35
     }
 }
 

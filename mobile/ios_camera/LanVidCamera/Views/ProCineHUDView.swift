@@ -260,7 +260,7 @@ struct ProCineHUDView: View {
                     let detailText: String? = {
                         guard isLandscape else { return nil }
                         if engine.codec == .ullc {
-                            let resTag = engine.resolution == .hd720 ? "720p60" : "1080p60"
+                            let resTag = "\(engine.resolution == .hd720 ? "720p" : "1080p")\(engine.fps)"
                             return String(
                                 format: "%@ • %.1f %@ • Metal %.1f %@ • RTT %.1f %@ • %@ %d/5",
                                 resTag,
@@ -365,7 +365,7 @@ struct ProCineHUDView: View {
                     Text("·").foregroundColor(s.text3)
 
                     if engine.codec == .ullc {
-                        let resTag = engine.resolution == .hd720 ? "720p60" : "1080p60"
+                        let resTag = "\(engine.resolution == .hd720 ? "720p" : "1080p")\(engine.fps)"
                         Text(String(format: "%@ • %.1fM • Metal %.1f%@ • RTT %.1f%@ • %d/5",
                                     resTag,
                                     engine.telemetry.bitrateMbps,
@@ -1068,27 +1068,25 @@ struct ProCineHUDView: View {
                             title: { $0.rawValue },
                             compact: true
                         )
-                        StudioBadge(text: "60 fps • '420f'", tone: .neutral)
+                        StudioBadge(text: "\(engine.fps) fps • '420f'", tone: .neutral)
                     }
                 } else {
-                    HStack(spacing: 8) {
-                        StudioSegmentedControl(
-                            items: CineResolution.allCases,
-                            selection: $engine.resolution,
-                            title: { $0.rawValue },
-                            compact: true
-                        )
-                        StudioSegmentedControl(
-                            items: [FpsOption(24), FpsOption(30), FpsOption(60)],
-                            selection: Binding(
-                                get: { FpsOption(engine.fps) },
-                                set: { engine.fps = $0.value }
-                            ),
-                            title: { "\($0.value)p" },
-                            compact: true
-                        )
-                    }
+                    StudioSegmentedControl(
+                        items: CineResolution.allCases,
+                        selection: $engine.resolution,
+                        title: { $0.rawValue },
+                        compact: true
+                    )
                 }
+                StudioSegmentedControl(
+                    items: [FpsOption(24), FpsOption(25), FpsOption(30), FpsOption(50), FpsOption(60)],
+                    selection: Binding(
+                        get: { FpsOption(engine.fps) },
+                        set: { engine.fps = $0.value }
+                    ),
+                    title: { "\($0.value)p" },
+                    compact: true
+                )
             }
 
             Divider().overlay(s.border)
@@ -1124,19 +1122,25 @@ struct ProCineHUDView: View {
                             ForEach(UllcBitrateProfile.allCases) { prof in
                                 let shortSub: String = {
                                     switch prof {
-                                    case .autoTally: return "35/12M"
+                                    case .autoTally: return "40/12M"
+                                    case .mbps6: return "6M"
+                                    case .mbps10: return "10M"
+                                    case .mbps15: return "15M"
                                     case .mbps25: return "25M"
-                                    case .mbps35: return "35M"
-                                    case .mbps50: return "50M"
+                                    case .mbps35: return "40M"
+                                    case .mbps50: return "55M"
                                     case .mbps65: return "65M"
                                     }
                                 }()
                                 let shortTitle: String = {
                                     switch prof {
                                     case .autoTally: return tr("Авто Tally", "Auto Tally")
-                                    case .mbps25: return "Wi-Fi"
-                                    case .mbps35: return tr("Студія", "Studio")
-                                    case .mbps50: return "HQ"
+                                    case .mbps6: return tr("Економ", "Eco")
+                                    case .mbps10: return "Wi-Fi L"
+                                    case .mbps15: return "Wi-Fi"
+                                    case .mbps25: return "Wi-Fi+"
+                                    case .mbps35: return tr("Студія HQ", "Studio HQ")
+                                    case .mbps50: return tr("Майстер", "Master")
                                     case .mbps65: return tr("Макс", "Max")
                                     }
                                 }()

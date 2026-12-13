@@ -36,6 +36,7 @@ void lv_ios_ullc_tx_config_default(LV_IosUllcTxConfig* cfg) {
     cfg->enable_warm_standby  = 0u;
     cfg->enable_core_motion   = 1u;
     cfg->audit_slot_hash      = 0u;
+    cfg->target_fps           = 60u;
 }
 
 LvIosUllcTxHandle* lv_ios_ullc_tx_create(void) {
@@ -63,6 +64,7 @@ int lv_ios_ullc_tx_start(LvIosUllcTxHandle* handle, const LV_IosUllcTxConfig* cf
     ucfg.stream_id            = cfg->stream_id ? cfg->stream_id : 1u;
     ucfg.width                = cfg->width ? cfg->width : 1920u;
     ucfg.height               = cfg->height ? cfg->height : 1080u;
+    ucfg.target_fps           = (cfg->target_fps >= 15u && cfg->target_fps <= 60u) ? cfg->target_fps : 60u;
     ucfg.on_air_kbps          = cfg->on_air_kbps ? cfg->on_air_kbps : 35000u;
     ucfg.preview_kbps         = cfg->preview_kbps ? cfg->preview_kbps : 12000u;
     ucfg.auto_tally_bitrate   = (cfg->auto_tally_bitrate != 0u);
@@ -119,11 +121,21 @@ uint8_t lv_ios_ullc_tx_reconfigure(LvIosUllcTxHandle* handle,
                                    int      auto_tally_bitrate,
                                    uint32_t width,
                                    uint32_t height) {
+    return lv_ios_ullc_tx_reconfigure_ex(handle, on_air_kbps, preview_kbps, auto_tally_bitrate, width, height, 0u);
+}
+
+uint8_t lv_ios_ullc_tx_reconfigure_ex(LvIosUllcTxHandle* handle,
+                                      uint32_t on_air_kbps,
+                                      uint32_t preview_kbps,
+                                      int      auto_tally_bitrate,
+                                      uint32_t width,
+                                      uint32_t height,
+                                      uint32_t target_fps) {
     if (!handle) return 0u;
 #if defined(__APPLE__) && defined(LANVID_HAS_IOS_ULLC_TX)
-    return handle->tx.reconfigure(on_air_kbps, preview_kbps, auto_tally_bitrate != 0, width, height);
+    return handle->tx.reconfigure(on_air_kbps, preview_kbps, auto_tally_bitrate != 0, width, height, target_fps);
 #else
-    (void)on_air_kbps; (void)preview_kbps; (void)auto_tally_bitrate; (void)width; (void)height;
+    (void)on_air_kbps; (void)preview_kbps; (void)auto_tally_bitrate; (void)width; (void)height; (void)target_fps;
     return 0u;
 #endif
 }

@@ -31,7 +31,7 @@ typedef struct LV_IosUllcTxConfig {
     uint8_t  enable_warm_standby;   /* 1 = 300 kbps keepalive on 5 s C(t) silence */
     uint8_t  enable_core_motion;    /* 1 = 100 Hz CMMotionManager gyro ring on physical iPhone */
     uint8_t  audit_slot_hash;       /* 1 = closed-loop 64-bit FNV-1a audit against PC C(t) */
-    uint16_t reserved;
+    uint16_t target_fps;            /* 24 / 25 / 30 / 50 / 60 (0 = default 60 fps) */
 } LV_IosUllcTxConfig;
 
 typedef struct LV_IosUllcTxStats {
@@ -110,6 +110,14 @@ LV_API uint8_t lv_ios_ullc_tx_reconfigure(LvIosUllcTxHandle* handle,
                                           int      auto_tally_bitrate,
                                           uint32_t width,
                                           uint32_t height);
+
+LV_API uint8_t lv_ios_ullc_tx_reconfigure_ex(LvIosUllcTxHandle* handle,
+                                             uint32_t on_air_kbps,
+                                             uint32_t preview_kbps,
+                                             int      auto_tally_bitrate,
+                                             uint32_t width,
+                                             uint32_t height,
+                                             uint32_t target_fps);
 
 /* Hot physical lens switch (0.5x <-> 1x <-> Front): bumps epoch_id (1..255), clears slots & forces S_anchor. */
 LV_API uint8_t lv_ios_ullc_tx_bump_epoch_lens(LvIosUllcTxHandle* handle,

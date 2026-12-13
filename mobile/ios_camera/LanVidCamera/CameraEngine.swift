@@ -709,7 +709,13 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published var fps: Int = 60 {
         didSet {
             guard oldValue != fps else { return }
+            ullcTxLock.lock()
             if !isApplyingRemoteSync {
+                ullcLocalFps = UInt32(max(15, min(60, fps)))
+            }
+            ullcTxLock.unlock()
+            if !isApplyingRemoteSync {
+                UserDefaults.standard.set(fps, forKey: "cam_fps")
                 sendLocalConfigSyncToStudio()
                 if isStreaming && !isDemoMode {
                     applyLiveEncoderChange(updateCapture: true, updateFps: true, forceKeyframe: true)
@@ -725,10 +731,10 @@ final class CameraEngine: NSObject, ObservableObject {
             if codec == .ullc {
                 if duoMode.isMultiCam {
                     duoMode = .singleHUD
-                    showTouchToast(tr("ULLC 60 fps працює в режимі однієї камери", "ULLC 60 fps uses Single Camera mode"), icon: "bolt.fill")
+                    showTouchToast(tr("ULLC працює в режимі однієї камери", "ULLC uses Single Camera mode"), icon: "bolt.fill")
                 }
                 if resolution == .uhd4k { resolution = .fhd1080 }
-                if fps != 60 { fps = 60 }
+                if ![24, 25, 30, 50, 60].contains(fps) { fps = 60 }
                 if !isStreaming && videoPort == 5006 {
                     videoPort = 51220
                 }
@@ -764,13 +770,14 @@ final class CameraEngine: NSObject, ObservableObject {
             if let utx = ullcTxHandle, lv_ios_ullc_tx_is_running(utx) != 0 {
                 let w = UInt32(resolution == .hd720 ? 1280 : 1920)
                 let h = UInt32(resolution == .hd720 ? 720 : 1080)
-                _ = lv_ios_ullc_tx_reconfigure(
+                _ = lv_ios_ullc_tx_reconfigure_ex(
                     utx,
                     ullcBitrateProfile.onAirKbps,
                     ullcBitrateProfile.previewKbps,
                     ullcBitrateProfile == .autoTally ? 1 : 0,
                     w,
-                    h
+                    h,
+                    UInt32(max(15, min(60, fps)))
                 )
             }
             ullcTxLock.unlock()
@@ -911,6 +918,7 @@ final class CameraEngine: NSObject, ObservableObject {
     private nonisolated(unsafe) var ullcTxHandle: OpaquePointer?
     private nonisolated(unsafe) var ullcAudioSenderHandle: OpaquePointer?
     private nonisolated(unsafe) var ullcCamServerHandle: OpaquePointer?
+    private nonisolated(unsafe) var ullcLocalFps: UInt32 = 60
     nonisolated let cameraUuid: String
     nonisolated let ullcStreamId: UInt16
     var ullcAuditSlotHash: Bool = false
@@ -947,6 +955,11 @@ final class CameraEngine: NSObject, ObservableObject {
         self.videoPort = vp > 0 ? vp : 5006
         if let savedUllcProf = UllcBitrateProfile(rawValue: ud.string(forKey: "cam_ullc_profile") ?? "") {
             self.ullcBitrateProfile = savedUllcProf
+        }
+        let savedFps = ud.integer(forKey: "cam_fps")
+        if [24, 25, 30, 50, 60].contains(savedFps) {
+            self.fps = savedFps
+            self.ullcLocalFps = UInt32(savedFps)
         }
         let persistedUuid: String = {
             if let existing = ud.string(forKey: "cam_ullc_uuid"), !existing.isEmpty {
@@ -2648,8 +2661,12 @@ final class CameraEngine: NSObject, ObservableObject {
 
         let targetW: UInt32 = (cmd.width > 0 && cmd.width <= 1280) ? 1280 : 1920
         let targetH: UInt32 = (targetW <= 1280) ? 720 : 1080
-        let onAirKbps: UInt32 = cmd.on_air_kbps >= 5000 ? cmd.on_air_kbps : 35_000
-        let previewKbps: UInt32 = cmd.preview_kbps >= 3000 ? cmd.preview_kbps : 12_000
+        ullcTxLock.lock()
+        let savedLocFps = ullcLocalFps
+        ullcTxLock.unlock()
+        let targetFpsU32: UInt32 = (cmd.fps >= 15 && cmd.fps <= 60) ? cmd.fps : savedLocFps
+        let onAirKbps: UInt32 = cmd.on_air_kbps >= 3000 ? cmd.on_air_kbps : 40_000
+        let previewKbps: UInt32 = cmd.preview_kbps >= 2000 ? cmd.preview_kbps : 12_000
         let autoTally: UInt8 = (cmd.auto_tally_bitrate != 0) ? 1 : 0
         let initOnAir: UInt8 = (cmd.initial_tally == 1) ? 0 : 1
         let effStreamId: UInt16 = (cmd.stream_id != 0) ? cmd.stream_id : ullcStreamId
@@ -2684,6 +2701,7 @@ final class CameraEngine: NSObject, ObservableObject {
             tcfg.stream_id = effStreamId
             tcfg.width = targetW
             tcfg.height = targetH
+            tcfg.target_fps = UInt16(targetFpsU32)
             tcfg.on_air_kbps = onAirKbps
             tcfg.preview_kbps = previewKbps
             tcfg.auto_tally_bitrate = autoTally
@@ -2737,7 +2755,7 @@ final class CameraEngine: NSObject, ObservableObject {
         outAck.pointee.canonical_ctrl_port = ctrlPort
         outAck.pointee.epoch_id = epochNow
         outAck.pointee.thermal_level = UInt8(clamping: nsTherm >= 2 ? 3 : nsTherm)
-        outAck.pointee.sensor_fps_x10 = 600
+        outAck.pointee.sensor_fps_x10 = UInt16(targetFpsU32 * 10)
         outAck.pointee.t_hal_p50_us = halUs
 
         Task { @MainActor [weak self] in
@@ -2747,6 +2765,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 rxAudioPort: Int(cmd.rx_audio_port),
                 rxIntercomPort: Int(cmd.rx_intercom_port),
                 width: Int(targetW),
+                targetFps: Int(targetFpsU32),
                 onAirKbps: onAirKbps,
                 autoTally: autoTally != 0,
                 initialTally: cmd.initial_tally
@@ -2761,6 +2780,7 @@ final class CameraEngine: NSObject, ObservableObject {
         rxAudioPort: Int,
         rxIntercomPort: Int,
         width: Int,
+        targetFps: Int,
         onAirKbps: UInt32,
         autoTally: Bool,
         initialTally: UInt8
@@ -2790,19 +2810,9 @@ final class CameraEngine: NSObject, ObservableObject {
         }
         codec = .ullc
         resolution = (width <= 1280) ? .hd720 : .fhd1080
-        fps = 60
+        fps = max(15, min(60, targetFps))
         bitrateMbps = Double(onAirKbps) / 1000.0
-        if autoTally {
-            ullcBitrateProfile = .autoTally
-        } else if onAirKbps <= 28_000 {
-            ullcBitrateProfile = .mbps25
-        } else if onAirKbps <= 42_000 {
-            ullcBitrateProfile = .mbps35
-        } else if onAirKbps <= 57_000 {
-            ullcBitrateProfile = .mbps50
-        } else {
-            ullcBitrateProfile = .mbps65
-        }
+        ullcBitrateProfile = UllcBitrateProfile.closest(toKbps: onAirKbps, autoTally: autoTally)
         tallyState = (initialTally == 1) ? .preview : .program
         isApplyingRemoteSync = false
 
@@ -2814,7 +2824,7 @@ final class CameraEngine: NSObject, ObservableObject {
         activeVideoPort = rxUdpPort
         streamStartWallTime = CACurrentMediaTime()
         isStreaming = true
-        statusText = "\(resolution.rawValue) 60p ULLC v12.2 → \(rxIp):\(rxUdpPort)"
+        statusText = "\(resolution.rawValue) \(fps)p ULLC → \(rxIp):\(rxUdpPort)"
         let ctlPort = rxIntercomPort > 0 ? rxIntercomPort : tallyPort
         _ = ensureStudioControlLink(ip: rxIp, port: ctlPort)
         if rxAudioPort > 0 {
@@ -2825,27 +2835,33 @@ final class CameraEngine: NSObject, ObservableObject {
     }
 
     private nonisolated func handleLvspReconfigOnServerThread(cmd: LV_UllcReconfigCmd) {
-        let w: UInt32 = (cmd.width > 0 && cmd.width <= 1280) ? 1280 : 1920
-        let h: UInt32 = (w <= 1280) ? 720 : 1080
-        let onAir: UInt32 = cmd.on_air_kbps >= 5000 ? cmd.on_air_kbps : 35_000
-        let prev: UInt32 = cmd.preview_kbps >= 3000 ? cmd.preview_kbps : 12_000
+        let w: UInt32 = (cmd.width == 0) ? 0 : ((cmd.width <= 1280) ? 1280 : 1920)
+        let h: UInt32 = (cmd.width == 0 && cmd.height == 0) ? 0 : ((w == 1280 || (cmd.height > 0 && cmd.height <= 720)) ? 720 : 1080)
+        let onAir: UInt32 = cmd.on_air_kbps >= 3000 ? cmd.on_air_kbps : 0
+        let prev: UInt32 = cmd.preview_kbps >= 2000 ? cmd.preview_kbps : 0
         let autoB: Int32 = (cmd.auto_tally_bitrate != 0) ? 1 : 0
+        let reqFps: UInt32 = (cmd.fps >= 15 && cmd.fps <= 60) ? cmd.fps : 0
         ullcTxLock.lock()
+        let effFps: UInt32 = (reqFps > 0) ? reqFps : ullcLocalFps
         if let utx = ullcTxHandle {
-            _ = lv_ios_ullc_tx_reconfigure(utx, onAir, prev, autoB, w, h)
+            _ = lv_ios_ullc_tx_reconfigure_ex(utx, onAir, prev, autoB, w, h, effFps)
         }
         ullcTxLock.unlock()
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.isApplyingRemoteSync = true
-            let wantRes: CineResolution = (w <= 1280) ? .hd720 : .fhd1080
-            let resChanged = (self.resolution != wantRes)
+            let wantRes: CineResolution = (w == 0) ? self.resolution : ((w <= 1280) ? .hd720 : .fhd1080)
+            let wantFps: Int = Int(effFps)
+            let captureChanged = (self.resolution != wantRes) || (self.fps != wantFps)
             self.resolution = wantRes
-            self.fps = 60
-            self.bitrateMbps = Double(onAir) / 1000.0
+            self.fps = wantFps
+            if onAir >= 3000 {
+                self.bitrateMbps = Double(onAir) / 1000.0
+                self.ullcBitrateProfile = UllcBitrateProfile.closest(toKbps: onAir, autoTally: autoB != 0)
+            }
             self.isApplyingRemoteSync = false
-            if resChanged && self.duoMode != .duoCompanion {
+            if captureChanged && self.duoMode != .duoCompanion {
                 self.configureAndStartCapture(reuseIfMatching: false)
             }
             self.broadcastCurrentUllcEpochInfo()
@@ -2945,7 +2961,7 @@ final class CameraEngine: NSObject, ObservableObject {
             if resolution == .uhd4k {
                 resolution = .fhd1080
             }
-            if fps != 60 {
+            if ![24, 25, 30, 50, 60].contains(fps) {
                 fps = 60
             }
             let targetPort = (videoPort == 5006) ? 51220 : videoPort
@@ -2966,6 +2982,7 @@ final class CameraEngine: NSObject, ObservableObject {
             ucfg.stream_id = ullcStreamId
             ucfg.width = UInt32(resolution == .hd720 ? 1280 : 1920)
             ucfg.height = UInt32(resolution == .hd720 ? 720 : 1080)
+            ucfg.target_fps = UInt16(max(15, min(60, fps)))
             ucfg.on_air_kbps = ullcBitrateProfile.onAirKbps
             ucfg.preview_kbps = ullcBitrateProfile.previewKbps
             ucfg.auto_tally_bitrate = (ullcBitrateProfile == .autoTally) ? 1 : 0
@@ -3526,13 +3543,14 @@ final class CameraEngine: NSObject, ObservableObject {
             if let utx = ullcTxHandle, lv_ios_ullc_tx_is_running(utx) != 0 {
                 let w = UInt32(resolution == .hd720 ? 1280 : 1920)
                 let h = UInt32(resolution == .hd720 ? 720 : 1080)
-                _ = lv_ios_ullc_tx_reconfigure(
+                _ = lv_ios_ullc_tx_reconfigure_ex(
                     utx,
                     ullcBitrateProfile.onAirKbps,
                     ullcBitrateProfile.previewKbps,
                     ullcBitrateProfile == .autoTally ? 1 : 0,
                     w,
-                    h
+                    h,
+                    UInt32(max(15, min(60, fps)))
                 )
             }
             ullcTxLock.unlock()
@@ -3854,7 +3872,7 @@ final class CameraEngine: NSObject, ObservableObject {
         let wantMultiCam = !wantUllc && duoMode.isMultiCam && multiCamSession != nil
         let targetRes: CineResolution = (wantUllc && resolution == .uhd4k) ? .fhd1080 : resolution
         let targetLens = lens
-        let targetFps: Int = wantUllc ? 60 : fps
+        let targetFps: Int = max(15, min(60, fps))
         let targetZoom = zoomFactor
         // Gate M6 §3.1: ULLC v12.2 strictly forces EIS lookahead OFF (0 ms buffer; hardware Sensor-Shift OIS active!)
         let targetStab: StabilizationLevel = wantUllc ? .off : stabilizationLevel

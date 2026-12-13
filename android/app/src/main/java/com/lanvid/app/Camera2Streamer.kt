@@ -265,6 +265,9 @@ class Camera2Streamer(private val context: Context) {
         val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return null
         val desired = targetFps.coerceIn(15, 60)
         return ranges.firstOrNull { it.lower == desired && it.upper == desired }
+            // Prefer smallest fixed-rate ceiling >= desired (e.g. [30,30] for 25 fps -> full 33 ms low-light exposure,
+            // or [60,60] for 50 fps, while ULLC cadence pacing delivers exact 25/50 Hz without AE dark-room drops!)
+            ?: ranges.filter { it.lower == it.upper && it.upper >= desired }.minByOrNull { it.upper }
             ?: ranges.firstOrNull { it.upper == desired && it.lower >= (desired / 2) }
             ?: ranges.firstOrNull { it.lower <= desired && it.upper >= desired }
             // No range reaches the target (e.g. Galaxy S21 public Camera2: max 30 fps): take the fastest FIXED-rate
@@ -485,8 +488,11 @@ class Camera2Streamer(private val context: Context) {
             // Safe fallback: if the selected lens (e.g. 0.5x ultrawide or Front) lacks HighSpeed 1080p120/240,
             // chosenHsRange stays null and we open a regular PRIVATE session at 30 fps without breaking the stream.
             val useUllcPipeline = (ullcCameraMode || ullcLiveTxActive) && !labCaptureActive
+            // For 24 / 25 / 30 fps (`targetFps <= 30`), open a regular unbinned PRIVATE session even on Galaxy S21
+            // so the main sensor gets full 33..41 ms low-light exposure and full HQ ISP sharpness.
+            // For 50 / 60 fps (`targetFps > 30`) on S21 (`!hasRegular60`), open ConstrainedHighSpeed 120 -> 60/50.
             val chosenHsRange: Range<Int>? = if (useUllcPipeline &&
-                targetFps >= 60 && !hasRegular60 && hsRanges.isNotEmpty()
+                targetFps > 30 && !hasRegular60 && hsRanges.isNotEmpty()
             ) {
                 hsRanges.firstOrNull { it.lower == 120 && it.upper == 120 }
                     ?: hsRanges.firstOrNull { it.upper == 120 }
@@ -773,6 +779,8 @@ class Camera2Streamer(private val context: Context) {
                             CameraDevice.TEMPLATE_RECORD
                         }
                         val aeRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+                        val clampedReqFps = targetFps.coerceIn(15, 60)
+                        val hasExactFixedFpsRange = aeRanges.any { it.lower == clampedReqFps && it.upper == clampedReqFps }
                         val hasExplicit60Range = aeRanges.any { it.upper >= 60 }
 
                         fun applyUllcLowLatencyIspControls(b: CaptureRequest.Builder, forceStrictRange60: Boolean) {
@@ -813,29 +821,45 @@ class Camera2Streamer(private val context: Context) {
                                 nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) ->
                                     b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
                             }
+                            // Unlock full optical ISP sharpness (HQ demosaic edge + HQ chromatic aberration + HQ tonemap)
+                            // while keeping electronic VDIS OFF (0 ms frame lookahead) and single-frame spatial NR (paired with Vulkan k0b!).
                             val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
-                            if (edgeModes.contains(CaptureRequest.EDGE_MODE_FAST)) {
-                                b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
-                            } else if (edgeModes.contains(CaptureRequest.EDGE_MODE_OFF)) {
-                                b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                            when {
+                                edgeModes.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY) ->
+                                    b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
+                                edgeModes.contains(CaptureRequest.EDGE_MODE_FAST) ->
+                                    b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+                                edgeModes.contains(CaptureRequest.EDGE_MODE_OFF) ->
+                                    b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
                             }
                             val abModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0)
-                            if (abModes.contains(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST)) {
-                                b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST)
-                            } else if (abModes.contains(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_OFF)) {
-                                b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_OFF)
+                            when {
+                                abModes.contains(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY) ->
+                                    b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+                                abModes.contains(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST) ->
+                                    b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST)
+                                abModes.contains(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_OFF) ->
+                                    b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_OFF)
+                            }
+                            val tmModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
+                            if (tmModes.contains(CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)) {
+                                b.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
+                            } else if (tmModes.contains(CaptureRequest.TONEMAP_MODE_FAST)) {
+                                b.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_FAST)
                             }
                             val hpModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
-                            if (hpModes.contains(CaptureRequest.HOT_PIXEL_MODE_FAST)) {
+                            if (hpModes.contains(CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)) {
+                                b.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_HIGH_QUALITY)
+                            } else if (hpModes.contains(CaptureRequest.HOT_PIXEL_MODE_FAST)) {
                                 b.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_FAST)
                             }
-                            // Preserve vendor-calibrated TEMPLATE_PREVIEW tonemap, lens-shading, and color-correction
-                            // matrices (0 ms added latency, eliminates muddy dark shadows & corner tint on Tensor/Exynos).
                             b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF)
-                            // 3) Target 60.00 fps (dt_frame = 16.67 ms) + <= 8.0 ms shutter so AE never drops to 30 fps!
+                            // 3) Target selected 24 / 25 / 30 / 50 / 60 fps (full 33..41 ms exposure at 24..30 fps; 16.67 ms at 60 fps)
                             applyZoomToBuilder(b, chars, currentZoomRatio)
                             applySavedManualControlsToBuilder(b, chars)
-                            if (forceStrictRange60) {
+                            if (hasExactFixedFpsRange) {
+                                b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(clampedReqFps, clampedReqFps))
+                            } else if (forceStrictRange60 && clampedReqFps >= 55) {
                                 b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(60, 60))
                             } else if (fpsRange != null) {
                                 b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)

@@ -49,15 +49,25 @@ enum class VideoCodecOption(val id: Int, val title: String, val shortLabel: Stri
 }
 
 enum class UllcBitrateProfile(val title: String, val shortLabel: String, val onAirMbps: Int, val autoTally: Boolean) {
-    MBPS_55("55 Мбіт/с (Студія HQ — реком.)", "55M", 55, false),
-    MBPS_45("45 Мбіт/с (Студія)", "45M", 45, false),
-    AUTO_TALLY("Авто Tally (45 / 12 Мбіт/с)", "45/12M", 45, true),
-    MBPS_35("35 Мбіт/с", "35M", 35, false),
-    MBPS_25("25 Мбіт/с", "25M", 25, false),
+    AUTO_TALLY("Авто Tally (40 / 12 Мбіт/с)", "Авто", 40, true),
+    MBPS_6("6 Мбіт/с (Економ Wi-Fi)", "6M", 6, false),
+    MBPS_10("10 Мбіт/с (Легкий Wi-Fi)", "10M", 10, false),
+    MBPS_15("15 Мбіт/с (Стандарт Wi-Fi)", "15M", 15, false),
+    MBPS_25("25 Мбіт/с (Висока якість)", "25M", 25, false),
+    MBPS_40("40 Мбіт/с (Студія HQ — реком.)", "40M", 40, false),
+    MBPS_55("55 Мбіт/с (Студія Майстер)", "55M", 55, false),
     MBPS_65("65 Мбіт/с (Максимум)", "65M", 65, false);
 
     val onAirKbps: Int get() = onAirMbps * 1000
     val previewKbps: Int get() = if (autoTally) 12_000 else onAirKbps
+
+    companion object {
+        fun fromKbps(onAirKbps: Int, autoTally: Boolean): UllcBitrateProfile {
+            if (autoTally) return AUTO_TALLY
+            val mbps = (onAirKbps / 1000).coerceAtLeast(1)
+            return entries.filter { !it.autoTally }.minByOrNull { kotlin.math.abs(it.onAirMbps - mbps) } ?: MBPS_40
+        }
+    }
 }
 
 enum class AudioSourceOption(val id: Int, val title: String) {
@@ -86,8 +96,8 @@ data class HudUiState(
     val resolution: ResolutionPreset = ResolutionPreset.FHD_1080,
     val audioSource: AudioSourceOption = AudioSourceOption.MIC,
     val codec: VideoCodecOption = VideoCodecOption.ULLC,
-    val ullcProfile: UllcBitrateProfile = UllcBitrateProfile.MBPS_55,
-    val bitrateMbps: Double = 55.0,
+    val ullcProfile: UllcBitrateProfile = UllcBitrateProfile.MBPS_40,
+    val bitrateMbps: Double = 40.0,
     val quality: Int = 80,
     val fecGroup: Int = 6,
     val adaptive: Boolean = true,
@@ -467,13 +477,20 @@ fun ToolPanel(
                         onUpdate(ui.copy(codec = chosen, resolution = nextRes))
                     }
                     if (ui.codec == VideoCodecOption.ULLC) {
-                        SectionHeader("Роздільність ULLC v12.2")
+                        SectionHeader("Роздільність та частота кадрів ULLC")
                         Segments(
                             listOf(ResolutionPreset.FHD_1080, ResolutionPreset.HD_720),
                             if (ui.resolution == ResolutionPreset.HD_720) ResolutionPreset.HD_720 else ResolutionPreset.FHD_1080,
-                            { if (it == ResolutionPreset.FHD_1080) "1080p60 (1920×1080)" else "720p60 (1280×720)" }
+                            { if (it == ResolutionPreset.FHD_1080) "1080p (1920×1080)" else "720p (1280×720)" }
                         ) { res ->
                             onUpdate(ui.copy(resolution = res))
+                        }
+                        Segments(
+                            listOf("24", "25", "30", "50", "60"),
+                            proState.fps.takeIf { it in listOf("24", "25", "30", "50", "60") } ?: "60",
+                            { "$it fps" }
+                        ) { chosenFps ->
+                            onProStateChange(proState.copy(fps = chosenFps))
                         }
                         SectionHeader("Профіль бітрейту ULLC")
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -497,7 +514,7 @@ fun ToolPanel(
                                         color = if (sel) Studio.text else Studio.text2
                                     )
                                     Text(
-                                        if (prof.autoTally) "ON AIR 35M · PVW 12M" else "${prof.onAirMbps} Мбіт/с",
+                                        if (prof.autoTally) "ON AIR ${prof.onAirMbps}M · PVW 12M" else "${prof.onAirMbps} Мбіт/с",
                                         style = Bm.mono(10.5.sp, FontWeight.SemiBold),
                                         color = if (sel) Studio.accent else Studio.text3
                                     )
@@ -505,6 +522,14 @@ fun ToolPanel(
                             }
                         }
                     } else {
+                        SectionHeader("Частота кадрів")
+                        Segments(
+                            listOf("24", "25", "30", "50", "60"),
+                            proState.fps.takeIf { it in listOf("24", "25", "30", "50", "60") } ?: "60",
+                            { "$it fps" }
+                        ) { chosenFps ->
+                            onProStateChange(proState.copy(fps = chosenFps))
+                        }
                         if (ui.codec != VideoCodecOption.DCT && ui.codec != VideoCodecOption.NDI) {
                             Row2("Бітрейт ${ui.codec.shortLabel}", "${ui.bitrateMbps.toInt()} Мбіт/с")
                             ValueSlider(ui.bitrateMbps, 1.0..150.0, log = true) {

@@ -999,6 +999,7 @@ static std::shared_mutex g_ullc_tx_mu;
 static std::unique_ptr<ullc::UllcAndroidLiveTransmitter> g_ullc_tx;
 static std::atomic<int> g_ullc_thermal_status{0};  // last PowerManager status, kept for a transmitter created later
 static std::atomic<uint16_t> g_ullc_battery_packed{0u};  // Gate M9: lv_ullc_pack_battery(pct, charging)
+static std::atomic<uint32_t> g_ullc_local_fps{60u};      // Local operator FPS selection (24 / 25 / 30 / 50 / 60)
 
 static void ensure_ullc_tx_locked() {
     if (g_ullc_tx) return;
@@ -1021,6 +1022,7 @@ struct RemoteUllcSessionState {
     uint16_t rx_intercom_port  = 5022u;
     uint32_t width             = 1920u;
     uint32_t height            = 1080u;
+    uint32_t fps               = 60u;
     uint32_t on_air_kbps       = 35000u;
     uint32_t preview_kbps      = 12000u;
     bool     auto_tally        = true;
@@ -1066,13 +1068,18 @@ static void broadcast_live_epoch_locked(uint8_t override_epoch = 0u) {
 static int on_lvsp_ullc_start_cb(const LV_UllcStartCmd* cmd, LV_UllcStartAck* out_ack, void*) {
 #if defined(LANVID_HAS_ULLC_ANDROID_TX)
     if (!cmd || !out_ack || !cmd->rx_ipv4[0] || cmd->rx_udp_port == 0u) return -1;
+    const uint32_t remote_fps = (cmd->fps >= 15u && cmd->fps <= 60u) ? cmd->fps : 0u;
+    const uint32_t req_fps    = (remote_fps > 0u)
+                                    ? remote_fps
+                                    : g_ullc_local_fps.load(std::memory_order_relaxed);
     ullc::AndroidLiveTxConfig cfg{};
     cfg.dst_ipv4             = cmd->rx_ipv4;
     cfg.dst_port             = cmd->rx_udp_port;
     cfg.stream_id            = (cmd->stream_id > 0u) ? cmd->stream_id : g_ullc_cam_stream_id;
     cfg.width                = (cmd->width > 0u && cmd->width <= 1280u) ? 1280u : 1920u;
     cfg.height               = (cfg.width == 1280u || (cmd->height > 0u && cmd->height <= 720u)) ? 720u : 1080u;
-    cfg.on_air_kbps          = (cmd->on_air_kbps >= 4000u) ? cmd->on_air_kbps : 35000u;
+    cfg.target_fps           = req_fps;
+    cfg.on_air_kbps          = (cmd->on_air_kbps >= 3000u) ? cmd->on_air_kbps : 35000u;
     cfg.preview_kbps         = (cmd->preview_kbps >= 2000u) ? cmd->preview_kbps : 12000u;
     cfg.auto_tally_bitrate   = (cmd->auto_tally_bitrate != 0u);
     cfg.initial_tally_on_air = (cmd->initial_tally == 2u) ? 1u : 0u;
@@ -1096,7 +1103,7 @@ static int on_lvsp_ullc_start_cb(const LV_UllcStartCmd* cmd, LV_UllcStartAck* ou
         if (same_live_target && g_ullc_tx->is_running()) {
             // Idempotent LVSP_ULLC_START: keep live Vulkan/UDP session running without teardown!
             cur_ep = g_ullc_tx->reconfigure(cfg.on_air_kbps, cfg.preview_kbps,
-                                            cfg.auto_tally_bitrate, cfg.width, cfg.height);
+                                            cfg.auto_tally_bitrate, cfg.width, cfg.height, cfg.target_fps);
             g_ullc_tx->notify_lvsp_keepalive();
             ctrl_port = g_ullc_tx->canonical_ctrl_port();
             ok = true;
@@ -1118,6 +1125,7 @@ static int on_lvsp_ullc_start_cb(const LV_UllcStartCmd* cmd, LV_UllcStartAck* ou
         g_remote_ullc.rx_intercom_port  = (cmd->rx_intercom_port > 0u) ? cmd->rx_intercom_port : 5022u;
         g_remote_ullc.width             = cfg.width;
         g_remote_ullc.height            = cfg.height;
+        g_remote_ullc.fps               = remote_fps;
         g_remote_ullc.on_air_kbps       = cfg.on_air_kbps;
         g_remote_ullc.preview_kbps      = cfg.preview_kbps;
         g_remote_ullc.auto_tally        = cfg.auto_tally_bitrate;
@@ -1126,7 +1134,7 @@ static int on_lvsp_ullc_start_cb(const LV_UllcStartCmd* cmd, LV_UllcStartAck* ou
     out_ack->stream_id           = cfg.stream_id;
     out_ack->canonical_ctrl_port = ctrl_port;
     out_ack->epoch_id            = cur_ep;
-    out_ack->sensor_fps_x10      = 600u;
+    out_ack->sensor_fps_x10      = static_cast<uint16_t>(req_fps * 10u);
     out_ack->t_hal_p50_us        = 42800u;
     LV_LOGI("LVSP_ULLC_START -> %s:%u (sid=%u %ux%u on_air=%uk pvw=%uk ctrl=%u)",
             cmd->rx_ipv4, unsigned(cmd->rx_udp_port), unsigned(cfg.stream_id),
@@ -1142,21 +1150,26 @@ static int on_lvsp_ullc_start_cb(const LV_UllcStartCmd* cmd, LV_UllcStartAck* ou
 static void on_lvsp_ullc_reconfig_cb(const LV_UllcReconfigCmd* cmd, void*) {
 #if defined(LANVID_HAS_ULLC_ANDROID_TX)
     if (!cmd) return;
+    const uint32_t remote_fps = (cmd->fps >= 15u && cmd->fps <= 60u) ? cmd->fps : 0u;
+    const uint32_t eff_fps    = (remote_fps > 0u)
+                                    ? remote_fps
+                                    : g_ullc_local_fps.load(std::memory_order_relaxed);
     uint8_t ep = 1u;
     {
         std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
         if (g_ullc_tx && g_ullc_tx->is_running()) {
             ep = g_ullc_tx->reconfigure(cmd->on_air_kbps, cmd->preview_kbps,
-                                        cmd->auto_tally_bitrate != 0u, cmd->width, cmd->height);
+                                        cmd->auto_tally_bitrate != 0u, cmd->width, cmd->height, eff_fps);
         }
     }
     {
         std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
-        if (cmd->on_air_kbps >= 4000u) g_remote_ullc.on_air_kbps = cmd->on_air_kbps;
+        if (cmd->on_air_kbps >= 3000u) g_remote_ullc.on_air_kbps = cmd->on_air_kbps;
         if (cmd->preview_kbps >= 2000u) g_remote_ullc.preview_kbps = cmd->preview_kbps;
         g_remote_ullc.auto_tally = (cmd->auto_tally_bitrate != 0u);
         if (cmd->width > 0u) g_remote_ullc.width = (cmd->width <= 1280u) ? 1280u : 1920u;
         if (cmd->height > 0u) g_remote_ullc.height = (g_remote_ullc.width == 1280u) ? 720u : 1080u;
+        g_remote_ullc.fps = remote_fps;
         ++g_remote_ullc.session_rev;
     }
     {
@@ -1281,7 +1294,8 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxStartEx(
     cfg.stream_id            = static_cast<uint16_t>(stream_id > 0 ? stream_id : g_ullc_cam_stream_id);
     cfg.width                = static_cast<uint32_t>((width > 0 && width <= 1280) ? 1280 : 1920);
     cfg.height               = static_cast<uint32_t>((cfg.width == 1280u || (height > 0 && height <= 720)) ? 720 : 1080);
-    cfg.on_air_kbps          = static_cast<uint32_t>(on_air_kbps >= 4000 ? on_air_kbps : 35000);
+    cfg.target_fps           = g_ullc_local_fps.load(std::memory_order_relaxed);
+    cfg.on_air_kbps          = static_cast<uint32_t>(on_air_kbps >= 3000 ? on_air_kbps : 35000);
     cfg.preview_kbps         = static_cast<uint32_t>(preview_kbps >= 2000 ? preview_kbps : 12000);
     cfg.auto_tally_bitrate   = (auto_tally_bitrate != JNI_FALSE);
     cfg.initial_tally_on_air = (initial_tally_on_air != JNI_FALSE) ? 1u : 0u;
@@ -1303,6 +1317,7 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxStartEx(
         g_remote_ullc.rx_udp_port = cfg.dst_port;
         g_remote_ullc.width       = cfg.width;
         g_remote_ullc.height      = cfg.height;
+        g_remote_ullc.fps         = cfg.target_fps;
         g_remote_ullc.on_air_kbps = cfg.on_air_kbps;
         g_remote_ullc.preview_kbps= cfg.preview_kbps;
         g_remote_ullc.auto_tally  = cfg.auto_tally_bitrate;
@@ -1338,21 +1353,53 @@ JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxStop(JNIEnv*
 JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxReconfigure(
     JNIEnv*, jclass, jint on_air_kbps, jint preview_kbps, jboolean auto_tally, jint width, jint height) {
 #if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    const uint32_t loc_fps = g_ullc_local_fps.load(std::memory_order_relaxed);
     uint8_t ep = 1u;
     {
         std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
         if (!g_ullc_tx || !g_ullc_tx->is_running()) return 0;
-        ep = g_ullc_tx->reconfigure(static_cast<uint32_t>(std::max(4000, int(on_air_kbps))),
+        ep = g_ullc_tx->reconfigure(static_cast<uint32_t>(std::max(3000, int(on_air_kbps))),
                                     static_cast<uint32_t>(std::max(2000, int(preview_kbps))),
                                     auto_tally != JNI_FALSE,
                                     static_cast<uint32_t>(width),
-                                    static_cast<uint32_t>(height));
+                                    static_cast<uint32_t>(height),
+                                    loc_fps);
         broadcast_live_epoch_locked(ep);
+    }
+    {
+        std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
+        g_remote_ullc.on_air_kbps  = static_cast<uint32_t>(std::max(3000, int(on_air_kbps)));
+        g_remote_ullc.preview_kbps = static_cast<uint32_t>(std::max(2000, int(preview_kbps)));
+        g_remote_ullc.auto_tally   = (auto_tally != JNI_FALSE);
+        if (width > 0)  g_remote_ullc.width  = (width <= 1280) ? 1280u : 1920u;
+        if (height > 0) g_remote_ullc.height = (g_remote_ullc.width == 1280u) ? 720u : 1080u;
+        g_remote_ullc.fps          = loc_fps;
     }
     return static_cast<jint>(ep);
 #else
     (void)on_air_kbps; (void)preview_kbps; (void)auto_tally; (void)width; (void)height;
     return 0;
+#endif
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxSetTargetFps(
+    JNIEnv*, jclass, jint target_fps) {
+#if defined(LANVID_HAS_ULLC_ANDROID_TX)
+    const uint32_t clamped = static_cast<uint32_t>(std::clamp(int(target_fps), 15, 60));
+    g_ullc_local_fps.store(clamped, std::memory_order_relaxed);
+    bool auto_t = true;
+    {
+        std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
+        g_remote_ullc.fps = clamped;
+        auto_t = g_remote_ullc.auto_tally;
+    }
+    std::shared_lock<std::shared_mutex> lk(g_ullc_tx_mu);
+    if (g_ullc_tx && g_ullc_tx->is_running()) {
+        const uint8_t ep = g_ullc_tx->reconfigure(0u, 0u, auto_t, 0u, 0u, clamped);
+        broadcast_live_epoch_locked(ep);
+    }
+#else
+    (void)target_fps;
 #endif
 }
 
@@ -1468,7 +1515,7 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxGetLiveJs
         buf, sizeof(buf),
         "{\"running\":%s,\"remote\":%s,\"rev\":%llu,"
         "\"rxIp\":\"%s\",\"rxPort\":%u,\"audioPort\":%u,\"icPort\":%u,"
-        "\"width\":%u,\"height\":%u,\"onAirKbps\":%u,\"previewKbps\":%u,\"autoTally\":%s,"
+        "\"width\":%u,\"height\":%u,\"fps\":%u,\"onAirKbps\":%u,\"previewKbps\":%u,\"autoTally\":%s,"
         "\"tallyOnAir\":%u,\"instMbps\":%.2f,\"avgMbps\":%.2f,\"targetKbps\":%u,"
         "\"encMs\":%.2f,\"gpuMs\":%.2f,\"ransMs\":%.2f,\"rttMs\":%.2f,"
         "\"tHalP50Ms\":%.2f,\"tHalP95Ms\":%.2f,\"sensorFps\":%.2f,"
@@ -1480,6 +1527,7 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxGetLiveJs
         ip_esc.c_str(), unsigned(rem.rx_udp_port), unsigned(rem.rx_audio_port), unsigned(rem.rx_intercom_port),
         unsigned(running ? st.active_width : rem.width),
         unsigned(running ? st.active_height : rem.height),
+        unsigned(rem.fps ? rem.fps : g_ullc_local_fps.load(std::memory_order_relaxed)),
         unsigned(rem.on_air_kbps), unsigned(rem.preview_kbps),
         rem.auto_tally ? "true" : "false",
         unsigned(st.last_tally_on_air), st.inst_bitrate_mbps, st.avg_bitrate_mbps, unsigned(st.target_kbps),

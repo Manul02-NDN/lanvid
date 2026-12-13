@@ -70,6 +70,7 @@ data class UllcLiveState(
     val icPort: Int = 5022,
     val width: Int = 1920,
     val height: Int = 1080,
+    val fps: Int = 60,
     val onAirKbps: Int = 35000,
     val previewKbps: Int = 12000,
     val autoTally: Boolean = true,
@@ -195,6 +196,8 @@ object LanVidNative {
         width: Int,
         height: Int
     ): Int
+
+    @JvmStatic external fun nativeUllcTxSetTargetFps(targetFps: Int)
 
     @JvmStatic external fun nativeUllcTxBumpEpoch(fxPx: Float, fyPx: Float): Int
 
@@ -403,6 +406,7 @@ object LanVidNative {
             icPort = o.optInt("icPort", 5022),
             width = o.optInt("width", 1920),
             height = o.optInt("height", 1080),
+            fps = o.optInt("fps", 60).coerceIn(15, 60),
             onAirKbps = o.optInt("onAirKbps", 35000),
             previewKbps = o.optInt("previewKbps", 12000),
             autoTally = o.optBoolean("autoTally", true),
