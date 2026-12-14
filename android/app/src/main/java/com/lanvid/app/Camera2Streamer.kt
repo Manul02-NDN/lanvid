@@ -69,18 +69,33 @@ class Camera2Streamer(private val context: Context) {
         private set
 
     private var bgThread: HandlerThread? = null
-    private var bgHandler: Handler? = null
+    @Volatile private var bgHandler: Handler? = null
     private var encodeThread: HandlerThread? = null
-    private var encodeHandler: Handler? = null
+    @Volatile private var encodeHandler: Handler? = null
 
     private var cameraDevice: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
     private var hsGlCapturer: UllcHighSpeedGlCapturer? = null
     private var ahbSurface: Surface? = null
-    private var ahbReaderActive: Boolean = false
+    @Volatile private var ahbReaderActive: Boolean = false
     private var activeChars: CameraCharacteristics? = null
     private var activeReqBuilder: CaptureRequest.Builder? = null
+
+    // Lock-free volatile mirrors so UI thread checks NEVER block on synchronized(cameraLock)
+    @Volatile private var sessionOpenVolatile: Boolean = false
+    @Volatile private var sessionIsHighSpeedVolatile: Boolean = false
+    @Volatile private var sessionOpenedUltraVolatile: Boolean = false
+    @Volatile private var activeSensorZoomLowerVolatile: Float = 1.0f
+    @Volatile private var activeSensorHasReg60Volatile: Boolean = true
+
+    // Coalesced high-frequency Camera2 repeating-request flags (prevents 120-240 Hz slider IPC backlog)
+    private val repeatingFlushScheduled = AtomicBoolean(false)
+    @Volatile private var dirtyZoom = false
+    @Volatile private var dirtyEv = false
+    @Volatile private var dirtyManualFocus = false
+    @Volatile private var dirtyManualControls = false
+
     @Volatile var lastPreviewSurface: Surface? = null
         private set
     @Volatile var lastPreviewSurfaceTexture: SurfaceTexture? = null
@@ -91,9 +106,8 @@ class Camera2Streamer(private val context: Context) {
         lastPreviewSurfaceTexture = st
     }
 
-    fun isCameraSessionOpen(): Boolean = synchronized(cameraLock) {
-        cameraDevice != null && session != null && !isClosing.get()
-    }
+    fun isCameraSessionOpen(): Boolean =
+        sessionOpenVolatile && !isClosing.get()
 
     fun totalFramesDelivered(): Long {
         val ahb = if (ahbReaderActive) {
@@ -212,6 +226,15 @@ class Camera2Streamer(private val context: Context) {
     }
 
     private fun closeResourcesLocked() {
+        sessionOpenVolatile = false
+        sessionIsHighSpeedVolatile = false
+        repeatingFlushScheduled.set(false)
+        dirtyZoom = false
+        dirtyEv = false
+        dirtyManualFocus = false
+        dirtyManualControls = false
+        bgHandler?.removeCallbacks(flushPendingControlsRunnable)
+
         activeReqBuilder = null
         activeChars = null
 
@@ -764,6 +787,11 @@ class Camera2Streamer(private val context: Context) {
                 ahbSurface = ahbSurfaceLocal
                 ahbReaderActive = ahbActiveLocal
                 activeChars = chars
+                sessionOpenedUltraVolatile = (!actualFrontFacing && currentZoomRatio < 0.85f)
+                activeSensorZoomLowerVolatile = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower ?: 1.0f
+                } else 1.0f
+                activeSensorHasReg60Volatile = hasRegular60
             }
 
             try {
@@ -950,6 +978,8 @@ class Camera2Streamer(private val context: Context) {
                                         }
                                         session = s
                                         activeReqBuilder = reqBuilder
+                                        sessionIsHighSpeedVolatile = (s is CameraConstrainedHighSpeedCaptureSession)
+                                        sessionOpenVolatile = true
                                     }
                                     try {
                                         if (useHs && s is CameraConstrainedHighSpeedCaptureSession) {
@@ -1013,6 +1043,8 @@ class Camera2Streamer(private val context: Context) {
                             if (cameraDevice === cam) {
                                 cameraDevice = null
                                 session = null
+                                sessionOpenVolatile = false
+                                sessionIsHighSpeedVolatile = false
                             }
                         }
                         try { cam.close() } catch (_: Exception) {}
@@ -1023,6 +1055,8 @@ class Camera2Streamer(private val context: Context) {
                             if (cameraDevice === cam) {
                                 cameraDevice = null
                                 session = null
+                                sessionOpenVolatile = false
+                                sessionIsHighSpeedVolatile = false
                             }
                         }
                         try { cam.close() } catch (_: Exception) {}
@@ -1051,11 +1085,84 @@ class Camera2Streamer(private val context: Context) {
         }
     }
 
+    private val flushPendingControlsRunnable = Runnable {
+        repeatingFlushScheduled.set(false)
+        if (isClosing.get()) return@Runnable
+        val h = bgHandler ?: return@Runnable
+        val doZoom = dirtyZoom.also { dirtyZoom = false }
+        val doEv = dirtyEv.also { dirtyEv = false }
+        val doMf = dirtyManualFocus.also { dirtyManualFocus = false }
+        val doManual = dirtyManualControls.also { dirtyManualControls = false }
+        if (!doZoom && !doEv && !doMf && !doManual) return@Runnable
+
+        synchronized(cameraLock) {
+            val s = session ?: return@synchronized
+            val req = activeReqBuilder ?: return@synchronized
+            val chars = activeChars ?: return@synchronized
+            val isHs = (s is CameraConstrainedHighSpeedCaptureSession)
+            val prevZoom = req.let {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) it.get(CaptureRequest.CONTROL_ZOOM_RATIO) else null
+            }
+            val prevEvIdx = req.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION) ?: 0
+
+            if (doZoom) {
+                applyZoomToBuilder(req, chars, currentZoomRatio)
+            }
+            if (doManual && !isHs) {
+                applySavedManualControlsToBuilder(req, chars)
+            } else {
+                if (doEv) {
+                    val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+                    val step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.333f
+                    if (range != null && step > 0f) {
+                        val index = (savedExposureEv / step).roundToInt().coerceIn(range.lower, range.upper)
+                        req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                        req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, index)
+                    }
+                }
+                if (doMf && !isHs) {
+                    val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                    if (minFocusDist > 0f) {
+                        req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                        val diopters = (1f - savedFocusNorm.coerceIn(0f, 1f)) * minFocusDist
+                        req.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters)
+                    }
+                }
+            }
+
+            try {
+                submitRepeatingSafe(s, req, labCaptureCallback, h)
+            } catch (_: Exception) {
+                if (isHs) {
+                    if (doZoom && prevZoom != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        req.set(CaptureRequest.CONTROL_ZOOM_RATIO, prevZoom)
+                    }
+                    if (doEv) {
+                        req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, prevEvIdx)
+                    }
+                }
+            }
+        }
+        // If another touch sample arrived while cameraserver IPC was running, schedule one follow-up flush
+        if (!isClosing.get() && (dirtyZoom || dirtyEv || dirtyManualFocus || dirtyManualControls)) {
+            scheduleCoalescedRepeatingFlush()
+        }
+    }
+
+    private fun scheduleCoalescedRepeatingFlush() {
+        val h = bgHandler ?: return
+        if (repeatingFlushScheduled.compareAndSet(false, true)) {
+            if (!h.post(flushPendingControlsRunnable)) {
+                repeatingFlushScheduled.set(false)
+            }
+        }
+    }
+
     // MARK: - Live Multi-Level Stabilization & Touch Camera Controls
 
     fun setStabilization(level: StabilizationLevel, onApplied: ((StabilizationLevel) -> Unit)? = null) {
         stabilizationLevel = level
-        val h = synchronized(cameraLock) { bgHandler } ?: run {
+        val h = bgHandler ?: run {
             onApplied?.invoke(level)
             return
         }
@@ -1077,47 +1184,24 @@ class Camera2Streamer(private val context: Context) {
     }
 
     fun needsSessionReopenForZoom(nextRatio: Float): Boolean {
-        val prevUltra = (currentZoomRatio < 0.85f)
+        if (!sessionOpenVolatile) return false
+        val prevUltra = sessionOpenedUltraVolatile
         val nextUltra = (nextRatio < 0.85f)
         if (prevUltra == nextUltra) return false
-        synchronized(cameraLock) {
-            val s = session ?: return false
-            if (s is CameraConstrainedHighSpeedCaptureSession) return true
-            val chars = activeChars ?: return false
-            val zLo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower ?: 1.0f
-            } else 1.0f
-            if (zLo >= 0.85f) return true
-            val aeRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
-            val hasReg60 = aeRanges.any { it.lower >= 60 && it.upper >= 60 }
-            if (!hasReg60 && prevUltra && !nextUltra) return true
-        }
+        if (sessionIsHighSpeedVolatile) return true
+        if (activeSensorZoomLowerVolatile >= 0.85f) return true
+        if (!activeSensorHasReg60Volatile && prevUltra && !nextUltra) return true
         return false
     }
 
     fun setZoomRatio(ratio: Float) {
-        val prevRatio = currentZoomRatio
         currentZoomRatio = ratio
-        val h = synchronized(cameraLock) { bgHandler } ?: return
-        h.post {
-            synchronized(cameraLock) {
-                val s = session ?: return@post
-                val req = activeReqBuilder ?: return@post
-                val chars = activeChars ?: return@post
-                applyZoomToBuilder(req, chars, ratio)
-                try {
-                    submitRepeatingSafe(s, req, labCaptureCallback, h)
-                } catch (_: Exception) {
-                    if (s is CameraConstrainedHighSpeedCaptureSession) {
-                        applyZoomToBuilder(req, chars, prevRatio)
-                    }
-                }
-            }
-        }
+        dirtyZoom = true
+        scheduleCoalescedRepeatingFlush()
     }
 
     fun focusAndMeterAt(normX: Float, normY: Float, lockAfter: Boolean = false) {
-        val h = synchronized(cameraLock) { bgHandler } ?: return
+        val h = bgHandler ?: return
         h.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
@@ -1161,32 +1245,13 @@ class Camera2Streamer(private val context: Context) {
 
     fun setExposureCompensationEv(ev: Float) {
         savedExposureEv = ev
-        val h = synchronized(cameraLock) { bgHandler } ?: return
-        h.post {
-            synchronized(cameraLock) {
-                val s = session ?: return@post
-                val req = activeReqBuilder ?: return@post
-                val chars = activeChars ?: return@post
-                val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: return@post
-                val step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.333f
-                if (step <= 0f) return@post
-                val prevIdx = req.get(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION) ?: 0
-                val index = (ev / step).roundToInt().coerceIn(range.lower, range.upper)
-                req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, index)
-                try {
-                    submitRepeatingSafe(s, req, labCaptureCallback, h)
-                } catch (_: Exception) {
-                    if (s is CameraConstrainedHighSpeedCaptureSession) {
-                        req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, prevIdx)
-                    }
-                }
-            }
-        }
+        savedManualExposure = false
+        dirtyEv = true
+        scheduleCoalescedRepeatingFlush()
     }
 
     fun setAeLock(locked: Boolean) {
-        val h = synchronized(cameraLock) { bgHandler } ?: return
+        val h = bgHandler ?: return
         h.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
@@ -1204,31 +1269,17 @@ class Camera2Streamer(private val context: Context) {
     fun setManualFocusNormalized(focusNormalized: Float) {
         savedManualFocus = true
         savedFocusNorm = focusNormalized.coerceIn(0f, 1f)
-        val h = synchronized(cameraLock) { bgHandler } ?: return
-        h.post {
-            synchronized(cameraLock) {
-                val s = session ?: return@post
-                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
-                val req = activeReqBuilder ?: return@post
-                val chars = activeChars ?: return@post
-                val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-                if (minFocusDist > 0f) {
-                    req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-                    val diopters = (1f - focusNormalized.coerceIn(0f, 1f)) * minFocusDist
-                    req.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters)
-                    try {
-                        submitRepeatingSafe(s, req, labCaptureCallback, h)
-                    } catch (_: Exception) {}
-                }
-            }
-        }
+        dirtyManualFocus = true
+        scheduleCoalescedRepeatingFlush()
     }
 
     fun resetAutoFocusAndExposure() {
         savedManualExposure = false
         savedManualFocus = false
         savedExposureEv = 0.0f
-        val h = synchronized(cameraLock) { bgHandler } ?: return
+        dirtyEv = false
+        dirtyManualFocus = false
+        val h = bgHandler ?: return
         h.post {
             synchronized(cameraLock) {
                 val s = session ?: return@post
@@ -1316,19 +1367,8 @@ class Camera2Streamer(private val context: Context) {
         savedManualFocus = manualFocus
         savedFocusNorm = focusNormalized.coerceIn(0f, 1f)
 
-        val h = synchronized(cameraLock) { bgHandler } ?: return
-        h.post {
-            synchronized(cameraLock) {
-                val s = session ?: return@post
-                if (s is CameraConstrainedHighSpeedCaptureSession) return@post
-                val req = activeReqBuilder ?: return@post
-                val chars = activeChars ?: return@post
-                applySavedManualControlsToBuilder(req, chars)
-                try {
-                    submitRepeatingSafe(s, req, labCaptureCallback, h)
-                } catch (_: Exception) {}
-            }
-        }
+        dirtyManualControls = true
+        scheduleCoalescedRepeatingFlush()
     }
 
     private fun ensureDirectReusable(src: ByteBuffer, planeIdx: Int): ByteBuffer {
@@ -1701,9 +1741,11 @@ class Camera2Streamer(private val context: Context) {
     /** Non-blocking stop: never stalls Android Main UI thread (teardown executes on CameraBackground). */
     fun stop(onStopped: (() -> Unit)? = null) {
         isClosing.set(true)
+        sessionOpenVolatile = false
         sessionGen.incrementAndGet()
-        val h = synchronized(cameraLock) { bgHandler }
+        val h = bgHandler
         if (h != null && bgThread?.isAlive == true) {
+            h.removeCallbacks(flushPendingControlsRunnable)
             h.post {
                 synchronized(cameraLock) {
                     closeResourcesLocked()
@@ -1711,10 +1753,12 @@ class Camera2Streamer(private val context: Context) {
                 onStopped?.invoke()
             }
         } else {
-            synchronized(cameraLock) {
-                closeResourcesLocked()
-            }
-            onStopped?.invoke()
+            Thread {
+                synchronized(cameraLock) {
+                    closeResourcesLocked()
+                }
+                onStopped?.invoke()
+            }.start()
         }
     }
 

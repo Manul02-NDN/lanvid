@@ -35,6 +35,7 @@ class LanPeerDiscovery(context: Context) {
     private val running = AtomicBoolean(false)
     private val released = AtomicBoolean(false)
     private val pausedForStreaming = AtomicBoolean(false)
+    private val initialScanDone = AtomicBoolean(false)
 
     private val mdnsPeers = LinkedHashMap<String, LanPeer>()
     private val udpPeers = LinkedHashMap<String, LanPeer>()
@@ -80,7 +81,8 @@ class LanPeerDiscovery(context: Context) {
     fun refreshNow() {
         if (released.get()) return
         if (pausedForStreaming.get()) {
-            // Allow an explicit manual one-shot scan without restarting the 2.5 s loop
+            // Allow an explicit manual one-shot scan without restarting the periodic loop
+            main.post { scanning = true }
             runCatching {
                 io.execute {
                     val foundVideo = runCatching { LanVidNative.scanLanPeers(350) }.getOrDefault(emptyList())
@@ -95,6 +97,7 @@ class LanPeerDiscovery(context: Context) {
                         }
                     }
                     publishMerged()
+                    main.post { scanning = false }
                 }
             }
             return
@@ -103,7 +106,7 @@ class LanPeerDiscovery(context: Context) {
             start()
             return
         }
-        triggerUdpScan()
+        triggerUdpScan(manual = true)
     }
 
     fun stop() {
@@ -122,19 +125,21 @@ class LanPeerDiscovery(context: Context) {
     private val udpLoop = object : Runnable {
         override fun run() {
             if (!running.get()) return
-            triggerUdpScan()
-            main.postDelayed(this, 2500L)
+            triggerUdpScan(manual = false)
+            val nextDelay = if (initialScanDone.get() && peers.isNotEmpty()) 4500L else 2500L
+            main.postDelayed(this, nextDelay)
         }
     }
 
-    private fun triggerUdpScan() {
+    private fun triggerUdpScan(manual: Boolean = false) {
         if (!running.get() || released.get()) return
-        main.post { scanning = true }
+        val showSpinner = manual || !initialScanDone.get()
+        if (showSpinner) main.post { if (!scanning) scanning = true }
         runCatching {
             io.execute {
-                val foundVideo = runCatching { LanVidNative.scanLanPeers(450) }.getOrDefault(emptyList())
+                val foundVideo = runCatching { LanVidNative.scanLanPeers(400) }.getOrDefault(emptyList())
                 val foundIntercom = runCatching {
-                    LanVidNative.scanLanPeersOnPort(300, 5025, defaultRole = "intercom")
+                    LanVidNative.scanLanPeersOnPort(250, 5025, defaultRole = "intercom")
                 }.getOrDefault(emptyList())
                 synchronized(peersLock) {
                     udpPeers.clear()
@@ -143,8 +148,9 @@ class LanPeerDiscovery(context: Context) {
                         udpPeers["${p.ip}:${p.port}:${p.role.lowercase()}"] = p
                     }
                 }
+                initialScanDone.set(true)
                 publishMerged()
-                main.post { scanning = false }
+                if (showSpinner) main.post { if (scanning) scanning = false }
             }
         }
     }
@@ -332,12 +338,27 @@ class LanPeerDiscovery(context: Context) {
         else -> 3
     }
 
+    private fun samePeerList(a: List<LanPeer>, b: List<LanPeer>): Boolean {
+        if (a.size != b.size) return false
+        for (i in a.indices) {
+            val x = a[i]
+            val y = b[i]
+            if (x.ip != y.ip || x.port != y.port || x.name != y.name ||
+                x.role != y.role || x.tallyPort != y.tallyPort ||
+                kotlin.math.abs(x.rttMs - y.rttMs) >= 15
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
     private fun publishMerged() {
         val (merged, videos, intercoms) = synchronized(peersLock) {
             val map = LinkedHashMap<String, LanPeer>()
             for ((k, v) in mdnsPeers) map[k] = v
             for ((k, v) in udpPeers) map[k] = v
-            val all = map.values.sortedWith(compareBy<LanPeer>({ roleRank(it.role) }, { it.rttMs }, { it.name }))
+            val all = map.values.sortedWith(compareBy<LanPeer>({ roleRank(it.role) }, { it.ip }, { it.port }, { it.name }))
 
             // Video receivers: strictly exclude audio, intercom, camera, duo — deduplicated by ip:port
             val vidMap = LinkedHashMap<String, LanPeer>()
@@ -365,12 +386,18 @@ class LanPeerDiscovery(context: Context) {
             Triple(all, vidMap.values.toList(), icMap.values.toList())
         }
         main.post {
-            peers.clear()
-            peers.addAll(merged)
-            videoPeers.clear()
-            videoPeers.addAll(videos)
-            intercomPeers.clear()
-            intercomPeers.addAll(intercoms)
+            if (!samePeerList(peers, merged)) {
+                peers.clear()
+                peers.addAll(merged)
+            }
+            if (!samePeerList(videoPeers, videos)) {
+                videoPeers.clear()
+                videoPeers.addAll(videos)
+            }
+            if (!samePeerList(intercomPeers, intercoms)) {
+                intercomPeers.clear()
+                intercomPeers.addAll(intercoms)
+            }
         }
     }
 }

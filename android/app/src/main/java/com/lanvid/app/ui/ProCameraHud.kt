@@ -174,8 +174,7 @@ fun ProSubTopBar(
     Row(
         modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 4.dp)
-            .absorbHudTouches(),
+            .padding(horizontal = 10.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -198,6 +197,7 @@ fun ProSubTopBar(
         Spacer(Modifier.weight(1f))
 
         Row(
+            Modifier.absorbHudTouches(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -252,6 +252,7 @@ fun ProManualDeckDrawer(
     onStabilizationSelected: (StabilizationLevel) -> Unit,
     onExposureEvChange: (Float) -> Unit,
     onZoomRatioChange: (Float) -> Unit,
+    onZoomChangeFinished: (Float) -> Unit = {},
     onResetAuto: () -> Unit = {},
     onClose: () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -307,17 +308,29 @@ fun ProManualDeckDrawer(
                     StudioPill(lbl, state.lens == lbl) {
                         onStateChange(state.copy(lens = lbl, zoomRatio = z))
                         onZoomRatioChange(z)
+                        onZoomChangeFinished(z)
                     }
                 }
                 StudioPill("Фронт", state.lens == "Front") {
                     onStateChange(state.copy(lens = "Front", zoomRatio = 1.0f))
                 }
             }
+            val currentZoomRef by rememberUpdatedState(state.zoomRatio)
             Slider(
                 value = state.zoomRatio.coerceIn(0.5f, 8f),
                 onValueChange = {
-                    onStateChange(state.copy(zoomRatio = it))
+                    val nextLens = when {
+                        state.lens == "Front" -> "Front"
+                        it < 0.85f -> "0.5x"
+                        it >= 4.2f -> "5x"
+                        it >= 1.85f -> "2x"
+                        else -> "1x"
+                    }
+                    onStateChange(state.copy(zoomRatio = it, lens = nextLens))
                     onZoomRatioChange(it)
+                },
+                onValueChangeFinished = {
+                    onZoomChangeFinished(currentZoomRef)
                 },
                 valueRange = 0.5f..8f,
                 colors = SliderDefaults.colors(thumbColor = Color.White, activeTrackColor = Studio.accent, inactiveTrackColor = Studio.surface3),
@@ -593,10 +606,11 @@ fun UllcMinimalStatusPill(
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Surface(
+            onClick = { onExpandedChange(!expanded) },
             color = Studio.hudBar,
             shape = RoundedCornerShape(999.dp),
             border = BorderStroke(0.85.dp, if (severe) Studio.amber else Studio.borderStrong),
-            modifier = Modifier.clickableNoRipple { onExpandedChange(!expanded) }
+            modifier = Modifier.heightIn(min = 34.dp)
         ) {
             Row(
                 Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -708,7 +722,7 @@ fun ProIntercomStrip(
     val currentOnIntercomChanged by rememberUpdatedState(onIntercomChanged)
 
     Column(
-        modifier.fillMaxWidth().absorbHudTouches(),
+        modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
@@ -1010,14 +1024,19 @@ fun StudioPill(label: String, active: Boolean, onClick: () -> Unit) {
         color = if (active) Studio.accentSoft else Studio.surface2,
         shape = RoundedCornerShape(999.dp),
         border = BorderStroke(0.9.dp, if (active) Studio.accent else Studio.borderStrong),
+        modifier = Modifier.heightIn(min = 34.dp),
     ) {
-        Text(
-            label,
-            Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            color = if (active) Studio.accent else Studio.text2,
-            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-            fontSize = 11.sp,
-            maxLines = 1,
-        )
+        Box(
+            Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                label,
+                color = if (active) Studio.accent else Studio.text2,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                fontSize = 11.sp,
+                maxLines = 1,
+            )
+        }
     }
 }

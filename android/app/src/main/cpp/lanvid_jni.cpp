@@ -1532,7 +1532,15 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxGetLiveJs
         if (g_ullc_tx && g_ullc_tx->is_running()) {
             running = true;
             st = g_ullc_tx->stats();
-            broadcast_live_epoch_locked(0u);
+            static std::atomic<int64_t> s_last_ep_bcast_ms{0};
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count();
+            int64_t prev_ms = s_last_ep_bcast_ms.load(std::memory_order_relaxed);
+            if (now_ms - prev_ms >= 500 &&
+                s_last_ep_bcast_ms.compare_exchange_strong(prev_ms, now_ms, std::memory_order_relaxed)) {
+                broadcast_live_epoch_locked(0u);
+            }
         }
     }
     const std::string gpu_esc = json_escape(st.gpu_name.c_str(), st.gpu_name.size());

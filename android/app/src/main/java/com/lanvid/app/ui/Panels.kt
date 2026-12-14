@@ -15,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -194,13 +195,16 @@ fun BottomBar(
                     Column(
                         Modifier
                             .weight(1f)
+                            .heightIn(min = 42.dp)
+                            .clip(RoundedCornerShape(8.dp))
                             .background(
                                 if (sel) Studio.segActive else Color.Transparent,
-                                RoundedCornerShape(7.dp)
+                                RoundedCornerShape(8.dp)
                             )
                             .clickableNoRipple { onSelectTool(t) }
-                            .padding(horizontal = 3.dp, vertical = 5.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                            .padding(horizontal = 3.dp, vertical = 7.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
                     ) {
                         Text(
                             t.title,
@@ -236,7 +240,8 @@ fun BottomBar(
             }
             Box(
                 Modifier
-                    .size(width = 76.dp, height = 40.dp)
+                    .size(width = 78.dp, height = 44.dp)
+                    .clip(RoundedCornerShape(10.dp))
                     .background(liveBg, RoundedCornerShape(10.dp))
                     .clickableNoRipple(onToggleLive),
                 contentAlignment = Alignment.Center
@@ -309,9 +314,12 @@ private fun <T> Segments(
         val sel = o == selected
         Box(
             Modifier
+                .heightIn(min = 34.dp)
+                .clip(RoundedCornerShape(7.dp))
                 .background(if (sel) Studio.segActive else Color.Transparent, RoundedCornerShape(7.dp))
                 .clickableNoRipple { onSelect(o) }
-                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .padding(horizontal = 11.dp, vertical = 7.dp),
+            contentAlignment = Alignment.Center
         ) {
             Text(
                 label(o),

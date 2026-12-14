@@ -4,8 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -22,7 +20,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -175,24 +172,14 @@ fun StudioStatusPill(
 }
 
 fun Modifier.clickableNoRipple(onClick: () -> Unit): Modifier =
-    this.then(Modifier.clickable(interactionSource = null, indication = null, onClick = onClick))
+    this.then(Modifier.clickable(onClick = onClick))
 
 /**
- * Absorbs any unconsumed taps/drags inside a HUD bar, popover, or settings sheet on the Final pass
- * so touches on headers, dividers, or card padding never leak to the camera viewfinder underneath.
+ * Passive pointer-input hit barrier for HUD bars, popovers, and settings drawers:
+ * blocks Compose hit-testing from passing through to sibling camera viewfinder gestures
+ * underneath (`sharePointerInputWithSiblings == false`, matching Material3 Surface),
+ * while NEVER consuming child pointer changes on any pass so buttons, sliders, and scroll
+ * containers respond with 100% tap accuracy.
  */
 fun Modifier.absorbHudTouches(): Modifier =
-    this.then(
-        Modifier.pointerInput(Unit) {
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
-                if (!down.isConsumed) down.consume()
-                do {
-                    val ev = awaitPointerEvent(PointerEventPass.Final)
-                    ev.changes.forEach { ch ->
-                        if (!ch.isConsumed) ch.consume()
-                    }
-                } while (ev.changes.any { it.pressed })
-            }
-        }
-    )
+    this.then(Modifier.pointerInput(Unit) {})

@@ -30,22 +30,24 @@ import android.view.TextureView
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -106,6 +108,14 @@ private data class TrafficState(
             else -> "%.0f KB".format(totalBytes / 1_000.0)
         }
 }
+
+private data class QuadArgs(
+    val ip: String,
+    val port: Int,
+    val w: Int,
+    val h: Int,
+    val fps: Int
+)
 
 /** RFC 5737 documentation addresses (192.0.2/24, 198.51.100/24, 203.0.113/24) are never real studio PCs:
  *  treat them as "no destination yet" so mDNS auto-discovery may replace them. */
@@ -215,55 +225,20 @@ fun BroadcastScreen(
     var ullcLiveState by remember { mutableStateOf(UllcLiveState()) }
     var ullcControlledByUi by remember { mutableStateOf(false) }
 
-    // Gate M5.2 Section 1.1 & 4.1: Standby LVSP Server + Android NSD `_lanvid._tcp` + Thermal Listener
-    DisposableEffect(cameraUuid) {
-        val nsd = context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
-        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    // Gate M5.2 Section 1.1 & 4.1: Standby LVSP Server + Android NSD `_lanvid._tcp` (offloaded to IO!) + Thermal Listener
+    DisposableEffect(Unit) {
         val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
-        val mcastLock = runCatching {
-            wm?.createMulticastLock("LanVidCamMdns")?.apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        }.getOrNull()
-
-        val camName = Build.MODEL.ifBlank { "LanVid Camera" }
-        val lvspPort = LanVidNative.nativeUllcCamServerStart(
-            cameraUuid,
-            camName,
-            "ullc12.2,hevc,h264",
-            5029
-        )
-        var regListener: NsdManager.RegistrationListener? = null
-        if (nsd != null && lvspPort > 0) {
-            val svc = NsdServiceInfo().apply {
-                serviceName = "$camName (${cameraUuid.take(4)})"
-                serviceType = "_lanvid._tcp."
-                port = lvspPort
-                runCatching {
-                    setAttribute("uuid", cameraUuid)
-                    setAttribute("name", camName)
-                    setAttribute("codecs", "ullc12.2,hevc,h264")
-                    setAttribute("lvsp", lvspPort.toString())
-                    setAttribute("os", "android")
-                }
-            }
-            val rl = object : NsdManager.RegistrationListener {
-                override fun onServiceRegistered(info: NsdServiceInfo) = Unit
-                override fun onRegistrationFailed(info: NsdServiceInfo, err: Int) = Unit
-                override fun onServiceUnregistered(info: NsdServiceInfo) = Unit
-                override fun onUnregistrationFailed(info: NsdServiceInfo, err: Int) = Unit
-            }
-            regListener = rl
-            runCatching { nsd.registerService(svc, NsdManager.PROTOCOL_DNS_SD, rl) }
-        }
-
         val thermalListener = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pm != null) {
             PowerManager.OnThermalStatusChangedListener { status ->
-                LanVidNative.nativeUllcTxSetThermalStatus(status)
+                scope.launch(Dispatchers.IO) {
+                    LanVidNative.nativeUllcTxSetThermalStatus(status)
+                }
             }.also { l ->
                 runCatching {
-                    LanVidNative.nativeUllcTxSetThermalStatus(pm.currentThermalStatus)
+                    val curStatus = pm.currentThermalStatus
+                    scope.launch(Dispatchers.IO) {
+                        LanVidNative.nativeUllcTxSetThermalStatus(curStatus)
+                    }
                     pm.addThermalStatusListener(context.mainExecutor, l)
                 }
             }
@@ -273,11 +248,65 @@ fun BroadcastScreen(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pm != null && thermalListener != null) {
                 runCatching { pm.removeThermalStatusListener(thermalListener) }
             }
-            if (nsd != null && regListener != null) {
-                runCatching { nsd.unregisterService(regListener) }
+        }
+    }
+
+    LaunchedEffect(cameraUuid) {
+        val appCtx = context.applicationContext
+        val nsd = appCtx.getSystemService(Context.NSD_SERVICE) as? NsdManager
+        val wm = appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        var mcastLock: WifiManager.MulticastLock? = null
+        var regListener: NsdManager.RegistrationListener? = null
+        try {
+            withContext(Dispatchers.IO) {
+                mcastLock = runCatching {
+                    wm?.createMulticastLock("LanVidCamMdns")?.apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                }.getOrNull()
+                val camName = Build.MODEL.ifBlank { "LanVid Camera" }
+                val lvspPort = LanVidNative.nativeUllcCamServerStart(
+                    cameraUuid,
+                    camName,
+                    "ullc12.2,hevc,h264",
+                    5029
+                )
+                if (nsd != null && lvspPort > 0) {
+                    val svc = NsdServiceInfo().apply {
+                        serviceName = "$camName (${cameraUuid.take(4)})"
+                        serviceType = "_lanvid._tcp."
+                        port = lvspPort
+                        runCatching {
+                            setAttribute("uuid", cameraUuid)
+                            setAttribute("name", camName)
+                            setAttribute("codecs", "ullc12.2,hevc,h264")
+                            setAttribute("lvsp", lvspPort.toString())
+                            setAttribute("os", "android")
+                        }
+                    }
+                    val rl = object : NsdManager.RegistrationListener {
+                        override fun onServiceRegistered(info: NsdServiceInfo) = Unit
+                        override fun onRegistrationFailed(info: NsdServiceInfo, err: Int) = Unit
+                        override fun onServiceUnregistered(info: NsdServiceInfo) = Unit
+                        override fun onUnregistrationFailed(info: NsdServiceInfo, err: Int) = Unit
+                    }
+                    regListener = rl
+                    runCatching { nsd.registerService(svc, NsdManager.PROTOCOL_DNS_SD, rl) }
+                }
             }
-            LanVidNative.nativeUllcCamServerStop()
-            runCatching { if (mcastLock?.isHeld == true) mcastLock.release() }
+            while (isActive) delay(60_000L)
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                if (nsd != null && regListener != null) {
+                    runCatching { nsd.unregisterService(regListener) }
+                }
+                LanVidNative.nativeUllcCamServerStop()
+                val ml = mcastLock
+                if (ml != null && ml.isHeld) {
+                    runCatching { ml.release() }
+                }
+            }
         }
     }
     val discovery = remember { LanPeerDiscovery(context) }
@@ -368,21 +397,49 @@ fun BroadcastScreen(
         )
     }
 
-    fun applyIntercomVoiceConfig(state: ProCameraState) {
-        prefs.edit()
-            .putFloat("icMicGain", state.micGain)
-            .putFloat("icIfbGain", state.ifbGain)
-            .putBoolean("icNrEnabled", state.nrEnabled)
-            .putFloat("icNrIntensity", state.nrIntensity)
-            .putBoolean("icSpeechClarity", state.speechClarity)
-            .putInt("icBitrateKbps", state.icBitrateKbps)
-            .putInt("icFrameMs", state.icFrameMs)
-            .putBoolean("icInbandFec", state.icInbandFec)
-            .putBoolean("icDtx", state.icDtx)
-            .putBoolean("icWifiRedundancy", state.icWifiRedundancy)
-            .putBoolean("icSpeakerOut", state.icSpeakerOut)
-            .apply()
-        scope.launch(Dispatchers.IO) {
+    // Auto-dismiss transient informational status banners after 4.5 s so they never clutter the viewfinder
+    LaunchedEffect(ui.statusMessage) {
+        val msg = ui.statusMessage ?: return@LaunchedEffect
+        val isError = msg.startsWith("Не вдалося") ||
+            msg.startsWith("Помилка") ||
+            msg.startsWith("Немає доступу") ||
+            msg.startsWith("Кадри не надсилаються") ||
+            msg.startsWith("Camera2 error") ||
+            msg.startsWith("Failed")
+        if (!isError) {
+            delay(4500L)
+            if (ui.statusMessage == msg) {
+                ui = ui.copy(statusMessage = null)
+            }
+        }
+    }
+
+    var voiceConfigJob by remember { mutableStateOf<Job?>(null) }
+    var lastAppliedSpeakerRoute by remember { mutableStateOf<Boolean?>(null) }
+
+    fun applyIntercomVoiceConfig(state: ProCameraState, immediate: Boolean = false) {
+        val routeChanged = state.intercomActive && lastAppliedSpeakerRoute != state.icSpeakerOut
+        if (routeChanged) {
+            lastAppliedSpeakerRoute = state.icSpeakerOut
+        } else if (!state.intercomActive) {
+            lastAppliedSpeakerRoute = null
+        }
+        voiceConfigJob?.cancel()
+        voiceConfigJob = scope.launch(Dispatchers.IO) {
+            if (!immediate) delay(45L)
+            prefs.edit()
+                .putFloat("icMicGain", state.micGain)
+                .putFloat("icIfbGain", state.ifbGain)
+                .putBoolean("icNrEnabled", state.nrEnabled)
+                .putFloat("icNrIntensity", state.nrIntensity)
+                .putBoolean("icSpeechClarity", state.speechClarity)
+                .putInt("icBitrateKbps", state.icBitrateKbps)
+                .putInt("icFrameMs", state.icFrameMs)
+                .putBoolean("icInbandFec", state.icInbandFec)
+                .putBoolean("icDtx", state.icDtx)
+                .putBoolean("icWifiRedundancy", state.icWifiRedundancy)
+                .putBoolean("icSpeakerOut", state.icSpeakerOut)
+                .apply()
             LanVidNative.nativeIntercomSetVoiceConfig(
                 micGain = state.micGain,
                 nrEnabled = state.nrEnabled,
@@ -396,17 +453,17 @@ fun BroadcastScreen(
             )
             if (state.intercomActive) {
                 LanVidNative.nativeIntercomSetState(state.pttHeld || state.latchTalk, state.ifbMuted, state.ifbGain, 0f)
+                if (routeChanged) {
+                    val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    if (am != null) IntercomAudioOut.applyRoute(am, state.icSpeakerOut)
+                }
             }
-        }
-        if (state.intercomActive) {
-            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            if (am != null) IntercomAudioOut.applyRoute(am, state.icSpeakerOut)
         }
     }
 
     // Push persisted Intercom V2 voice profile & ULLC target FPS to native JNI once on startup
     LaunchedEffect(Unit) {
-        applyIntercomVoiceConfig(proState)
+        applyIntercomVoiceConfig(proState, immediate = true)
         val initFps = (proState.fps.toIntOrNull() ?: 60).coerceIn(15, 60)
         withContext(Dispatchers.IO) {
             LanVidNative.nativeUllcTxSetTargetFps(initFps)
@@ -415,22 +472,25 @@ fun BroadcastScreen(
     var tallyControlConnected by remember { mutableStateOf(false) }
     var dedicatedIntercomConnected by remember { mutableStateOf(false) }
 
-    // Interactive viewfinder touch state (reticle, EV, MF, Zoom, toast)
+    // Interactive viewfinder touch state (reticle, EV, MF, Zoom, toast) — throttled during 240 Hz drags
     var reticleNorm by remember { mutableStateOf<Offset?>(null) }
     var touchToast by remember { mutableStateOf<String?>(null) }
-    var toastSeq by remember { mutableIntStateOf(0) }
+    var toastDismissJob by remember { mutableStateOf<Job?>(null) }
+    var lastToastScheduleMs by remember { mutableLongStateOf(0L) }
 
-    LaunchedEffect(toastSeq) {
-        if (toastSeq > 0) {
+    fun postTouchToast(msg: String) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (touchToast == msg && now - lastToastScheduleMs < 160L) return
+        lastToastScheduleMs = now
+        if (touchToast != msg) {
+            touchToast = msg
+        }
+        toastDismissJob?.cancel()
+        toastDismissJob = scope.launch {
             delay(1800)
             touchToast = null
             if (!proState.aeAfLocked) reticleNorm = null
         }
-    }
-
-    fun postTouchToast(msg: String) {
-        touchToast = msg
-        toastSeq++
     }
 
     var configSyncJob by remember { mutableStateOf<Job?>(null) }
@@ -699,58 +759,59 @@ fun BroadcastScreen(
     }
 
     // 1c) Unified Polling Loop for BOTH Tally (g_ti) and Dedicated Intercom (g_intercom)
+    // Runs entirely on Dispatchers.IO with strict state diffing so idle Standby causes ZERO Main-thread wakeups or recompositions.
     val anyControlLinkUp = tallyControlConnected || dedicatedIntercomConnected
     LaunchedEffect(anyControlLinkUp) {
         if (!anyControlLinkUp) {
-            proState = proState.copy(
-                directorSpeaking = false,
-                duckingGain = 1.0f,
-                intercomDeskConfirmed = false,
-                chimeActive = false
-            )
+            if (proState.directorSpeaking || proState.duckingGain != 1.0f || proState.intercomDeskConfirmed || proState.chimeActive) {
+                proState = proState.copy(
+                    directorSpeaking = false,
+                    duckingGain = 1.0f,
+                    intercomDeskConfirmed = false,
+                    chimeActive = false
+                )
+            }
             return@LaunchedEffect
         }
-        var tickCount = 0
-        var prevIcTxBytes = 0L
-        var prevIcRxBytes = 0L
-        var prevRateNs = System.nanoTime()
-        while (true) {
-            val pollMs = if (proState.intercomActive) 5L else 20L
-            delay(pollMs)
-            tickCount++
-            val bat = battery.coerceIn(0, 100)
-            val temp = batteryTempC
-            val raw = withContext(Dispatchers.IO) {
-                LanVidNative.nativeTallyPollJson(bat, temp)
-            }
-            val uiRefreshMod = if (proState.intercomActive) 20 else 5
-            if (tickCount % uiRefreshMod != 0) continue
-            if (raw.isNotEmpty()) {
+        withContext(Dispatchers.IO) {
+            var prevIcTxBytes = 0L
+            var prevIcRxBytes = 0L
+            var prevRateNs = System.nanoTime()
+            var lastMeterUiMs = 0L
+            while (isActive) {
+                val icActiveSnap = proState.intercomActive
+                delay(if (icActiveSnap) 45L else 180L)
+                val bat = battery.coerceIn(0, 100)
+                val temp = batteryTempC
+                val raw = LanVidNative.nativeTallyPollJson(bat, temp)
+                if (raw.isEmpty()) continue
+
                 runCatching {
                     val obj = JSONObject(raw)
+                    val curPro = proState
                     val tVal = obj.optInt("tally", obj.optInt("state", 0))
                     val tState = when (tVal) {
                         2 -> TallyStatus.PROGRAM
                         1 -> TallyStatus.PREVIEW
                         else -> TallyStatus.STANDBY
                     }
-                    val newNum = obj.optInt("assignedCamNumber", proState.assignedCamNumber)
-                    val newTag = obj.optString("assignedCamTag", proState.assignedCamTag)
+                    val newNum = obj.optInt("assignedCamNumber", curPro.assignedCamNumber)
+                    val newTag = obj.optString("assignedCamTag", curPro.assignedCamTag)
                     val syncRev = obj.optLong("syncRev", 0L)
                     val synced = obj.optBoolean("configSynced", false)
-                    val prevSyncRev = proState.lastSyncRev
+                    val prevSyncRev = curPro.lastSyncRev
                     val remoteSyncArrived = synced && syncRev > prevSyncRev
                     val syncDelayRaw = obj.optInt("syncDelayMs", 0)
                     val hasValidRemoteDelay = remoteSyncArrived && syncDelayRaw >= 5
                     val delayMs = if (hasValidRemoteDelay) {
                         syncDelayRaw.coerceIn(5, 500)
                     } else {
-                        proState.syncedDelayMs
+                        curPro.syncedDelayMs
                     }
                     val fixedDelay = if (hasValidRemoteDelay) {
-                        obj.optBoolean("syncFixedDelay", proState.syncedFixedDelay)
+                        obj.optBoolean("syncFixedDelay", curPro.syncedFixedDelay)
                     } else {
-                        proState.syncedFixedDelay
+                        curPro.syncedFixedDelay
                     }
                     if (hasValidRemoteDelay) {
                         prefs.edit()
@@ -758,10 +819,9 @@ fun BroadcastScreen(
                             .putBoolean("playoutFixedDelay", fixedDelay)
                             .apply()
                     }
-                    val nextLabel = newTag.ifBlank { obj.optString("label", proState.cameraLabel) }
-                        .ifBlank { proState.cameraLabel }
+                    val nextLabel = newTag.ifBlank { obj.optString("label", curPro.cameraLabel) }
+                        .ifBlank { curPro.cameraLabel }
 
-                    // Parse Intercom V2 Isolated Groups & live voice telemetry
                     val parsedGroups = buildList {
                         val arr = obj.optJSONArray("groups")
                         if (arr != null) {
@@ -781,6 +841,7 @@ fun BroadcastScreen(
                             }
                         }
                     }
+
                     val nowNs = System.nanoTime()
                     val dtSec = ((nowNs - prevRateNs) / 1_000_000_000.0).coerceAtLeast(0.05)
                     val curTxB = obj.optLong("icTxBytes", 0L)
@@ -791,103 +852,166 @@ fun BroadcastScreen(
                     prevIcRxBytes = curRxB
                     prevRateNs = nowNs
 
-                    proState = proState.copy(
-                        tally = tState,
-                        remoteRec = obj.optBoolean("remoteRec", obj.optInt("rec", 0) != 0),
-                        directorSpeaking = obj.optBoolean("directorSpeaking", obj.optInt("director_speaking", 0) != 0),
-                        duckingGain = obj.optDouble("ducking", obj.optDouble("duck", 1.0)).toFloat(),
-                        cameraLabel = nextLabel,
-                        assignedCamNumber = newNum,
-                        assignedCamTag = newTag,
-                        configSynced = synced,
-                        syncedDelayMs = delayMs,
-                        syncedFixedDelay = fixedDelay,
-                        lastSyncRev = maxOf(prevSyncRev, syncRev),
-                        intercomDeskConfirmed = obj.optBoolean("deskConfirmed", proState.intercomDeskConfirmed),
-                        chimeActive = obj.optBoolean("chimeActive", false),
-                        assignedGroupId = obj.optInt("assignedGroupId", proState.assignedGroupId),
-                        allowGroupSwitch = obj.optBoolean("allowGroupSwitch", proState.allowGroupSwitch),
-                        groupPartyline = obj.optBoolean("groupPartyline", proState.groupPartyline),
-                        intercomGroups = parsedGroups,
-                        icTxKbps = dtx * 8.0 / (dtSec * 1000.0),
-                        icRxKbps = drx * 8.0 / (dtSec * 1000.0),
-                        icFecRecovered = obj.optLong("icFecRecovered", 0L),
-                        icPlcConcealed = obj.optLong("icPlcConcealed", 0L),
-                        icNrReductionDb = obj.optDouble("nrReductionDb", 0.0).toFloat(),
-                        icTxPeakDbfs = obj.optDouble("txPeakDbfs", -120.0).toFloat(),
-                        icRxPeakDbfs = obj.optDouble("rxPeakDbfs", -120.0).toFloat(),
-                    )
+                    val remRec = obj.optBoolean("remoteRec", obj.optInt("rec", 0) != 0)
+                    val dirSpeak = obj.optBoolean("directorSpeaking", obj.optInt("director_speaking", 0) != 0)
+                    val deskConf = obj.optBoolean("deskConfirmed", curPro.intercomDeskConfirmed)
+                    val chime = obj.optBoolean("chimeActive", false)
+                    val grpId = obj.optInt("assignedGroupId", curPro.assignedGroupId)
+                    val allowSw = obj.optBoolean("allowGroupSwitch", curPro.allowGroupSwitch)
+                    val party = obj.optBoolean("groupPartyline", curPro.groupPartyline)
+                    val nextSyncRev = maxOf(prevSyncRev, syncRev)
 
-                    if (remoteSyncArrived) {
-                        val syncRes = obj.optInt("syncRes", -1)
-                        val syncCodec = obj.optInt("syncCodec", -1)
-                        val syncBitrateKbps = obj.optInt("syncBitrateKbps", 0)
-                        val syncFps = obj.optInt("syncFps", 0)
-                        val syncLens = obj.optInt("syncLens", -1)
+                    val structuralChanged =
+                        remoteSyncArrived ||
+                        tState != curPro.tally ||
+                        remRec != curPro.remoteRec ||
+                        dirSpeak != curPro.directorSpeaking ||
+                        nextLabel != curPro.cameraLabel ||
+                        newNum != curPro.assignedCamNumber ||
+                        newTag != curPro.assignedCamTag ||
+                        synced != curPro.configSynced ||
+                        delayMs != curPro.syncedDelayMs ||
+                        fixedDelay != curPro.syncedFixedDelay ||
+                        nextSyncRev != curPro.lastSyncRev ||
+                        deskConf != curPro.intercomDeskConfirmed ||
+                        chime != curPro.chimeActive ||
+                        grpId != curPro.assignedGroupId ||
+                        allowSw != curPro.allowGroupSwitch ||
+                        party != curPro.groupPartyline ||
+                        parsedGroups != curPro.intercomGroups
 
-                        // Only apply video encoder/resolution/codec/lens fields when Studio sent a
-                        // full video config (syncFps >= 15 && syncBitrateKbps >= 1000). Partial
-                        // badge/delay sync packets leave zeros and must NEVER downgrade Pixel to 720p DCT!
-                        // Never overwrite ULLC mode from legacy :5022 video config sync!
-                        if (syncFps >= 15 && syncBitrateKbps >= 1000 &&
-                            !ullcLiveState.running && ui.codec != VideoCodecOption.ULLC) {
-                            val targetRes = when (syncRes) {
-                                0, 1 -> ResolutionPreset.HD_720
-                                2 -> ResolutionPreset.FHD_1080
-                                3 -> ResolutionPreset.UHD_4K
-                                else -> ui.resolution
-                            }
-                            val targetCodec = when (syncCodec) {
-                                0 -> VideoCodecOption.DCT
-                                1 -> VideoCodecOption.H264
-                                2 -> VideoCodecOption.H265
-                                3 -> VideoCodecOption.ULLC
-                                else -> ui.codec
-                            }
-                            val targetBitrateMbps = (syncBitrateKbps / 1000.0).coerceIn(1.0, 150.0)
-                            val targetSource = if (syncLens == 3) CaptureSource.FRONT_CAM
-                            else if (syncLens in 0..2 && ui.source == CaptureSource.FRONT_CAM) CaptureSource.BACK_CAM
-                            else ui.source
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    val meterDue = curPro.intercomActive && (nowMs - lastMeterUiMs >= 300L)
 
-                            val prevFps = proState.fps.toIntOrNull() ?: 60
-                            val targetFps = syncFps.coerceIn(15, 120)
-                            val codecChanged = (targetCodec != ui.codec)
-                            val fpsChanged = (targetFps != prevFps)
-                            val bitrateChanged = (targetBitrateMbps != ui.bitrateMbps)
+                    if (!structuralChanged && !meterDue) return@runCatching
+                    if (meterDue) lastMeterUiMs = nowMs
 
-                            ui = ui.copy(
-                                resolution = targetRes,
-                                codec = targetCodec,
-                                bitrateMbps = targetBitrateMbps,
-                                source = targetSource
-                            )
-                            proState = proState.copy(
-                                resolution = when (targetRes) {
-                                    ResolutionPreset.UHD_4K -> "4K UHD"
-                                    ResolutionPreset.FHD_1080 -> "1080p"
-                                    ResolutionPreset.HD_720 -> "720p"
-                                },
-                                codec = when (targetCodec) {
-                                    VideoCodecOption.ULLC -> "ULLC"
-                                    VideoCodecOption.H265 -> "HEVC"
-                                    VideoCodecOption.H264 -> "H.264"
-                                    VideoCodecOption.DCT -> "DCT"
-                                },
-                                bitrateMbps = targetBitrateMbps.toFloat(),
-                                fps = targetFps.toString(),
-                                lens = if (syncLens == 3) "Front" else if (syncLens == 1) "0.5x" else if (syncLens == 2) "2x" else "1x"
-                            )
-                            if (ui.senderActive) {
-                                // Zero-disconnect live reconfiguration on the exact same UDP socket!
-                                withContext(Dispatchers.IO) {
-                                    if (codecChanged) LanVidNative.nativeSetSenderCodec(targetCodec.id)
-                                    if (fpsChanged) LanVidNative.nativeSetSenderFps(targetFps)
-                                    if (bitrateChanged) LanVidNative.nativeSetSenderBitrateKbps((targetBitrateMbps * 1000).toInt())
-                                    if (codecChanged || fpsChanged) LanVidNative.nativeForceKeyframe()
+                    val duckQuant = if (curPro.intercomActive || dirSpeak) {
+                        (kotlin.math.round(obj.optDouble("ducking", obj.optDouble("duck", 1.0)) * 50.0) / 50.0).toFloat()
+                    } else 1.0f
+                    val txKbpsQuant = if (curPro.intercomActive) kotlin.math.round(dtx * 8.0 / (dtSec * 1000.0)) else 0.0
+                    val rxKbpsQuant = if (curPro.intercomActive) kotlin.math.round(drx * 8.0 / (dtSec * 1000.0)) else 0.0
+                    val fecRec = if (curPro.intercomActive) obj.optLong("icFecRecovered", 0L) else curPro.icFecRecovered
+                    val plcCon = if (curPro.intercomActive) obj.optLong("icPlcConcealed", 0L) else curPro.icPlcConcealed
+                    val nrDbQuant = if (curPro.intercomActive) {
+                        (kotlin.math.round(obj.optDouble("nrReductionDb", 0.0) * 5.0) / 5.0).toFloat()
+                    } else 0.0f
+                    val txPeakQuant = if (curPro.intercomActive) kotlin.math.round(obj.optDouble("txPeakDbfs", -120.0)).toFloat() else -120f
+                    val rxPeakQuant = if (curPro.intercomActive) kotlin.math.round(obj.optDouble("rxPeakDbfs", -120.0)).toFloat() else -120f
+
+                    val meterChanged =
+                        duckQuant != curPro.duckingGain ||
+                        txKbpsQuant != curPro.icTxKbps ||
+                        rxKbpsQuant != curPro.icRxKbps ||
+                        fecRec != curPro.icFecRecovered ||
+                        plcCon != curPro.icPlcConcealed ||
+                        nrDbQuant != curPro.icNrReductionDb ||
+                        txPeakQuant != curPro.icTxPeakDbfs ||
+                        rxPeakQuant != curPro.icRxPeakDbfs
+
+                    if (!structuralChanged && !meterChanged) return@runCatching
+
+                    var senderReconfig: (() -> Unit)? = null
+                    withContext(Dispatchers.Main) {
+                        val latestPro = proState
+                        var updatedPro = latestPro.copy(
+                            tally = tState,
+                            remoteRec = remRec,
+                            directorSpeaking = dirSpeak,
+                            duckingGain = duckQuant,
+                            cameraLabel = nextLabel,
+                            assignedCamNumber = newNum,
+                            assignedCamTag = newTag,
+                            configSynced = synced,
+                            syncedDelayMs = delayMs,
+                            syncedFixedDelay = fixedDelay,
+                            lastSyncRev = maxOf(latestPro.lastSyncRev, syncRev),
+                            intercomDeskConfirmed = deskConf,
+                            chimeActive = chime,
+                            assignedGroupId = grpId,
+                            allowGroupSwitch = allowSw,
+                            groupPartyline = party,
+                            intercomGroups = parsedGroups,
+                            icTxKbps = txKbpsQuant,
+                            icRxKbps = rxKbpsQuant,
+                            icFecRecovered = fecRec,
+                            icPlcConcealed = plcCon,
+                            icNrReductionDb = nrDbQuant,
+                            icTxPeakDbfs = txPeakQuant,
+                            icRxPeakDbfs = rxPeakQuant,
+                        )
+
+                        if (remoteSyncArrived) {
+                            val syncRes = obj.optInt("syncRes", -1)
+                            val syncCodec = obj.optInt("syncCodec", -1)
+                            val syncBitrateKbps = obj.optInt("syncBitrateKbps", 0)
+                            val syncFps = obj.optInt("syncFps", 0)
+                            val syncLens = obj.optInt("syncLens", -1)
+
+                            if (syncFps >= 15 && syncBitrateKbps >= 1000 &&
+                                !ullcLiveState.running && ui.codec != VideoCodecOption.ULLC
+                            ) {
+                                val targetRes = when (syncRes) {
+                                    0, 1 -> ResolutionPreset.HD_720
+                                    2 -> ResolutionPreset.FHD_1080
+                                    3 -> ResolutionPreset.UHD_4K
+                                    else -> ui.resolution
+                                }
+                                val targetCodec = when (syncCodec) {
+                                    0 -> VideoCodecOption.DCT
+                                    1 -> VideoCodecOption.H264
+                                    2 -> VideoCodecOption.H265
+                                    3 -> VideoCodecOption.ULLC
+                                    else -> ui.codec
+                                }
+                                val targetBitrateMbps = (syncBitrateKbps / 1000.0).coerceIn(1.0, 150.0)
+                                val targetSource = if (syncLens == 3) CaptureSource.FRONT_CAM
+                                else if (syncLens in 0..2 && ui.source == CaptureSource.FRONT_CAM) CaptureSource.BACK_CAM
+                                else ui.source
+
+                                val prevFps = updatedPro.fps.toIntOrNull() ?: 60
+                                val targetFps = syncFps.coerceIn(15, 120)
+                                val codecChanged = (targetCodec != ui.codec)
+                                val fpsChanged = (targetFps != prevFps)
+                                val bitrateChanged = (targetBitrateMbps != ui.bitrateMbps)
+
+                                ui = ui.copy(
+                                    resolution = targetRes,
+                                    codec = targetCodec,
+                                    bitrateMbps = targetBitrateMbps,
+                                    source = targetSource
+                                )
+                                updatedPro = updatedPro.copy(
+                                    resolution = when (targetRes) {
+                                        ResolutionPreset.UHD_4K -> "4K UHD"
+                                        ResolutionPreset.FHD_1080 -> "1080p"
+                                        ResolutionPreset.HD_720 -> "720p"
+                                    },
+                                    codec = when (targetCodec) {
+                                        VideoCodecOption.ULLC -> "ULLC"
+                                        VideoCodecOption.H265 -> "HEVC"
+                                        VideoCodecOption.H264 -> "H.264"
+                                        VideoCodecOption.DCT -> "DCT"
+                                    },
+                                    bitrateMbps = targetBitrateMbps.toFloat(),
+                                    fps = targetFps.toString(),
+                                    lens = if (syncLens == 3) "Front" else if (syncLens == 1) "0.5x" else if (syncLens == 2) "2x" else "1x"
+                                )
+                                if (ui.senderActive) {
+                                    senderReconfig = {
+                                        if (codecChanged) LanVidNative.nativeSetSenderCodec(targetCodec.id)
+                                        if (fpsChanged) LanVidNative.nativeSetSenderFps(targetFps)
+                                        if (bitrateChanged) LanVidNative.nativeSetSenderBitrateKbps((targetBitrateMbps * 1000).toInt())
+                                        if (codecChanged || fpsChanged) LanVidNative.nativeForceKeyframe()
+                                    }
                                 }
                             }
                         }
+                        if (updatedPro != latestPro) {
+                            proState = updatedPro
+                        }
                     }
+                    senderReconfig?.invoke()
                 }
             }
         }
@@ -1023,205 +1147,238 @@ fun BroadcastScreen(
     }
 
     // Gate M5.2 Live ULLC Remote/Local Session Synchronizer & Low-Latency Wi-Fi Lock
+    // Runs on Dispatchers.IO: checks remote camCtrlRev / sessionRev at 120 ms latency while throttling
+    // floating-point UI telemetry updates to 500 ms (and 0 updates/sec in Standby!).
     DisposableEffect(Unit) {
         val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         var wifiLowLatLock: WifiManager.WifiLock? = null
-        val syncJob = scope.launch {
+        val syncJob = scope.launch(Dispatchers.IO) {
             var lastHandledRev = -1L
             var lastHandledCamCtrlRev = LanVidNative.ullcLiveState().camCtrlRev
             var prevRunning = false
+            var lastUiPublishMs = 0L
             while (isActive) {
-                val st = withContext(Dispatchers.IO) { LanVidNative.ullcLiveState() }
-                ullcLiveState = st
+                val st = LanVidNative.ullcLiveState()
+                val curUiSt = ullcLiveState
+                val ctrlChanged = (st.camCtrlRev != lastHandledCamCtrlRev)
+                val startOrRevEdge = st.running && (!prevRunning || st.sessionRev != lastHandledRev)
+                val stopEdge = !st.running && prevRunning
+                val structuralChanged =
+                    st.running != curUiSt.running ||
+                    st.remoteControlled != curUiSt.remoteControlled ||
+                    st.tallyOnAir != curUiSt.tallyOnAir ||
+                    st.width != curUiSt.width ||
+                    st.height != curUiSt.height ||
+                    st.fps != curUiSt.fps ||
+                    st.thermalStatus != curUiSt.thermalStatus ||
+                    st.warmStandby != curUiSt.warmStandby ||
+                    st.cleanSlots != curUiSt.cleanSlots ||
+                    st.epochId != curUiSt.epochId
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                val telemetryTickDue = st.running && (nowMs - lastUiPublishMs >= 500L)
 
-                if (st.camCtrlRev != lastHandledCamCtrlRev) {
-                    lastHandledCamCtrlRev = st.camCtrlRev
-                    // Studio PC Remote Camera Control (works even when operator Touch Lock is engaged!)
-                    if ((st.remCtrlFlags and 1) != 0) {
-                        val wasFront = (ui.source == CaptureSource.FRONT_CAM)
-                        val reopen = !wasFront && cameraStreamer.needsSessionReopenForZoom(1.0f)
-                        proState = proState.copy(
-                            lens = "1x",
-                            zoomRatio = 1.0f,
-                            exposureEv = 0.0f,
-                            shutterLocked = false,
-                            isoLocked = false,
-                            focusLocked = false
-                        )
-                        cameraStreamer.setZoomRatio(1.0f)
-                        cameraStreamer.resetAutoFocusAndExposure()
-                        if (wasFront) {
-                            ui = ui.copy(source = CaptureSource.BACK_CAM)
-                        } else if (reopen) {
-                            cameraHealEpoch++
-                        } else if (st.running) {
-                            scope.launch(Dispatchers.IO) {
-                                LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
-                            }
-                        }
-                        postTouchToast("Пульт ПК: Скидання (1× Авто)")
-                    } else {
-                        var toastMsg: String? = null
-                        if (st.remLens in 0..3) {
-                            when (st.remLens) {
-                                3 -> {
-                                    val wasFront = (ui.source == CaptureSource.FRONT_CAM)
-                                    proState = proState.copy(lens = "Front", zoomRatio = 1.0f)
-                                    cameraStreamer.setZoomRatio(1.0f)
-                                    if (!wasFront) {
-                                        ui = ui.copy(source = CaptureSource.FRONT_CAM)
-                                    } else if (st.running) {
-                                        scope.launch(Dispatchers.IO) {
-                                            LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
-                                        }
-                                    }
-                                    toastMsg = "Пульт ПК: Front"
-                                }
-                                else -> {
-                                    val (lbl, z) = when (st.remLens) {
-                                        1 -> "0.5x" to 0.5f
-                                        2 -> "5x" to 5.0f
-                                        else -> "1x" to 1.0f
-                                    }
-                                    val effZoom = if (st.remZoomX100 in 50..800) (st.remZoomX100 / 100f) else z
-                                    val wasFront = (ui.source == CaptureSource.FRONT_CAM)
-                                    val reopen = !wasFront && cameraStreamer.needsSessionReopenForZoom(effZoom)
-                                    proState = proState.copy(lens = lbl, zoomRatio = effZoom)
-                                    cameraStreamer.setZoomRatio(effZoom)
-                                    if (wasFront) {
-                                        ui = ui.copy(source = CaptureSource.BACK_CAM)
-                                    } else if (reopen) {
-                                        cameraHealEpoch++
-                                    } else if (st.running) {
-                                        scope.launch(Dispatchers.IO) {
-                                            LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
-                                        }
-                                    }
-                                    toastMsg = "Пульт ПК: Лінза ${lbl.replace("x", "×")}"
-                                }
-                            }
-                        } else if (st.remZoomX100 in 50..800) {
-                            val z = st.remZoomX100 / 100f
-                            val reopen = (ui.source == CaptureSource.BACK_CAM) && cameraStreamer.needsSessionReopenForZoom(z)
-                            proState = proState.copy(zoomRatio = z)
-                            cameraStreamer.setZoomRatio(z)
-                            if (reopen) cameraHealEpoch++
-                            toastMsg = String.format("Пульт ПК: Зум %.1f×", z)
-                        }
-                        if (st.remEvX10 in -30..30) {
-                            val ev = st.remEvX10 / 10f
-                            proState = proState.copy(exposureEv = ev)
-                            cameraStreamer.setExposureCompensationEv(ev)
-                            if (toastMsg == null) {
-                                val sgn = if (ev >= 0f) "+" else ""
-                                toastMsg = String.format("Пульт ПК: %s%.1f EV", sgn, ev)
-                            }
-                        }
-                        if (st.remAeLock == 0 || st.remAeLock == 1) {
-                            cameraStreamer.setAeLock(st.remAeLock == 1)
-                            if (toastMsg == null) {
-                                toastMsg = if (st.remAeLock == 1) "Пульт ПК: AE Lock" else "Пульт ПК: AE Авто"
-                            }
-                        }
-                        when (st.remAfMode) {
-                            1 -> {
-                                proState = proState.copy(focusLocked = false)
-                                cameraStreamer.resetAutoFocusAndExposure()
-                                if (st.remEvX10 in -30..30) {
-                                    cameraStreamer.setExposureCompensationEv(st.remEvX10 / 10f)
-                                }
-                                if (toastMsg == null) toastMsg = "Пульт ПК: Автофокус"
-                            }
-                            2 -> {
-                                proState = proState.copy(focusLocked = true)
-                                cameraStreamer.focusAndMeterAt(0.5f, 0.5f, lockAfter = true)
-                                if (toastMsg == null) toastMsg = "Пульт ПК: AF Lock"
-                            }
-                            3 -> {
-                                val fNorm = (st.remFocusPermil.coerceIn(0, 1000)) / 1000f
-                                proState = proState.copy(focusLocked = true, focusDist = fNorm)
-                                cameraStreamer.setManualFocusNormalized(fNorm)
-                                if (toastMsg == null) toastMsg = "Пульт ПК: Фокус ${(fNorm * 100).toInt()}%"
-                            }
-                        }
-                        if (toastMsg != null) postTouchToast(toastMsg)
-                    }
-                }
+                if (ctrlChanged || startOrRevEdge || stopEdge || structuralChanged || telemetryTickDue) {
+                    lastUiPublishMs = nowMs
+                    var startParallelMicArgs: QuadArgs? = null
+                    var stopParallelMic = false
 
-                if (st.running && (!prevRunning || st.sessionRev != lastHandledRev)) {
-                    lastHandledRev = st.sessionRev
-                    prevRunning = true
-                    ullcControlledByUi = true
-                    cameraStreamer.ullcLiveTxActive = true
-                    if (isAppResumed && !cameraStreamer.isCameraSessionOpen()) {
-                        cameraHealEpoch++
-                    }
-                    if (wifiLowLatLock == null && wm != null) {
-                        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                        } else {
-                            @Suppress("DEPRECATION")
-                            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    withContext(Dispatchers.Main) {
+                        if (ullcLiveState != st) {
+                            ullcLiveState = st
                         }
-                        wifiLowLatLock = runCatching {
-                            wm.createWifiLock(mode, "LanVidUllcProd").apply {
-                                setReferenceCounted(false)
-                                acquire()
-                            }
-                        }.getOrNull()
-                    }
-                    val targetRes = if (st.height <= 720) ResolutionPreset.HD_720 else ResolutionPreset.FHD_1080
-                    if (ui.statusMessage?.startsWith("Кадри не надсилаються") == true) {
-                        ui = ui.copy(statusMessage = null)
-                    }
-                    if (st.remoteControlled && st.rxIp.isNotBlank()) {
-                        val nextProf = UllcBitrateProfile.fromKbps(st.onAirKbps, st.autoTally)
-                        val remFps = st.fps.coerceIn(15, 60)
-                        ui = ui.copy(
-                            codec = VideoCodecOption.ULLC,
-                            ullcProfile = nextProf,
-                            resolution = targetRes,
-                            bitrateMbps = (st.onAirKbps / 1000.0).coerceIn(3.0, 80.0),
-                            destIp = st.rxIp,
-                            destPort = st.audioPort.takeIf { it > 0 } ?: 5006,
-                            destTallyPort = st.icPort.takeIf { it > 0 } ?: 5022,
-                            senderActive = true
-                        )
-                        proState = proState.copy(
-                            codec = "ULLC",
-                            ullcAutoTally = st.autoTally,
-                            resolution = if (targetRes == ResolutionPreset.HD_720) "720p" else "1080p",
-                            fps = remFps.toString(),
-                            bitrateMbps = (st.onAirKbps / 1000f).coerceIn(3f, 80f)
-                        )
-                        // Start parallel LVSP 48 kHz camera mic audio stream (video frames disabled on LvSenderHandle!)
-                        cameraStreamer.setStreamingEnabled(false)
-                        val hasMic = context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                        if (hasMic && ui.audioSource == AudioSourceOption.MIC && st.audioPort > 0) {
-                            withContext(Dispatchers.IO) {
-                                val aOk = LanVidNative.nativeStartSender(
-                                    st.rxIp, st.audioPort, st.width, st.height, remFps, 80, 0, false, VideoCodecOption.ULLC.id, 128
+
+                        if (st.camCtrlRev != lastHandledCamCtrlRev) {
+                            lastHandledCamCtrlRev = st.camCtrlRev
+                            // Studio PC Remote Camera Control (works even when operator Touch Lock is engaged!)
+                            if ((st.remCtrlFlags and 1) != 0) {
+                                val wasFront = (ui.source == CaptureSource.FRONT_CAM)
+                                val reopen = !wasFront && cameraStreamer.needsSessionReopenForZoom(1.0f)
+                                proState = proState.copy(
+                                    lens = "1x",
+                                    zoomRatio = 1.0f,
+                                    exposureEv = 0.0f,
+                                    shutterLocked = false,
+                                    isoLocked = false,
+                                    focusLocked = false
                                 )
-                                if (aOk) micStreamer.start(null)
+                                cameraStreamer.setZoomRatio(1.0f)
+                                cameraStreamer.resetAutoFocusAndExposure()
+                                if (wasFront) {
+                                    ui = ui.copy(source = CaptureSource.BACK_CAM)
+                                } else if (reopen) {
+                                    cameraHealEpoch++
+                                } else if (st.running) {
+                                    scope.launch(Dispatchers.IO) {
+                                        LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
+                                    }
+                                }
+                                postTouchToast("Пульт ПК: Скидання (1× Авто)")
+                            } else {
+                                var toastMsg: String? = null
+                                if (st.remLens in 0..3) {
+                                    when (st.remLens) {
+                                        3 -> {
+                                            val wasFront = (ui.source == CaptureSource.FRONT_CAM)
+                                            proState = proState.copy(lens = "Front", zoomRatio = 1.0f)
+                                            cameraStreamer.setZoomRatio(1.0f)
+                                            if (!wasFront) {
+                                                ui = ui.copy(source = CaptureSource.FRONT_CAM)
+                                            } else if (st.running) {
+                                                scope.launch(Dispatchers.IO) {
+                                                    LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
+                                                }
+                                            }
+                                            toastMsg = "Пульт ПК: Front"
+                                        }
+                                        else -> {
+                                            val (lbl, z) = when (st.remLens) {
+                                                1 -> "0.5x" to 0.5f
+                                                2 -> "5x" to 5.0f
+                                                else -> "1x" to 1.0f
+                                            }
+                                            val effZoom = if (st.remZoomX100 in 50..800) (st.remZoomX100 / 100f) else z
+                                            val wasFront = (ui.source == CaptureSource.FRONT_CAM)
+                                            val reopen = !wasFront && cameraStreamer.needsSessionReopenForZoom(effZoom)
+                                            proState = proState.copy(lens = lbl, zoomRatio = effZoom)
+                                            cameraStreamer.setZoomRatio(effZoom)
+                                            if (wasFront) {
+                                                ui = ui.copy(source = CaptureSource.BACK_CAM)
+                                            } else if (reopen) {
+                                                cameraHealEpoch++
+                                            } else if (st.running) {
+                                                scope.launch(Dispatchers.IO) {
+                                                    LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
+                                                }
+                                            }
+                                            toastMsg = "Пульт ПК: Лінза ${lbl.replace("x", "×")}"
+                                        }
+                                    }
+                                } else if (st.remZoomX100 in 50..800) {
+                                    val z = st.remZoomX100 / 100f
+                                    val reopen = (ui.source == CaptureSource.BACK_CAM) && cameraStreamer.needsSessionReopenForZoom(z)
+                                    proState = proState.copy(zoomRatio = z)
+                                    cameraStreamer.setZoomRatio(z)
+                                    if (reopen) cameraHealEpoch++
+                                    toastMsg = String.format("Пульт ПК: Зум %.1f×", z)
+                                }
+                                if (st.remEvX10 in -30..30) {
+                                    val ev = st.remEvX10 / 10f
+                                    proState = proState.copy(exposureEv = ev)
+                                    cameraStreamer.setExposureCompensationEv(ev)
+                                    if (toastMsg == null) {
+                                        val sgn = if (ev >= 0f) "+" else ""
+                                        toastMsg = String.format("Пульт ПК: %s%.1f EV", sgn, ev)
+                                    }
+                                }
+                                if (st.remAeLock == 0 || st.remAeLock == 1) {
+                                    cameraStreamer.setAeLock(st.remAeLock == 1)
+                                    if (toastMsg == null) {
+                                        toastMsg = if (st.remAeLock == 1) "Пульт ПК: AE Lock" else "Пульт ПК: AE Авто"
+                                    }
+                                }
+                                when (st.remAfMode) {
+                                    1 -> {
+                                        proState = proState.copy(focusLocked = false)
+                                        cameraStreamer.resetAutoFocusAndExposure()
+                                        if (st.remEvX10 in -30..30) {
+                                            cameraStreamer.setExposureCompensationEv(st.remEvX10 / 10f)
+                                        }
+                                        if (toastMsg == null) toastMsg = "Пульт ПК: Автофокус"
+                                    }
+                                    2 -> {
+                                        proState = proState.copy(focusLocked = true)
+                                        cameraStreamer.focusAndMeterAt(0.5f, 0.5f, lockAfter = true)
+                                        if (toastMsg == null) toastMsg = "Пульт ПК: AF Lock"
+                                    }
+                                    3 -> {
+                                        val fNorm = (st.remFocusPermil.coerceIn(0, 1000)) / 1000f
+                                        proState = proState.copy(focusLocked = true, focusDist = fNorm)
+                                        cameraStreamer.setManualFocusNormalized(fNorm)
+                                        if (toastMsg == null) toastMsg = "Пульт ПК: Фокус ${(fNorm * 100).toInt()}%"
+                                    }
+                                }
+                                if (toastMsg != null) postTouchToast(toastMsg)
+                            }
+                        }
+
+                        if (st.running && (!prevRunning || st.sessionRev != lastHandledRev)) {
+                            lastHandledRev = st.sessionRev
+                            prevRunning = true
+                            ullcControlledByUi = true
+                            cameraStreamer.ullcLiveTxActive = true
+                            if (isAppResumed && !cameraStreamer.isCameraSessionOpen()) {
+                                cameraHealEpoch++
+                            }
+                            if (wifiLowLatLock == null && wm != null) {
+                                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                                }
+                                wifiLowLatLock = runCatching {
+                                    wm.createWifiLock(mode, "LanVidUllcProd").apply {
+                                        setReferenceCounted(false)
+                                        acquire()
+                                    }
+                                }.getOrNull()
+                            }
+                            val targetRes = if (st.height <= 720) ResolutionPreset.HD_720 else ResolutionPreset.FHD_1080
+                            if (ui.statusMessage?.startsWith("Кадри не надсилаються") == true) {
+                                ui = ui.copy(statusMessage = null)
+                            }
+                            if (st.remoteControlled && st.rxIp.isNotBlank()) {
+                                val nextProf = UllcBitrateProfile.fromKbps(st.onAirKbps, st.autoTally)
+                                val remFps = st.fps.coerceIn(15, 60)
+                                ui = ui.copy(
+                                    codec = VideoCodecOption.ULLC,
+                                    ullcProfile = nextProf,
+                                    resolution = targetRes,
+                                    bitrateMbps = (st.onAirKbps / 1000.0).coerceIn(3.0, 80.0),
+                                    destIp = st.rxIp,
+                                    destPort = st.audioPort.takeIf { it > 0 } ?: 5006,
+                                    destTallyPort = st.icPort.takeIf { it > 0 } ?: 5022,
+                                    senderActive = true
+                                )
+                                proState = proState.copy(
+                                    codec = "ULLC",
+                                    ullcAutoTally = st.autoTally,
+                                    resolution = if (targetRes == ResolutionPreset.HD_720) "720p" else "1080p",
+                                    fps = remFps.toString(),
+                                    bitrateMbps = (st.onAirKbps / 1000f).coerceIn(3f, 80f)
+                                )
+                                cameraStreamer.setStreamingEnabled(false)
+                                val hasMic = context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                if (hasMic && ui.audioSource == AudioSourceOption.MIC && st.audioPort > 0) {
+                                    startParallelMicArgs = QuadArgs(st.rxIp, st.audioPort, st.width, st.height, remFps)
+                                }
+                            }
+                        } else if (!st.running && prevRunning) {
+                            prevRunning = false
+                            lastHandledRev = st.sessionRev
+                            cameraStreamer.ullcLiveTxActive = false
+                            ullcControlledByUi = false
+                            runCatching { if (wifiLowLatLock?.isHeld == true) wifiLowLatLock?.release() }
+                            wifiLowLatLock = null
+                            if (ui.codec == VideoCodecOption.ULLC && ui.senderActive) {
+                                ui = ui.copy(senderActive = false, statusMessage = "Потік ULLC завершено • Режим очікування")
+                                stopParallelMic = true
                             }
                         }
                     }
-                } else if (!st.running && prevRunning) {
-                    prevRunning = false
-                    lastHandledRev = st.sessionRev
-                    cameraStreamer.ullcLiveTxActive = false
-                    ullcControlledByUi = false
-                    runCatching { if (wifiLowLatLock?.isHeld == true) wifiLowLatLock?.release() }
-                    wifiLowLatLock = null
-                    if (ui.codec == VideoCodecOption.ULLC && ui.senderActive) {
-                        ui = ui.copy(senderActive = false, statusMessage = "Потік ULLC завершено • Режим очікування")
-                        withContext(Dispatchers.IO) {
-                            micStreamer.stop()
-                            LanVidNative.nativeStopSender()
-                        }
+
+                    startParallelMicArgs?.let { ma ->
+                        val aOk = LanVidNative.nativeStartSender(
+                            ma.ip, ma.port, ma.w, ma.h, ma.fps, 80, 0, false, VideoCodecOption.ULLC.id, 128
+                        )
+                        if (aOk) micStreamer.start(null)
+                    }
+                    if (stopParallelMic) {
+                        micStreamer.stop()
+                        LanVidNative.nativeStopSender()
                     }
                 }
-                delay(if (st.running) 120L else 250L)
+                delay(if (st.running) 120L else 300L)
             }
         }
         onDispose {
@@ -1331,7 +1488,9 @@ fun BroadcastScreen(
                     camOrientedW = oW
                     camOrientedH = oH
                     if (ullcLiveState.running) {
-                        LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
+                        scope.launch(Dispatchers.IO) {
+                            LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
+                        }
                     }
                     cameraSurfaceTexture?.setDefaultBufferSize(bW, bH)
                     cameraTextureView?.post {
@@ -1411,70 +1570,90 @@ fun BroadcastScreen(
         }
     }
 
-    // Battery level, charging state & real device temperature monitor
+    // Battery level, charging state & real device temperature monitor (offloaded to Dispatchers.IO)
     LaunchedEffect(Unit) {
-        while (true) {
-            battery = context.getSystemService(BatteryManager::class.java)
-                ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
-            val batIntent = runCatching {
-                context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            }.getOrNull()
-            val tenthsC = batIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 340) ?: 340
-            if (tenthsC > 0) batteryTempC = (tenthsC / 10).coerceIn(0, 100)
-            val batStatus = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-            val isCharging = batStatus == BatteryManager.BATTERY_STATUS_CHARGING ||
-                batStatus == BatteryManager.BATTERY_STATUS_FULL
-            if (battery in 0..100) {
-                LanVidNative.nativeUllcTxSetBatteryStatus(battery, isCharging)
+        while (isActive) {
+            val (nextBat, nextTemp) = withContext(Dispatchers.IO) {
+                val bat = context.getSystemService(BatteryManager::class.java)
+                    ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+                val batIntent = runCatching {
+                    context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                }.getOrNull()
+                val tenthsC = batIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 340) ?: 340
+                val tempC = if (tenthsC > 0) (tenthsC / 10).coerceIn(0, 100) else 34
+                val batStatus = batIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+                val isCharging = batStatus == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    batStatus == BatteryManager.BATTERY_STATUS_FULL
+                if (bat in 0..100) {
+                    LanVidNative.nativeUllcTxSetBatteryStatus(bat, isCharging)
+                }
+                bat to tempC
             }
+            if (battery != nextBat) battery = nextBat
+            if (batteryTempC != nextTemp) batteryTempC = nextTemp
             delay(10_000)
         }
     }
 
-    // 500 ms telemetry & traffic sparkline loop (discovery runs continuously in LanPeerDiscovery)
+    // 500 ms telemetry loop: completely dormant (0 JNI calls, 0 recompositions) while idle in Standby
     LaunchedEffect(Unit) {
         var liveStartMs = 0L
         var wasLive = false
         var noFramesWarned = false
-        while (true) {
+        while (isActive) {
             delay(500)
-            val (txS, rxS) = withContext(Dispatchers.IO) {
-                LanVidNative.senderStats() to LanVidNative.receiverStats()
-            }
-            txStats = txS
-            rxStats = rxS
             val liveNow = ui.isLive
+            if (!liveNow && !wasLive) continue
+
+            val modeSnap = ui.mode
+            val codecSnap = ui.codec
+            val ullcRunningSnap = ullcLiveState.running
+            val needSenderStats = liveNow && modeSnap == BroadcastMode.SENDER && (codecSnap != VideoCodecOption.ULLC || !ullcRunningSnap)
+            val needReceiverStats = liveNow && modeSnap == BroadcastMode.RECEIVER
+
+            val (txS, rxS) = if (needSenderStats || needReceiverStats) {
+                withContext(Dispatchers.IO) {
+                    val s = if (needSenderStats) LanVidNative.senderStats() else txStats
+                    val r = if (needReceiverStats) LanVidNative.receiverStats() else rxStats
+                    s to r
+                }
+            } else {
+                txStats to rxStats
+            }
+            if (needSenderStats && txStats != txS) txStats = txS
+            if (needReceiverStats && rxStats != rxS) rxStats = rxS
+
             if (liveNow && !wasLive) {
                 liveStartMs = System.currentTimeMillis()
                 traffic = TrafficState(live = true)
                 noFramesWarned = false
             } else if (!liveNow && wasLive) {
                 traffic = traffic.copy(live = false, instantMbps = 0.0)
+                wasLive = false
+                continue
             }
             wasLive = liveNow
-            // Watchdog: "live" but the encoder has produced nothing for 4 s -> tell the operator
-            // instead of showing a green ON AIR badge while nothing leaves the phone.
-            if (liveNow && ui.mode == BroadcastMode.SENDER && ui.senderActive && !noFramesWarned &&
-                ui.codec != VideoCodecOption.ULLC && !ullcLiveState.running &&
-                txS.running && txS.framesSent == 0L && System.currentTimeMillis() - liveStartMs > 4000L) {
+
+            if (liveNow && modeSnap == BroadcastMode.SENDER && ui.senderActive && !noFramesWarned &&
+                codecSnap != VideoCodecOption.ULLC && !ullcRunningSnap &&
+                txS.running && txS.framesSent == 0L && System.currentTimeMillis() - liveStartMs > 4000L
+            ) {
                 noFramesWarned = true
                 ui = ui.copy(statusMessage = "Кадри не надсилаються: енкодер не видає відео. Спробуйте інший кодек або роздільність")
             }
             if (liveNow) {
                 val instMbps = when {
-                    ui.mode == BroadcastMode.SENDER && ui.codec == VideoCodecOption.ULLC && ullcLiveState.running ->
+                    modeSnap == BroadcastMode.SENDER && codecSnap == VideoCodecOption.ULLC && ullcRunningSnap ->
                         ullcLiveState.instMbps
-                    ui.mode == BroadcastMode.SENDER -> txStats.mbps
-                    else -> rxStats.mbps
+                    modeSnap == BroadcastMode.SENDER -> txS.mbps
+                    else -> rxS.mbps
                 }
-                val hist = (traffic.historyMbps + instMbps.toFloat()).takeLast(30)
                 traffic = traffic.copy(
                     live = true,
                     elapsedSec = ((System.currentTimeMillis() - liveStartMs) / 1000L).coerceAtLeast(0L),
                     instantMbps = instMbps,
                     peakMbps = maxOf(traffic.peakMbps, instMbps),
-                    totalBytes = traffic.totalBytes + (instMbps * 1_000_000.0 / 8.0) * 0.5,
-                    historyMbps = hist
+                    totalBytes = traffic.totalBytes + (instMbps * 1_000_000.0 / 8.0) * 0.5
                 )
             }
         }
@@ -1845,114 +2024,159 @@ fun BroadcastScreen(
 
         // 1.5. Persistent Interactive Camera Viewfinder Touch Layer (active BOTH with HUD visible AND when HUD is hidden,
         //      and strictly disabled whenever Touch Lock or ANY settings/drawer/popover window is open!).
+        //      Unified single-node gesture state machine: 0 ms single-tap focus, double-tap auto reset,
+        //      450 ms hold AE/AF lock, 1-finger vertical EV / horizontal MF, and 2-finger pinch zoom.
+        val currentProRef by rememberUpdatedState(proState)
+        val currentUiRef by rememberUpdatedState(ui)
+        val currentUllcRunningRef by rememberUpdatedState(ullcLiveState.running)
         Box(
             Modifier
                 .fillMaxSize()
                 .pointerInput(viewfinderTouchEnabled) {
                     if (!viewfinderTouchEnabled) return@pointerInput
-                    detectTapGestures(
-                        onTap = { offset ->
-                            val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
-                            val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
-                            reticleNorm = Offset(nx, ny)
-                            proState = proState.copy(aeAfLocked = false, exposureEv = 0f, focusLocked = false)
-                            cameraStreamer.focusAndMeterAt(nx, ny, lockAfter = false)
-                            postTouchToast("Фокус і експозиція")
-                        },
-                        onDoubleTap = {
-                            reticleNorm = Offset(0.5f, 0.5f)
-                            proState = proState.copy(
-                                aeAfLocked = false,
-                                exposureEv = 0f,
-                                focusLocked = false,
-                                isoLocked = false,
-                                shutterLocked = false,
-                                wbLocked = false
-                            )
-                            cameraStreamer.resetAutoFocusAndExposure()
-                            cameraStreamer.applyManualControls(
-                                manualExposure = false,
-                                iso = proState.iso,
-                                shutterAngleDeg = proState.shutterAngleDeg,
-                                fps = proState.fps.toIntOrNull() ?: 60,
-                                manualWb = false,
-                                wbKelvin = proState.wbKelvin,
-                                manualFocus = false,
-                                focusNormalized = 0.5f
-                            )
-                            postTouchToast("AF / AE Авто · 0.0 EV")
-                        },
-                        onLongPress = { offset ->
-                            val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
-                            val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
-                            reticleNorm = Offset(nx, ny)
-                            proState = proState.copy(aeAfLocked = true)
-                            cameraStreamer.focusAndMeterAt(nx, ny, lockAfter = true)
-                            postTouchToast("AE / AF заблоковано")
-                        }
-                    )
-                }
-                .pointerInput(viewfinderTouchEnabled) {
-                    if (!viewfinderTouchEnabled) return@pointerInput
+                    val slop = viewConfiguration.touchSlop.coerceAtLeast(14f)
+                    val doubleTapDistPx = 56.dp.toPx()
+                    var lastTapUpMs = 0L
+                    var lastTapPos = Offset.Zero
+
                     awaitEachGesture {
-                        awaitFirstDown(requireUnconsumed = true)
-                        var axis = 0 // 0=none, 1=vertical EV, 2=horizontal MF
+                        val down = awaitFirstDown(requireUnconsumed = true)
+                        val downPos = down.position
+                        var gestureMode = 0 // 0=undecided tap, 1=vertical EV, 2=horizontal MF, 3=pinch, 4=long-pressed
                         var accumX = 0f
                         var accumY = 0f
-                        var startEv = proState.exposureEv
-                        var startFocus = proState.focusDist
-                        do {
-                            val event = awaitPointerEvent()
-                            if (event.changes.any { it.isConsumed }) break
-                            val pressed = event.changes.filter { it.pressed }
-                            if (pressed.size >= 2) {
-                                val zoomDelta = event.calculateZoom()
-                                if (abs(zoomDelta - 1f) > 0.005f) {
-                                    val minZ = if (ui.source == CaptureSource.BACK_CAM) minOf(0.5f, cameraStreamer.minZoomRatio) else 1.0f
-                                    val nextZ = (proState.zoomRatio * zoomDelta).coerceIn(minZ, cameraStreamer.maxZoomRatio)
-                                    val reopen = (ui.source == CaptureSource.BACK_CAM) && cameraStreamer.needsSessionReopenForZoom(nextZ)
-                                    proState = proState.copy(
-                                        zoomRatio = nextZ,
-                                        lens = when {
-                                            ui.source == CaptureSource.FRONT_CAM -> "Front"
-                                            nextZ < 0.85f -> "0.5x"
-                                            nextZ >= 4.2f -> "5x"
-                                            nextZ >= 1.85f -> "2x"
-                                            else -> "1x"
+                        var startEv = currentProRef.exposureEv
+                        var startFocus = currentProRef.focusDist
+                        var pinchedZoom: Float? = null
+
+                        val longPressJob = scope.launch {
+                            delay(450L)
+                            if (gestureMode == 0) {
+                                gestureMode = 4
+                                val nx = (downPos.x / size.width.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
+                                val ny = (downPos.y / size.height.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
+                                reticleNorm = Offset(nx, ny)
+                                proState = currentProRef.copy(aeAfLocked = true)
+                                cameraStreamer.focusAndMeterAt(nx, ny, lockAfter = true)
+                                postTouchToast("AE / AF заблоковано")
+                            }
+                        }
+
+                        try {
+                            do {
+                                val event = awaitPointerEvent()
+                                if (event.changes.any { it.isConsumed }) {
+                                    gestureMode = -1
+                                    break
+                                }
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.size >= 2) {
+                                    if (gestureMode == 0) longPressJob.cancel()
+                                    gestureMode = 3
+                                    val zoomDelta = event.calculateZoom()
+                                    if (abs(zoomDelta - 1f) > 0.004f) {
+                                        val isBack = (currentUiRef.source == CaptureSource.BACK_CAM)
+                                        val minZ = if (isBack) minOf(0.5f, cameraStreamer.minZoomRatio) else 1.0f
+                                        val nextZ = (currentProRef.zoomRatio * zoomDelta).coerceIn(minZ, cameraStreamer.maxZoomRatio)
+                                        pinchedZoom = nextZ
+                                        proState = currentProRef.copy(
+                                            zoomRatio = nextZ,
+                                            lens = when {
+                                                !isBack -> "Front"
+                                                nextZ < 0.85f -> "0.5x"
+                                                nextZ >= 4.2f -> "5x"
+                                                nextZ >= 1.85f -> "2x"
+                                                else -> "1x"
+                                            }
+                                        )
+                                        cameraStreamer.setZoomRatio(nextZ)
+                                        postTouchToast("Зум ${"%.1f".format(nextZ)}×")
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                } else if (pressed.size == 1 && gestureMode != 3 && gestureMode != 4) {
+                                    val ch = pressed.first()
+                                    val dx = ch.position.x - ch.previousPosition.x
+                                    val dy = ch.position.y - ch.previousPosition.y
+                                    accumX += dx
+                                    accumY += dy
+                                    if (gestureMode == 0 && (abs(accumX) > slop || abs(accumY) > slop)) {
+                                        longPressJob.cancel()
+                                        gestureMode = if (abs(accumY) >= abs(accumX)) 1 else 2
+                                        startEv = currentProRef.exposureEv
+                                        startFocus = currentProRef.focusDist
+                                    }
+                                    if (gestureMode == 1) {
+                                        val nextEv = (startEv - (accumY / (size.height.coerceAtLeast(300) * 0.45f)) * 3f).coerceIn(-3f, 3f)
+                                        if (abs(nextEv - currentProRef.exposureEv) >= 0.02f) {
+                                            proState = currentProRef.copy(exposureEv = nextEv, shutterLocked = false, isoLocked = false)
+                                            cameraStreamer.setExposureCompensationEv(nextEv)
+                                            postTouchToast("Експозиція %+.1f EV".format(nextEv))
                                         }
-                                    )
-                                    cameraStreamer.setZoomRatio(nextZ)
-                                    if (reopen) cameraHealEpoch++
-                                    postTouchToast("Зум ${"%.1f".format(nextZ)}×")
-                                    event.changes.forEach { it.consume() }
+                                        ch.consume()
+                                    } else if (gestureMode == 2) {
+                                        val nextF = (startFocus + accumX / (size.width.coerceAtLeast(300) * 0.65f)).coerceIn(0f, 1f)
+                                        if (abs(nextF - currentProRef.focusDist) >= 0.005f) {
+                                            proState = currentProRef.copy(focusDist = nextF, focusLocked = true)
+                                            cameraStreamer.setManualFocusNormalized(nextF)
+                                            postTouchToast("Фокус MF ${(nextF * 100).toInt()}%")
+                                        }
+                                        ch.consume()
+                                    }
                                 }
-                                axis = 0
-                            } else if (pressed.size == 1) {
-                                val ch = pressed.first()
-                                val dx = ch.position.x - ch.previousPosition.x
-                                val dy = ch.position.y - ch.previousPosition.y
-                                accumX += dx
-                                accumY += dy
-                                if (axis == 0 && (abs(accumX) > 20f || abs(accumY) > 20f)) {
-                                    axis = if (abs(accumY) >= abs(accumX)) 1 else 2
-                                    startEv = proState.exposureEv
-                                    startFocus = proState.focusDist
-                                }
-                                if (axis == 1) {
-                                    val nextEv = (startEv - (accumY / (size.height.coerceAtLeast(300) * 0.45f)) * 3f).coerceIn(-3f, 3f)
-                                    proState = proState.copy(exposureEv = nextEv, shutterLocked = false, isoLocked = false)
-                                    cameraStreamer.setExposureCompensationEv(nextEv)
-                                    postTouchToast("Експозиція %+.1f EV".format(nextEv))
-                                    ch.consume()
-                                } else if (axis == 2) {
-                                    val nextF = (startFocus + accumX / (size.width.coerceAtLeast(300) * 0.65f)).coerceIn(0f, 1f)
-                                    proState = proState.copy(focusDist = nextF, focusLocked = true)
-                                    cameraStreamer.setManualFocusNormalized(nextF)
-                                    postTouchToast("Фокус MF ${(nextF * 100).toInt()}%")
-                                    ch.consume()
+                            } while (event.changes.any { it.pressed })
+                        } finally {
+                            longPressJob.cancel()
+                        }
+
+                        val finalZ = pinchedZoom
+                        if (gestureMode == 3 && finalZ != null) {
+                            val isBack = (currentUiRef.source == CaptureSource.BACK_CAM)
+                            if (isBack && cameraStreamer.needsSessionReopenForZoom(finalZ)) {
+                                cameraHealEpoch++
+                            } else if (isBack && currentUllcRunningRef) {
+                                scope.launch(Dispatchers.IO) {
+                                    LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
                                 }
                             }
-                        } while (event.changes.any { it.pressed })
+                        } else if (gestureMode == 0) {
+                            val nowMs = android.os.SystemClock.uptimeMillis()
+                            val isDouble = (nowMs - lastTapUpMs <= 280L) &&
+                                ((downPos - lastTapPos).getDistance() <= doubleTapDistPx)
+                            if (isDouble) {
+                                lastTapUpMs = 0L
+                                reticleNorm = Offset(0.5f, 0.5f)
+                                val cur = currentProRef
+                                proState = cur.copy(
+                                    aeAfLocked = false,
+                                    exposureEv = 0f,
+                                    focusLocked = false,
+                                    isoLocked = false,
+                                    shutterLocked = false,
+                                    wbLocked = false
+                                )
+                                cameraStreamer.resetAutoFocusAndExposure()
+                                cameraStreamer.applyManualControls(
+                                    manualExposure = false,
+                                    iso = cur.iso,
+                                    shutterAngleDeg = cur.shutterAngleDeg,
+                                    fps = cur.fps.toIntOrNull() ?: 60,
+                                    manualWb = false,
+                                    wbKelvin = cur.wbKelvin,
+                                    manualFocus = false,
+                                    focusNormalized = 0.5f
+                                )
+                                postTouchToast("AF / AE Авто · 0.0 EV")
+                            } else {
+                                lastTapUpMs = nowMs
+                                lastTapPos = downPos
+                                val nx = (downPos.x / size.width.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
+                                val ny = (downPos.y / size.height.coerceAtLeast(1)).coerceIn(0.05f, 0.95f)
+                                reticleNorm = Offset(nx, ny)
+                                proState = currentProRef.copy(aeAfLocked = false, exposureEv = 0f, focusLocked = false)
+                                cameraStreamer.focusAndMeterAt(nx, ny, lockAfter = false)
+                                postTouchToast("Фокус і експозиція")
+                            }
+                        }
                     }
                 }
         ) {
@@ -2093,20 +2317,25 @@ fun BroadcastScreen(
                             .padding(horizontal = 12.dp, vertical = 5.dp)
                     )
                 }
-                Box(
-                    Modifier
+                Surface(
+                    onClick = { hudHidden = false },
+                    color = Color.Black.copy(alpha = 0.62f),
+                    shape = CircleShape,
+                    border = BorderStroke(0.85.dp, Color.White.copy(alpha = 0.28f)),
+                    modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .absorbHudTouches()
-                        .background(Color.Black.copy(alpha = 0.55f), CircleShape)
-                        .border(0.75.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                        .clickableNoRipple { hudHidden = false }
-                        .padding(horizontal = 14.dp, vertical = 9.dp)
+                        .heightIn(min = 40.dp)
                 ) {
-                    Text(
-                        "◉ HUD",
-                        style = Bm.mono(12.sp, FontWeight.SemiBold),
-                        color = Color.White.copy(alpha = 0.88f)
-                    )
+                    Box(
+                        Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "◉ HUD",
+                            style = Bm.mono(12.sp, FontWeight.SemiBold),
+                            color = Color.White.copy(alpha = 0.92f)
+                        )
+                    }
                 }
             }
         } else {
@@ -2298,14 +2527,16 @@ fun BroadcastScreen(
                         }
                     }
 
-                    // Dismissible status / error banner
+                    // Dismissible status / error banner (positioned strictly above Quick Zoom Strip, zero overlap)
                     ui.statusMessage?.let { msg ->
-                        Box(
-                            Modifier
+                        Surface(
+                            onClick = { ui = ui.copy(statusMessage = null) },
+                            color = Studio.hudSurface,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(0.75.dp, Studio.borderStrong),
+                            modifier = Modifier
                                 .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 44.dp),
-                            contentAlignment = Alignment.Center
+                                .padding(start = 12.dp, end = 12.dp, bottom = 52.dp)
                         ) {
                             Text(
                                 "$msg   ✕",
@@ -2313,11 +2544,7 @@ fun BroadcastScreen(
                                 color = Studio.text,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .background(Studio.hudSurface, RoundedCornerShape(12.dp))
-                                    .border(0.75.dp, Studio.borderStrong, RoundedCornerShape(12.dp))
-                                    .clickableNoRipple { ui = ui.copy(statusMessage = null) }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                             )
                         }
                     }
@@ -2328,73 +2555,91 @@ fun BroadcastScreen(
                             Modifier
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                                .absorbHudTouches(),
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            StudioPill(proState.stabilizationLevel.shortBadge, proState.stabilizationLevel != StabilizationLevel.OFF) {
-                                val entries = StabilizationLevel.entries
-                                val next = entries[(entries.indexOf(proState.stabilizationLevel) + 1) % entries.size]
-                                proState = proState.copy(stabilizationLevel = next)
-                                cameraStreamer.setStabilization(next) { applied ->
-                                    proState = proState.copy(activeStabilization = applied)
+                            Box(Modifier.absorbHudTouches()) {
+                                StudioPill(proState.stabilizationLevel.shortBadge, proState.stabilizationLevel != StabilizationLevel.OFF) {
+                                    val entries = StabilizationLevel.entries
+                                    val next = entries[(entries.indexOf(proState.stabilizationLevel) + 1) % entries.size]
+                                    proState = proState.copy(stabilizationLevel = next)
+                                    cameraStreamer.setStabilization(next) { applied ->
+                                        proState = proState.copy(activeStabilization = applied)
+                                    }
+                                    postTouchToast("Стабілізація: ${next.title}")
                                 }
-                                postTouchToast("Стабілізація: ${next.title}")
                             }
 
                             Row(
                                 Modifier
+                                    .absorbHudTouches()
                                     .background(Studio.hudBar, RoundedCornerShape(999.dp))
                                     .border(0.75.dp, Studio.borderStrong, RoundedCornerShape(999.dp))
-                                    .padding(horizontal = 6.dp, vertical = 3.dp),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    .padding(horizontal = 5.dp, vertical = 3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 listOf("0.5×" to 0.5f, "1×" to 1.0f, "5×" to 5.0f).forEach { (lbl, z) ->
                                     val active = ui.source == CaptureSource.BACK_CAM && abs(proState.zoomRatio - z) < 0.22f
-                                    Text(
-                                        lbl,
-                                        style = Bm.mono(11.sp, if (active) FontWeight.Bold else FontWeight.Medium),
-                                        color = if (active) Studio.accent else Studio.text2,
-                                        modifier = Modifier
-                                            .background(if (active) Studio.accentSoft else Color.Transparent, RoundedCornerShape(999.dp))
-                                            .clickableNoRipple {
-                                                val wasFront = (ui.source == CaptureSource.FRONT_CAM)
-                                                val reopen = !wasFront && cameraStreamer.needsSessionReopenForZoom(z)
-                                                proState = proState.copy(lens = lbl.replace("×", "x"), zoomRatio = z)
-                                                cameraStreamer.setZoomRatio(z)
-                                                if (wasFront) {
-                                                    ui = ui.copy(source = CaptureSource.BACK_CAM)
-                                                } else if (reopen) {
-                                                    cameraHealEpoch++
-                                                } else if (ullcLiveState.running) {
-                                                    scope.launch(Dispatchers.IO) {
-                                                        LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
-                                                    }
+                                    Surface(
+                                        onClick = {
+                                            val wasFront = (ui.source == CaptureSource.FRONT_CAM)
+                                            val reopen = !wasFront && cameraStreamer.needsSessionReopenForZoom(z)
+                                            proState = proState.copy(lens = lbl.replace("×", "x"), zoomRatio = z)
+                                            cameraStreamer.setZoomRatio(z)
+                                            if (wasFront) {
+                                                ui = ui.copy(source = CaptureSource.BACK_CAM)
+                                            } else if (reopen) {
+                                                cameraHealEpoch++
+                                            } else if (ullcLiveState.running) {
+                                                scope.launch(Dispatchers.IO) {
+                                                    LanVidNative.nativeUllcTxBumpEpoch(cameraStreamer.currentFxPx, cameraStreamer.currentFyPx)
                                                 }
-                                                postTouchToast("Лінза $lbl")
                                             }
-                                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                                    )
+                                            postTouchToast("Лінза $lbl")
+                                        },
+                                        color = if (active) Studio.accentSoft else Color.Transparent,
+                                        shape = RoundedCornerShape(999.dp),
+                                        modifier = Modifier.heightIn(min = 32.dp)
+                                    ) {
+                                        Box(
+                                            Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                lbl,
+                                                style = Bm.mono(11.sp, if (active) FontWeight.Bold else FontWeight.Medium),
+                                                color = if (active) Studio.accent else Studio.text2
+                                            )
+                                        }
+                                    }
                                 }
                                 val frontActive = (ui.source == CaptureSource.FRONT_CAM)
-                                Text(
-                                    "Front",
-                                    style = Bm.mono(11.sp, if (frontActive) FontWeight.Bold else FontWeight.Medium),
-                                    color = if (frontActive) Studio.accent else Studio.text2,
-                                    modifier = Modifier
-                                        .background(if (frontActive) Studio.accentSoft else Color.Transparent, RoundedCornerShape(999.dp))
-                                        .clickableNoRipple {
-                                            proState = proState.copy(lens = "Front", zoomRatio = 1.0f)
-                                            cameraStreamer.setZoomRatio(1.0f)
-                                            if (!frontActive) {
-                                                ui = ui.copy(source = CaptureSource.FRONT_CAM)
-                                            }
-                                            postTouchToast("Фронтальна камера")
+                                Surface(
+                                    onClick = {
+                                        proState = proState.copy(lens = "Front", zoomRatio = 1.0f)
+                                        cameraStreamer.setZoomRatio(1.0f)
+                                        if (!frontActive) {
+                                            ui = ui.copy(source = CaptureSource.FRONT_CAM)
                                         }
-                                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
+                                        postTouchToast("Фронтальна камера")
+                                    },
+                                    color = if (frontActive) Studio.accentSoft else Color.Transparent,
+                                    shape = RoundedCornerShape(999.dp),
+                                    modifier = Modifier.heightIn(min = 32.dp)
+                                ) {
+                                    Box(
+                                        Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            "Front",
+                                            style = Bm.mono(11.sp, if (frontActive) FontWeight.Bold else FontWeight.Medium),
+                                            color = if (frontActive) Studio.accent else Studio.text2
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -2489,10 +2734,11 @@ fun BroadcastScreen(
                                 cameraStreamer.setExposureCompensationEv(ev)
                             },
                             onZoomRatioChange = { z ->
-                                val wasFront = (ui.source == CaptureSource.FRONT_CAM)
-                                val reopen = !wasFront && cameraStreamer.needsSessionReopenForZoom(z)
                                 cameraStreamer.setZoomRatio(z)
-                                if (!wasFront && reopen) {
+                            },
+                            onZoomChangeFinished = { z ->
+                                val wasFront = (ui.source == CaptureSource.FRONT_CAM)
+                                if (!wasFront && cameraStreamer.needsSessionReopenForZoom(z)) {
                                     cameraHealEpoch++
                                 } else if (!wasFront && ullcLiveState.running) {
                                     scope.launch(Dispatchers.IO) {
@@ -2814,11 +3060,13 @@ fun BroadcastScreen(
                             },
                             onVolumeChange = { v ->
                                 ui = ui.copy(volume = v)
-                                LanVidNative.nativeSetVolume(v)
+                                scope.launch(Dispatchers.IO) { LanVidNative.nativeSetVolume(v) }
                             },
                             onAudioLatencyChange = { ms ->
                                 ui = ui.copy(audioLatencyMs = ms)
-                                if (ui.receiverActive) LanVidNative.nativeSetAudioLatencyMs(ms)
+                                if (ui.receiverActive) {
+                                    scope.launch(Dispatchers.IO) { LanVidNative.nativeSetAudioLatencyMs(ms) }
+                                }
                             },
                             ullcLabSlot = { UllcLabMonitorSection(cameraStreamer) },
                             modifier = Modifier
@@ -3018,39 +3266,63 @@ private fun TopHudBar(
             maxLines = 1,
             softWrap = false
         )
-        Text(
-            "🔒",
-            style = Bm.sans(10.5.sp, FontWeight.Medium),
-            color = Studio.text2,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier
-                .background(Studio.surface2, RoundedCornerShape(7.dp))
-                .clickableNoRipple(onTouchLock)
-                .padding(horizontal = 7.dp, vertical = 4.dp)
-        )
-        Text(
-            "HUD",
-            style = Bm.sans(10.5.sp, FontWeight.Medium),
-            color = Studio.text2,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier
-                .background(Studio.surface2, RoundedCornerShape(7.dp))
-                .clickableNoRipple(onHideHud)
-                .padding(horizontal = 7.dp, vertical = 4.dp)
-        )
-        Text(
-            if (ui.mode == BroadcastMode.SENDER) "RX" else "TX",
-            style = Bm.mono(10.sp, FontWeight.Bold),
-            color = Studio.accent,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier
-                .background(Studio.accentSoft, RoundedCornerShape(7.dp))
-                .clickableNoRipple(onSwitchMode)
-                .padding(horizontal = 7.dp, vertical = 4.dp)
-        )
+        Surface(
+            onClick = onTouchLock,
+            color = Studio.surface2,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.heightIn(min = 34.dp)
+        ) {
+            Box(
+                Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "🔒",
+                    style = Bm.sans(11.sp, FontWeight.Medium),
+                    color = Studio.text2,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+        Surface(
+            onClick = onHideHud,
+            color = Studio.surface2,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.heightIn(min = 34.dp)
+        ) {
+            Box(
+                Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "HUD",
+                    style = Bm.sans(10.5.sp, FontWeight.SemiBold),
+                    color = Studio.text2,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+        Surface(
+            onClick = onSwitchMode,
+            color = Studio.accentSoft,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.heightIn(min = 34.dp)
+        ) {
+            Box(
+                Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    if (ui.mode == BroadcastMode.SENDER) "RX" else "TX",
+                    style = Bm.mono(10.5.sp, FontWeight.Bold),
+                    color = Studio.accent,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
     }
 }
 
