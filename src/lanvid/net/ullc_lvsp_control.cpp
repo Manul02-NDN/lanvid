@@ -1071,14 +1071,21 @@ UllcCamServer::~UllcCamServer() {
         close_sock(from_raw(listen_sock_));
         listen_sock_ = -1;
     }
+    if (accept_thread_.joinable()) accept_thread_.join();
     {
-        std::lock_guard<std::mutex> lk(clients_mu_);
+        std::unique_lock<std::mutex> lk(clients_mu_);
         for (intptr_t cs : active_clients_) {
-            close_sock(from_raw(cs));
+            const SockT s = from_raw(cs);
+#if defined(_WIN32)
+            (void)::shutdown(s, SD_BOTH);
+#else
+            (void)::shutdown(s, SHUT_RDWR);
+#endif
+            close_sock(s);
         }
         active_clients_.clear();
+        clients_cv_.wait(lk, [this]() { return active_client_handlers_ == 0; });
     }
-    if (accept_thread_.joinable()) accept_thread_.join();
 }
 
 void UllcCamServer::set_callbacks(LV_UllcOnStartCallback on_start,
@@ -1151,6 +1158,7 @@ void UllcCamServer::tcp_accept_loop() {
         {
             std::lock_guard<std::mutex> lk(clients_mu_);
             active_clients_.push_back(raw_cs);
+            ++active_client_handlers_;
         }
         std::thread(&UllcCamServer::handle_client_socket, this, raw_cs).detach();
     }
@@ -1253,11 +1261,17 @@ void UllcCamServer::handle_client_socket(intptr_t raw_sock) {
         }
     }
 
-    std::lock_guard<std::mutex> lk(clients_mu_);
-    auto it = std::find(active_clients_.begin(), active_clients_.end(), raw_sock);
-    if (it != active_clients_.end()) {
-        close_sock(s);
-        active_clients_.erase(it);
+    {
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        auto it = std::find(active_clients_.begin(), active_clients_.end(), raw_sock);
+        if (it != active_clients_.end()) {
+            close_sock(s);
+            active_clients_.erase(it);
+        }
+        if (--active_client_handlers_ <= 0) {
+            active_client_handlers_ = 0;
+            clients_cv_.notify_all();
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <mutex>
@@ -65,7 +66,9 @@ private:
     bool                    has_epoch_   = false;
 
     std::mutex              clients_mu_;
+    std::condition_variable clients_cv_;
     std::vector<intptr_t>   active_clients_;
+    int                     active_client_handlers_ = 0;
 };
 
 class UllcPcClient {
