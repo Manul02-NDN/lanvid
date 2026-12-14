@@ -14,6 +14,7 @@ struct CameraLayerPreview: UIViewRepresentable {
     var connectionPosition: AVCaptureDevice.Position? = nil
     var gestureCallbacks: ViewfinderGestureCallbacks? = nil
     var interactionEnabled: Bool = true
+    var onPreviewAttached: (() -> Void)? = nil
     var onOrientationChanged: (() -> Void)? = nil
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
@@ -231,6 +232,9 @@ struct CameraLayerPreview: UIViewRepresentable {
         }
         coordinator.boundSession = session
         coordinator.boundPosition = connectionPosition
+        if let cb = onPreviewAttached {
+            DispatchQueue.main.async { cb() }
+        }
     }
 
     final class PreviewContainerView: UIView {
@@ -441,7 +445,12 @@ struct ViewfinderStageView: View {
                     pipDualHardware(mc)
                         .allowsHitTesting(interactionEnabled)
                 } else {
-                    CameraLayerPreview(session: engine.singleSession, gestureCallbacks: callbacks, interactionEnabled: interactionEnabled) {
+                    CameraLayerPreview(
+                        session: engine.singleSession,
+                        gestureCallbacks: callbacks,
+                        interactionEnabled: interactionEnabled,
+                        onPreviewAttached: { engine.syncPreviewLayerStabilization() }
+                    ) {
                         engine.syncCaptureConnectionOrientation()
                     }
                 }
@@ -613,21 +622,21 @@ struct ViewfinderStageView: View {
     private func splitDualHardware(_ mc: AVCaptureMultiCamSession) -> some View {
         if isLandscape {
             HStack(spacing: 2) {
-                CameraLayerPreview(session: mc, connectionPosition: .back, gestureCallbacks: callbacks)
-                CameraLayerPreview(session: mc, connectionPosition: .front)
+                CameraLayerPreview(session: mc, connectionPosition: .back, gestureCallbacks: callbacks, onPreviewAttached: { engine.syncPreviewLayerStabilization() })
+                CameraLayerPreview(session: mc, connectionPosition: .front, onPreviewAttached: { engine.syncPreviewLayerStabilization() })
             }
         } else {
             VStack(spacing: 2) {
-                CameraLayerPreview(session: mc, connectionPosition: .back, gestureCallbacks: callbacks)
-                CameraLayerPreview(session: mc, connectionPosition: .front)
+                CameraLayerPreview(session: mc, connectionPosition: .back, gestureCallbacks: callbacks, onPreviewAttached: { engine.syncPreviewLayerStabilization() })
+                CameraLayerPreview(session: mc, connectionPosition: .front, onPreviewAttached: { engine.syncPreviewLayerStabilization() })
             }
         }
     }
 
     private func pipDualHardware(_ mc: AVCaptureMultiCamSession) -> some View {
         ZStack(alignment: .topTrailing) {
-            CameraLayerPreview(session: mc, connectionPosition: .back, gestureCallbacks: callbacks)
-            CameraLayerPreview(session: mc, connectionPosition: .front)
+            CameraLayerPreview(session: mc, connectionPosition: .back, gestureCallbacks: callbacks, onPreviewAttached: { engine.syncPreviewLayerStabilization() })
+            CameraLayerPreview(session: mc, connectionPosition: .front, onPreviewAttached: { engine.syncPreviewLayerStabilization() })
                 .frame(width: 118, height: 158)
                 .clipShape(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).stroke(s.borderStrong, lineWidth: 1.5))

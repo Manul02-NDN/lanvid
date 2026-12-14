@@ -683,7 +683,7 @@ final class CameraEngine: NSObject, ObservableObject {
 
     // MARK: - Multi-Level Image Stabilization
     @Published var stabilizationLevel: StabilizationLevel {
-        didSet { UserDefaults.standard.set(stabilizationLevel.rawValue, forKey: "cam_stabilization_level_v3") }
+        didSet { UserDefaults.standard.set(stabilizationLevel.rawValue, forKey: "cam_stabilization_level_v4") }
     }
     @Published var activeHardwareStabilization: StabilizationLevel = .off
     @Published var supportedStabilizationLevels: [StabilizationLevel] = StabilizationLevel.allCases
@@ -729,9 +729,6 @@ final class CameraEngine: NSObject, ObservableObject {
         didSet {
             guard oldValue != codec else { return }
             if codec == .ullc {
-                // ULLC forces software EIS off (hardware OIS only): keep the UI honest instead of showing a stale EIS level.
-                stabilizationLevel = .off
-                activeHardwareStabilization = .off
                 if duoMode.isMultiCam {
                     duoMode = .singleHUD
                     showTouchToast(tr("ULLC працює в режимі однієї камери", "ULLC uses Single Camera mode"), icon: "bolt.fill")
@@ -992,8 +989,9 @@ final class CameraEngine: NSObject, ObservableObject {
         let savedDelay = ud.integer(forKey: "cam_playout_delay_ms")
         self.syncedDelayMs = (savedDelay >= 5 && savedDelay <= 500) ? savedDelay : 33
         self.syncedFixedDelay = ud.object(forKey: "cam_playout_fixed") != nil ? ud.bool(forKey: "cam_playout_fixed") : true
-        // Default to hardware OIS only (.off = 0 ms lookahead) using fresh v3 key so stale "ultra" (~2 s EIS) resets cleanly!
-        let savedStab = StabilizationLevel(rawValue: ud.string(forKey: "cam_stabilization_level_v3") ?? "") ?? .off
+        // Default to live-safe low-latency EIS (.standard = ~20-30 ms previewOptimized/lowLatency + OIS)
+        // using v4 key so previous ULLC sessions that overwrote v3 to "off" migrate cleanly!
+        let savedStab = StabilizationLevel(rawValue: ud.string(forKey: "cam_stabilization_level_v4") ?? "") ?? .standard
         self.stabilizationLevel = savedStab
         self.activeHardwareStabilization = savedStab
 
@@ -1476,12 +1474,6 @@ final class CameraEngine: NSObject, ObservableObject {
     // MARK: - Multi-Level Image Stabilization (runs asynchronously on sessionQueue)
 
     func setStabilizationLevel(_ level: StabilizationLevel) {
-        if codec == .ullc && level != .off {
-            stabilizationLevel = .off
-            activeHardwareStabilization = .off
-            showTouchToast(tr("ULLC v12.2: програмний буфер EIS вимкнено (OIS активний, 0 мс)", "ULLC v12.2: EIS lookahead forced OFF (OIS active, 0 ms)"), icon: "bolt.shield.fill")
-            return
-        }
         stabilizationLevel = level
         selectionFeedback.selectionChanged()
         if isDemoMode {
@@ -1491,6 +1483,23 @@ final class CameraEngine: NSObject, ObservableObject {
         }
         applyStabilizationToActiveSessions(level)
         showTouchToast(tr("Стабілізація: ", "Stabilization: ") + level.title, icon: level.systemIcon)
+    }
+
+    /// Synchronizes AVCaptureVideoPreviewLayer connection stabilization on sessionQueue right after UIView attachment.
+    func syncPreviewLayerStabilization() {
+        let level = stabilizationLevel
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            let fmt = self.primaryDevice?.activeFormat
+            for conn in self.singleSession.connections where conn.videoPreviewLayer != nil {
+                Self.applyPreviewConnectionStabilization(conn, level: level, format: fmt)
+            }
+            if let mc = self.multiCamSession {
+                for conn in mc.connections where conn.videoPreviewLayer != nil {
+                    Self.applyPreviewConnectionStabilization(conn, level: level, format: fmt)
+                }
+            }
+        }
     }
 
     func cycleStabilizationLevel() {
@@ -1589,11 +1598,84 @@ final class CameraEngine: NSObject, ObservableObject {
         return result
     }
 
+    private nonisolated static func applyOutputConnectionStabilization(
+        _ conn: AVCaptureConnection,
+        mode: AVCaptureVideoStabilizationMode,
+        wantIntrinsicMatrixWhenOff: Bool
+    ) {
+        // AVFoundation forbids cameraIntrinsicMatrixDeliveryEnabled == true when video stabilization warps frames:
+        // disable intrinsic matrix delivery BEFORE enabling EIS, and only enable it when mode == .off.
+        if mode != .off && conn.isCameraIntrinsicMatrixDeliveryEnabled {
+            conn.isCameraIntrinsicMatrixDeliveryEnabled = false
+        }
+        if conn.isVideoStabilizationSupported && conn.preferredVideoStabilizationMode != mode {
+            conn.preferredVideoStabilizationMode = mode
+        }
+        let wantIntr = (mode == .off) && wantIntrinsicMatrixWhenOff
+        if conn.isCameraIntrinsicMatrixDeliverySupported && conn.isCameraIntrinsicMatrixDeliveryEnabled != wantIntr {
+            conn.isCameraIntrinsicMatrixDeliveryEnabled = wantIntr
+        }
+    }
+
+    private nonisolated static func applyPreviewConnectionStabilization(
+        _ conn: AVCaptureConnection,
+        level: StabilizationLevel,
+        format: AVCaptureDevice.Format?
+    ) {
+        guard conn.isVideoStabilizationSupported else { return }
+        let desired: AVCaptureVideoStabilizationMode
+        if level == .off {
+            desired = .off
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *), level == .standard,
+               let fmt = format, fmt.isVideoStabilizationModeSupported(.lowLatency) {
+                desired = .lowLatency
+            } else if #available(iOS 17.0, *),
+                      let fmt = format, fmt.isVideoStabilizationModeSupported(.previewOptimized) {
+                desired = (level == .standard) ? .previewOptimized : .auto
+            } else {
+                desired = .auto
+            }
+            #else
+            if #available(iOS 17.0, *),
+               let fmt = format, fmt.isVideoStabilizationModeSupported(.previewOptimized) {
+                desired = (level == .standard) ? .previewOptimized : .auto
+            } else {
+                desired = .auto
+            }
+            #endif
+        }
+        if conn.preferredVideoStabilizationMode != desired {
+            conn.preferredVideoStabilizationMode = desired
+        }
+    }
+
     private func applyStabilizationToActiveSessions(_ level: StabilizationLevel) {
+        let fallbackRes: CineResolution = (codec == .ullc && resolution == .uhd4k) ? .fhd1080 : resolution
+        let fallbackFps: Int = max(15, min(60, fps))
         sessionQueue.async { [weak self] in
             guard let self else { return }
             let dev = self.primaryDevice
-            let resolved = Self.resolveAVStabilizationMode(for: level, format: dev?.activeFormat)
+            let effRes = self.configuredResolution ?? fallbackRes
+            let effFps = self.configuredFps > 0 ? self.configuredFps : fallbackFps
+            var resolved = Self.resolveAVStabilizationMode(for: level, format: dev?.activeFormat)
+            var upgradedFormat: (format: AVCaptureDevice.Format, effectiveFps: Int)?
+            if level != .off, let cam = dev, (resolved.mode == .off || resolved.resolvedLevel != level) {
+                if let better = Self.selectOptimalFormat(
+                    for: cam,
+                    targetRes: effRes,
+                    targetFps: effFps,
+                    targetStab: level,
+                    preferFullRange420f: self.configuredUllcMode
+                ) {
+                    let candRes = Self.resolveAVStabilizationMode(for: level, format: better.format)
+                    if candRes.mode != .off && better.format != cam.activeFormat {
+                        upgradedFormat = better
+                        resolved = candRes
+                    }
+                }
+            }
             var appliedLevel = resolved.resolvedLevel
 
             // If leaving a heavy temporal lookahead EIS mode (0.5–2.0 s buffer), briefly cycle the
@@ -1611,10 +1693,24 @@ final class CameraEngine: NSObject, ObservableObject {
                 self.singleSession.stopRunning()
             }
             self.singleSession.beginConfiguration()
-            for out in self.singleSession.outputs {
-                if let conn = out.connection(with: .video), conn.isVideoStabilizationSupported {
-                    conn.preferredVideoStabilizationMode = resolved.mode
+            if let cam = dev, let up = upgradedFormat {
+                if self.singleSession.sessionPreset != .inputPriority {
+                    self.singleSession.sessionPreset = .inputPriority
                 }
+                let preservedZoom = max(cam.minAvailableVideoZoomFactor, min(up.format.videoMaxZoomFactor, cam.videoZoomFactor))
+                Self.applyFormatAndFrameRate(to: cam, format: up.format, targetFps: up.effectiveFps, hwZoom: preservedZoom)
+            }
+            for out in self.singleSession.outputs {
+                if let conn = out.connection(with: .video) {
+                    Self.applyOutputConnectionStabilization(
+                        conn,
+                        mode: resolved.mode,
+                        wantIntrinsicMatrixWhenOff: self.configuredUllcMode
+                    )
+                }
+            }
+            for conn in self.singleSession.connections where conn.videoPreviewLayer != nil {
+                Self.applyPreviewConnectionStabilization(conn, level: level, format: dev?.activeFormat)
             }
             self.singleSession.commitConfiguration()
             if leavingHeavySingle && wasRunningSingle {
@@ -1622,7 +1718,10 @@ final class CameraEngine: NSObject, ObservableObject {
             }
             for out in self.singleSession.outputs {
                 if let conn = out.connection(with: .video), conn.isVideoStabilizationSupported {
-                    appliedLevel = Self.level(from: conn.activeVideoStabilizationMode, fallback: resolved.resolvedLevel)
+                    let act = conn.activeVideoStabilizationMode
+                    appliedLevel = (act != .off || resolved.mode == .off)
+                        ? Self.level(from: act, fallback: resolved.resolvedLevel)
+                        : resolved.resolvedLevel
                 }
             }
 
@@ -1639,15 +1738,21 @@ final class CameraEngine: NSObject, ObservableObject {
                 if leavingHeavyMulti && wasRunningMulti { mc.stopRunning() }
                 mc.beginConfiguration()
                 for out in mc.outputs {
-                    if let conn = out.connection(with: .video), conn.isVideoStabilizationSupported {
-                        conn.preferredVideoStabilizationMode = resolved.mode
+                    if let conn = out.connection(with: .video) {
+                        Self.applyOutputConnectionStabilization(conn, mode: resolved.mode, wantIntrinsicMatrixWhenOff: false)
                     }
+                }
+                for conn in mc.connections where conn.videoPreviewLayer != nil {
+                    Self.applyPreviewConnectionStabilization(conn, level: level, format: dev?.activeFormat)
                 }
                 mc.commitConfiguration()
                 if leavingHeavyMulti && wasRunningMulti { mc.startRunning() }
                 for out in mc.outputs {
                     if let conn = out.connection(with: .video), conn.isVideoStabilizationSupported {
-                        appliedLevel = Self.level(from: conn.activeVideoStabilizationMode, fallback: resolved.resolvedLevel)
+                        let act = conn.activeVideoStabilizationMode
+                        appliedLevel = (act != .off || resolved.mode == .off)
+                            ? Self.level(from: act, fallback: resolved.resolvedLevel)
+                            : resolved.resolvedLevel
                     }
                 }
             }
@@ -3853,10 +3958,17 @@ final class CameraEngine: NSObject, ObservableObject {
             if reqW <= 1920 && fmt.isVideoBinned { score += 120 }
             // Prefer SDR (non-HDR) to eliminate multi-frame HDR exposure fusion buffering
             if !fmt.isVideoHDRSupported { score += 60 }
-            // If user requested EIS, prefer a format supporting that stabilization mode
+            // Always prefer EIS-capable video formats over non-stabilized photo/raw formats
+            if fmt.isVideoStabilizationModeSupported(.standard) { score += 90 }
+            if fmt.isVideoStabilizationModeSupported(.cinematic) { score += 40 }
+            // Strongly prioritize formats supporting the operator's requested stabilization mode
             if targetStab != .off {
                 let res = resolveAVStabilizationMode(for: targetStab, format: fmt)
-                if res.resolvedLevel == targetStab { score += 200 }
+                if res.resolvedLevel == targetStab {
+                    score += 500
+                } else if res.mode != .off {
+                    score += 350
+                }
             }
             // For fallback tier 2, prefer larger resolution closer to requested
             if tier == 2 { score += Int(dims.width) }
@@ -3993,8 +4105,7 @@ final class CameraEngine: NSObject, ObservableObject {
         let targetLens = lens
         let targetFps: Int = max(15, min(60, fps))
         let targetZoom = zoomFactor
-        // Gate M6 §3.1: ULLC v12.2 strictly forces EIS lookahead OFF (0 ms buffer; hardware Sensor-Shift OIS active!)
-        let targetStab: StabilizationLevel = wantUllc ? .off : stabilizationLevel
+        let targetStab: StabilizationLevel = stabilizationLevel
         let rawOrient = currentVideoOrientation()
         let targetOrientation: AVCaptureVideoOrientation = wantUllc
             ? ((rawOrient == .landscapeLeft || rawOrient == .landscapeRight) ? rawOrient : .landscapeRight)
@@ -4062,8 +4173,14 @@ final class CameraEngine: NSObject, ObservableObject {
                     Self.applyFrameRate(min(targetFps, 30), to: backCam)
                     if let conn = videoConn, conn.isVideoStabilizationSupported {
                         let res = Self.resolveAVStabilizationMode(for: targetStab, format: backCam.activeFormat)
-                        conn.preferredVideoStabilizationMode = res.mode
-                        appliedStab = Self.level(from: conn.activeVideoStabilizationMode, fallback: res.resolvedLevel)
+                        Self.applyOutputConnectionStabilization(conn, mode: res.mode, wantIntrinsicMatrixWhenOff: false)
+                        let act = conn.activeVideoStabilizationMode
+                        appliedStab = (act != .off || res.mode == .off)
+                            ? Self.level(from: act, fallback: res.resolvedLevel)
+                            : res.resolvedLevel
+                    }
+                    for conn in mc.connections where conn.videoPreviewLayer != nil {
+                        Self.applyPreviewConnectionStabilization(conn, level: targetStab, format: backCam.activeFormat)
                     }
                 }
                 mc.startRunning()
@@ -4118,20 +4235,25 @@ final class CameraEngine: NSObject, ObservableObject {
                             if conn.isVideoOrientationSupported && conn.videoOrientation != targetOrientation {
                                 conn.videoOrientation = targetOrientation
                             }
-                            if conn.isVideoStabilizationSupported {
-                                conn.preferredVideoStabilizationMode = wantUllc ? .off : resolvedStab.mode
-                            }
-                            if conn.isCameraIntrinsicMatrixDeliverySupported {
-                                conn.isCameraIntrinsicMatrixDeliveryEnabled = wantUllc
-                            }
+                            Self.applyOutputConnectionStabilization(
+                                conn,
+                                mode: resolvedStab.mode,
+                                wantIntrinsicMatrixWhenOff: wantUllc
+                            )
                         }
+                    }
+                    for conn in self.singleSession.connections where conn.videoPreviewLayer != nil {
+                        Self.applyPreviewConnectionStabilization(conn, level: targetStab, format: picked.format)
                     }
                     self.singleSession.commitConfiguration()
 
-                    var appliedStab: StabilizationLevel = wantUllc ? .off : resolvedStab.resolvedLevel
+                    var appliedStab: StabilizationLevel = resolvedStab.resolvedLevel
                     for out in self.singleSession.outputs {
                         if let conn = out.connection(with: .video), conn.isVideoStabilizationSupported {
-                            appliedStab = wantUllc ? .off : Self.level(from: conn.activeVideoStabilizationMode, fallback: resolvedStab.resolvedLevel)
+                            let act = conn.activeVideoStabilizationMode
+                            appliedStab = (act != .off || resolvedStab.mode == .off)
+                                ? Self.level(from: act, fallback: resolvedStab.resolvedLevel)
+                                : resolvedStab.resolvedLevel
                         }
                     }
                     self.configuredUllcMode = wantUllc
@@ -4205,9 +4327,6 @@ final class CameraEngine: NSObject, ObservableObject {
                         if conn.isVideoOrientationSupported {
                             conn.videoOrientation = targetOrientation
                         }
-                        if conn.isCameraIntrinsicMatrixDeliverySupported {
-                            conn.isCameraIntrinsicMatrixDeliveryEnabled = wantUllc
-                        }
                     }
                 }
                 var appliedStab: StabilizationLevel = .off
@@ -4226,35 +4345,46 @@ final class CameraEngine: NSObject, ObservableObject {
 
                     let resolvedStab = Self.resolveAVStabilizationMode(for: targetStab, format: cam.activeFormat)
                     for out in self.singleSession.outputs {
-                        if let conn = out.connection(with: .video), conn.isVideoStabilizationSupported {
-                            conn.preferredVideoStabilizationMode = wantUllc ? .off : resolvedStab.mode
+                        if let conn = out.connection(with: .video) {
+                            Self.applyOutputConnectionStabilization(
+                                conn,
+                                mode: resolvedStab.mode,
+                                wantIntrinsicMatrixWhenOff: wantUllc
+                            )
                         }
                     }
-                    appliedStab = wantUllc ? .off : resolvedStab.resolvedLevel
+                    for conn in self.singleSession.connections where conn.videoPreviewLayer != nil {
+                        Self.applyPreviewConnectionStabilization(conn, level: targetStab, format: cam.activeFormat)
+                    }
+                    appliedStab = resolvedStab.resolvedLevel
                 }
                 self.singleSession.commitConfiguration()
 
                 if !self.singleSession.isRunning {
                     self.singleSession.startRunning()
                 }
-                // Re-assert exact frame duration + zero-latency ISP flags AFTER startRunning() because iOS
+                // Re-assert exact frame duration + stabilization AFTER startRunning() because iOS
                 // can reset activeVideoMinFrameDuration when an input is newly attached to a starting session.
                 if let cam {
                     Self.applyFormatAndFrameRate(to: cam, format: nil, targetFps: effFps, hwZoom: clampedHwZoom)
                     let resolvedStab = Self.resolveAVStabilizationMode(for: targetStab, format: cam.activeFormat)
-                    let wantMode: AVCaptureVideoStabilizationMode = wantUllc ? .off : resolvedStab.mode
                     for out in self.singleSession.outputs {
                         if let conn = out.connection(with: .video) {
+                            Self.applyOutputConnectionStabilization(
+                                conn,
+                                mode: resolvedStab.mode,
+                                wantIntrinsicMatrixWhenOff: wantUllc
+                            )
                             if conn.isVideoStabilizationSupported {
-                                if conn.preferredVideoStabilizationMode != wantMode {
-                                    conn.preferredVideoStabilizationMode = wantMode
-                                }
-                                appliedStab = wantUllc ? .off : Self.level(from: conn.activeVideoStabilizationMode, fallback: resolvedStab.resolvedLevel)
-                            }
-                            if conn.isCameraIntrinsicMatrixDeliverySupported && conn.isCameraIntrinsicMatrixDeliveryEnabled != wantUllc {
-                                conn.isCameraIntrinsicMatrixDeliveryEnabled = wantUllc
+                                let act = conn.activeVideoStabilizationMode
+                                appliedStab = (act != .off || resolvedStab.mode == .off)
+                                    ? Self.level(from: act, fallback: resolvedStab.resolvedLevel)
+                                    : resolvedStab.resolvedLevel
                             }
                         }
+                    }
+                    for conn in self.singleSession.connections where conn.videoPreviewLayer != nil {
+                        Self.applyPreviewConnectionStabilization(conn, level: targetStab, format: cam.activeFormat)
                     }
                 }
 
@@ -4660,20 +4790,23 @@ final class CameraEngine: NSObject, ObservableObject {
             }
             for out in self.singleSession.outputs {
                 if let vOut = out as? AVCaptureVideoDataOutput {
-                    vOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
+                    let pf: OSType = self.configuredUllcMode
+                        ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                    vOut.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: pf]
                 }
                 if let conn = out.connection(with: .video) {
                     if conn.isVideoOrientationSupported {
                         conn.videoOrientation = restoreOrient
                     }
-                    if conn.isCameraIntrinsicMatrixDeliverySupported {
-                        conn.isCameraIntrinsicMatrixDeliveryEnabled = false
-                    }
-                    if let cam = self.primaryDevice, conn.isVideoStabilizationSupported {
+                    if let cam = self.primaryDevice {
                         let res = Self.resolveAVStabilizationMode(for: targetStab, format: cam.activeFormat)
-                        conn.preferredVideoStabilizationMode = res.mode
+                        Self.applyOutputConnectionStabilization(conn, mode: res.mode, wantIntrinsicMatrixWhenOff: self.configuredUllcMode)
                     }
                 }
+            }
+            for conn in self.singleSession.connections where conn.videoPreviewLayer != nil {
+                Self.applyPreviewConnectionStabilization(conn, level: targetStab, format: self.primaryDevice?.activeFormat)
             }
             self.singleSession.commitConfiguration()
 

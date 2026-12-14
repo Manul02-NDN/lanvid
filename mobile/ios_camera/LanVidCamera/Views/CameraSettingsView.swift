@@ -84,21 +84,14 @@ struct CameraSettingsView: View {
                                 title: { $0.title },
                                 compact: true
                             )
-                            .disabled(engine.codec == .ullc)
-                            .opacity(engine.codec == .ullc ? 0.45 : 1.0)
                             HStack {
-                                Text(engine.codec == .ullc
-                                     ? tr("ULLC v12.2: оптичний Sensor-Shift OIS активний, програмний буфер EIS = 0 мс",
-                                          "ULLC v12.2: hardware Sensor-Shift OIS active, software EIS lookahead = 0 ms")
-                                     : engine.stabilizationLevel.subtitle)
+                                Text(engine.stabilizationLevel.subtitle)
                                     .font(.system(size: 11.5))
                                     .foregroundColor(s.text2)
                                 Spacer()
                                 StudioBadge(
-                                    text: engine.codec == .ullc
-                                        ? "Sensor-Shift OIS • 0 ms"
-                                        : (tr("Апаратно: ", "HW: ") + engine.activeHardwareStabilization.title),
-                                    tone: engine.codec == .ullc ? .green : (engine.activeHardwareStabilization == .off ? .neutral : .green)
+                                    text: tr("Апаратно: ", "HW: ") + engine.activeHardwareStabilization.title,
+                                    tone: engine.activeHardwareStabilization == .off ? .neutral : .green
                                 )
                             }
                         }

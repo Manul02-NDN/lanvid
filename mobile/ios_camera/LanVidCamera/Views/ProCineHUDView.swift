@@ -660,12 +660,7 @@ struct ProCineHUDView: View {
 
             // Main tactile quick strip: Stabilization | Zoom/Lenses | Flip
             HStack(spacing: 8) {
-                if engine.codec == .ullc {
-                    // ULLC forces EIS off (hardware OIS only): show a status chip instead of a dead selector.
-                    StudioBadge(text: "OIS · 0 ms", tone: .green)
-                        .shieldViewfinderTouches()
-                } else {
-                // Quick Stabilization pill (tap opens 5-level selector)
+                // Quick Stabilization pill (tap opens 5-level selector in all codecs including ULLC)
                 Button {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
                         showStabPopover.toggle()
@@ -692,7 +687,6 @@ struct ProCineHUDView: View {
                 }
                 .buttonStyle(.plain)
                 .shieldViewfinderTouches()
-                }
 
                 Spacer(minLength: 2)
 
@@ -885,8 +879,6 @@ struct ProCineHUDView: View {
                     title: { $0.title },
                     compact: true
                 )
-                .disabled(engine.codec == .ullc)
-                .opacity(engine.codec == .ullc ? 0.45 : 1.0)
             }
 
             Divider().overlay(s.border)
