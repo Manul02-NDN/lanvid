@@ -39,6 +39,8 @@ ChangesEnvironment=yes
 PrivilegesRequired=admin
 CloseApplications=yes
 ShowComponentSizes=yes
+SetupIconFile=icons\lanvid_suite.ico
+UninstallDisplayIcon={app}\Bin\lanvid_suite.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -118,7 +120,7 @@ Name: "{group}\LanVid Sender"; Filename: "{app}\Sender\LanVidSender.exe"; Compon
 Name: "{group}\LanVid Intercom"; Filename: "{app}\Intercom\LanVidIntercom.exe"; Components: intercom
 Name: "{group}\CrossLink Controller"; Filename: "{app}\CrossLink\CrossLinkController.exe"; Components: crosslink
 Name: "{group}\LanVid OBS Control Center"; Filename: "{app}\OBS-LanVid\lanvid_obs_ui_preview.exe"; Components: obs
-Name: "{group}\LanVid Doctor (Перевірка системи)"; Filename: "powershell.exe"; Parameters: "-NoExit -NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\lanvid-doctor.ps1"""; Components: sysconfig
+Name: "{group}\LanVid Doctor (Перевірка системи)"; Filename: "powershell.exe"; Parameters: "-NoExit -NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\lanvid-doctor.ps1"""; IconFilename: "{app}\Bin\lanvid_doctor.ico"; Components: sysconfig
 Name: "{group}\LanVid Camera (Mobile APK Folder)"; Filename: "{app}\Mobile"; Components: android
 Name: "{group}\LanVid & CrossLink SDK Folder"; Filename: "{app}\SDK"; Components: sdk
 Name: "{group}\Uninstall LanVid Suite"; Filename: "{uninstallexe}"

@@ -335,6 +335,8 @@ try {
 }
 
 Copy-Item (Join-Path $PSScriptRoot "lanvid-doctor.ps1") "$Stage\Bin\lanvid-doctor.ps1"
+Copy-Item (Join-Path $PSScriptRoot "icons\lanvid_doctor.ico") "$Stage\Bin\lanvid_doctor.ico"
+Copy-Item (Join-Path $PSScriptRoot "icons\lanvid_suite.ico") "$Stage\Bin\lanvid_suite.ico"
 Copy-Item (Join-Path $PSScriptRoot "..\..\scripts\setup_windows_qos_firewall.ps1") "$Stage\Bin\setup_windows_qos_firewall.ps1"
 @"
 @echo off
