@@ -121,6 +121,10 @@ jobs:
           path: .suite-repos/LanVid-Monitor
       - uses: actions/checkout@v4
         with:
+          repository: Manul02-NDN/LanVid-Sender
+          path: .suite-repos/LanVid-Sender
+      - uses: actions/checkout@v4
+        with:
           repository: Manul02-NDN/LanVid-Intercom
           path: .suite-repos/LanVid-Intercom
       - uses: actions/checkout@v4
@@ -183,6 +187,10 @@ jobs:
           path: .suite-repos/LanVid-Monitor
       - uses: actions/checkout@v4
         with:
+          repository: Manul02-NDN/LanVid-Sender
+          path: .suite-repos/LanVid-Sender
+      - uses: actions/checkout@v4
+        with:
           repository: Manul02-NDN/LanVid-Intercom
           path: .suite-repos/LanVid-Intercom
       - uses: actions/checkout@v4
@@ -209,6 +217,7 @@ jobs:
         run: |
           .\installer\windows\build_windows_suite.ps1 `
             -MonitorDir "$PWD\.suite-repos\LanVid-Monitor" `
+            -SenderDir "$PWD\.suite-repos\LanVid-Sender" `
             -IntercomDir "$PWD\.suite-repos\LanVid-Intercom" `
             -ObsDir "$PWD\.suite-repos\obs-lanvid" `
             -CrossLinkDir "$PWD\.suite-repos\CrossLink" `
@@ -233,6 +242,10 @@ jobs:
         with:
           repository: Manul02-NDN/LanVid-Monitor
           path: .suite-repos/LanVid-Monitor
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Sender
+          path: .suite-repos/LanVid-Sender
       - uses: actions/checkout@v4
         with:
           repository: Manul02-NDN/LanVid-Intercom

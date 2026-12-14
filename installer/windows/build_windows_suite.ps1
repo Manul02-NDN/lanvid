@@ -11,6 +11,7 @@
 #>
 param(
   [string]$MonitorDir = "",
+  [string]$SenderDir = "",
   [string]$IntercomDir = "",
   [string]$ObsDir = "",
   [string]$CrossLinkDir = "",
@@ -30,6 +31,7 @@ if (-not $Version) {
 }
 if (-not $OutDir)       { $OutDir = Join-Path $Root "dist\suite" }
 if (-not $MonitorDir)   { $MonitorDir = Join-Path (Split-Path -Parent $Root) "LanVid-Monitor" }
+if (-not $SenderDir)    { $SenderDir = Join-Path (Split-Path -Parent $Root) "LanVid-Sender" }
 if (-not $IntercomDir)  { $IntercomDir = Join-Path (Split-Path -Parent $Root) "LanVid-Intercom" }
 if (-not $ObsDir)       { $ObsDir = Join-Path (Split-Path -Parent $Root) "obs-lanvid" }
 if (-not $CrossLinkDir) { $CrossLinkDir = Join-Path (Split-Path -Parent $Root) "CrossLink" }
@@ -45,7 +47,7 @@ $SdkInstall = Join-Path $BuildRoot "sdk-install"
 Remove-Item -Recurse -Force $BuildRoot -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path `
   $Stage, $OutDir, `
-  "$Stage\Monitor", "$Stage\Intercom", `
+  "$Stage\Monitor", "$Stage\Sender", "$Stage\Intercom", `
   "$Stage\OBS", "$Stage\OBS\platforms", "$Stage\OBS\styles", `
   "$Stage\OBSPlugin\bin\64bit", "$Stage\OBSPlugin\data", `
   "$Stage\CrossLink", `
@@ -149,6 +151,39 @@ Get-ChildItem "$BuildRoot\monitor-build" -Filter "*.dll" -ErrorAction SilentlyCo
 Get-ChildItem "$BuildRoot\monitor-build\apps\monitor_ui" -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\Monitor"
 Get-ChildItem "$SdkInstall\bin" -Filter "*lanvid*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\Monitor"
 Copy-Item "$MonitorDir\README.md" "$Stage\Monitor\"
+
+# 2b. Build & Test LanVid Sender (9-Camera Physical Capture & LanVid Transmitter)
+$HasSenderStage = $false
+if ($SenderDir -and (Test-Path "$SenderDir\CMakeLists.txt")) {
+  Write-Host "=== [2b/7] Building & Testing LanVid Sender ==="
+  $SdlCache   = "$BuildRoot\monitor-build\_deps\sdl3-src"
+  $ImguiCache = "$BuildRoot\monitor-build\_deps\imgui-src"
+  $sndArgs = @(
+    "-S", $SenderDir, "-B", "$BuildRoot\sender-build", "-G", "Ninja",
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DLVS_BUILD_UI=ON",
+    "-DLANVID_SDK_DIR=$SdkInstall"
+  )
+  if ($UllcDir -and (Test-Path "$UllcDir\CMakeLists.txt")) {
+    $sndArgs += @("-DULLC_CODEC_DIR=$UllcDir")
+  }
+  if (Test-Path "$SdlCache\CMakeLists.txt") { $sndArgs += "-DFETCHCONTENT_SOURCE_DIR_SDL3=$SdlCache" }
+  if (Test-Path "$ImguiCache\imgui.cpp")    { $sndArgs += "-DFETCHCONTENT_SOURCE_DIR_IMGUI=$ImguiCache" }
+  & cmake @sndArgs
+  if ($LASTEXITCODE -ne 0) { throw "LanVid Sender configure failed" }
+  cmake --build "$BuildRoot\sender-build" --parallel
+  if ($LASTEXITCODE -ne 0) { throw "LanVid Sender build failed" }
+  ctest --test-dir "$BuildRoot\sender-build" --output-on-failure --repeat until-pass:2
+  if ($LASTEXITCODE -ne 0) { throw "LanVid Sender tests failed" }
+
+  Copy-Item "$BuildRoot\sender-build\apps\sender_ui\LanVidSender.exe" "$Stage\Sender\"
+  Copy-Item "$BuildRoot\sender-build\lanvid_sender_cli.exe" "$Stage\Sender\"
+  Get-ChildItem "$BuildRoot\sender-build" -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\Sender"
+  Get-ChildItem "$BuildRoot\sender-build\apps\sender_ui" -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\Sender"
+  Get-ChildItem "$SdkInstall\bin" -Filter "*lanvid*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\Sender"
+  Copy-Item "$SenderDir\README.md" "$Stage\Sender\"
+  $HasSenderStage = $true
+}
 
 # 3. Build & Test LanVid Intercom
 Write-Host "=== [3/7] Building & Testing LanVid Intercom ==="
@@ -311,6 +346,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0lanvid-doctor.ps1" %*
 "%~dp0..\Monitor\lanvid_monitor_cli.exe" %*
 "@ | Set-Content -Path "$Stage\Bin\lanvid-monitor-cli.cmd" -Encoding ASCII
 
+if ($HasSenderStage) {
+@"
+@echo off
+"%~dp0..\Sender\lanvid_sender_cli.exe" %*
+"@ | Set-Content -Path "$Stage\Bin\lanvid-sender-cli.cmd" -Encoding ASCII
+}
+
 @"
 @echo off
 "%~dp0..\Intercom\lanvid_intercom_cli.exe" %*
@@ -350,6 +392,7 @@ $IssArgs = @(
 $UkIsl = Join-Path (Split-Path -Parent $Iscc) "Languages\Ukrainian.isl"
 if (Test-Path $UkIsl) { $IssArgs += "/DHasUkrainian=1" }
 if (Test-Path $vcRedistDst) { $IssArgs += "/DHasVCRedist=1" }
+if ($HasSenderStage) { $IssArgs += "/DHasSender=1" }
 $IssArgs += (Join-Path $PSScriptRoot "lanvid_suite.iss")
 
 & $Iscc @IssArgs

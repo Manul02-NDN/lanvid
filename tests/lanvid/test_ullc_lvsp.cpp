@@ -329,6 +329,51 @@ TEST(ullc_lvsp_tcp_start_reconfig_epoch_stop_and_discovery) {
     lv_ullc_cam_server_destroy(srv);
 }
 
+TEST(ullc_lvsp_9_simultaneous_cameras_discovery_mux) {
+    static constexpr int kNumCams = 9;
+    std::vector<LvUllcCamServerHandle*> srvs(kNumCams, nullptr);
+    std::vector<std::string> uuids(kNumCams);
+    std::vector<std::string> names(kNumCams);
+    std::vector<uint16_t> ports(kNumCams, 0u);
+
+    for (int i = 0; i < kNumCams; ++i) {
+        uuids[i] = "9cam-sender-test-uuid-slot-0" + std::to_string(i + 1);
+        names[i] = "Studio Physical Cam " + std::to_string(i + 1);
+        srvs[i]  = lv_ullc_cam_server_create(uuids[i].c_str(), names[i].c_str(),
+                                             "ullc12.2,hevc,h264", static_cast<uint16_t>(5029 + i));
+        REQUIRE(srvs[i] != nullptr);
+        ports[i] = lv_ullc_cam_server_port(srvs[i]);
+        CHECK(ports[i] >= 5029u);
+        for (int j = 0; j < i; ++j) {
+            CHECK(ports[i] != ports[j]);
+        }
+    }
+
+    LV_DiscoveredCamera found[16]{};
+    const int n = lv_camera_discover(180, found, 16);
+    CHECK(n >= kNumCams);
+
+    int matched = 0;
+    for (int i = 0; i < kNumCams; ++i) {
+        bool hit = false;
+        for (int k = 0; k < n; ++k) {
+            if (std::strcmp(found[k].uuid, uuids[i].c_str()) == 0) {
+                CHECK(found[k].lvsp_port == ports[i]);
+                CHECK(std::strcmp(found[k].name, names[i].c_str()) == 0);
+                CHECK(found[k].supports_ullc == 1u);
+                hit = true;
+                break;
+            }
+        }
+        if (hit) ++matched;
+    }
+    CHECK(matched == kNumCams);
+
+    for (int i = 0; i < kNumCams; ++i) {
+        lv_ullc_cam_server_destroy(srvs[i]);
+    }
+}
+
 #if defined(__APPLE__)
 TEST(ullc_ios_c_api_m6_metal_tx_and_selftest) {
     LV_IosUllcTxConfig cfg{};

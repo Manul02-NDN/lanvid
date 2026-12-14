@@ -33,11 +33,11 @@ public:
 
     void update_state(uint8_t tally_state, const LV_UllcEpochInfo* latest_epoch);
     int broadcast_epoch_info(const LV_UllcEpochInfo& info);
+    int format_discovery_response(const char* token, char* out_buf, size_t out_cap);
 
 private:
     void tcp_accept_loop();
     void handle_client_socket(intptr_t raw_sock);
-    void udp_discovery_loop();
 
     std::string uuid_;
     std::string name_;
@@ -48,10 +48,8 @@ private:
     std::atomic<bool>     running_{false};
     std::atomic<uint16_t> bound_port_{0u};
     intptr_t              listen_sock_ = -1;
-    intptr_t              disc_sock_   = -1;
     void*                 dnssd_ref_   = nullptr;
     std::thread           accept_thread_;
-    std::thread           disc_thread_;
 
     std::mutex                  cb_mu_;
     LV_UllcOnStartCallback      on_start_         = nullptr;

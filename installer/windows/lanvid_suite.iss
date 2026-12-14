@@ -48,12 +48,15 @@ Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 
 [Types]
 Name: "auto";   Description: "Automatic Full Studio Install — All LanVid + CrossLink Components (Автоматично: усе разом)"
-Name: "video";  Description: "LanVid Video Studio — Monitor + Intercom + OBS Plugin + Auto-Config"
+Name: "video";  Description: "LanVid Video Studio — Monitor + Sender + Intercom + OBS Plugin + Auto-Config"
 Name: "audio";  Description: "CrossLink Audio Studio — CrossLink Controller + 64ch Virtual ASIO Driver + Auto-Config"
 Name: "custom"; Description: "Manual Component Selection (Ручний вибір компонентів)"; Flags: iscustom
 
 [Components]
 Name: "monitor";        Description: "LanVid Monitor v{#AppVersion} — 3x3 9-Camera Multiview, Virtual Cameras (Slots 1-9) & CLI"; Types: auto video custom
+#ifdef HasSender
+Name: "sender";         Description: "LanVid Sender v{#AppVersion} — 9-Camera Physical Capture & LanVid Transmitter (ULLC-HE / LVSP)"; Types: auto video custom
+#endif
 Name: "intercom";       Description: "LanVid Intercom v{#AppVersion} — Full-Duplex Studio Intercom, Noise Suppressor & CLI"; Types: auto video custom
 Name: "obs";            Description: "obs-lanvid v{#AppVersion} — OBS Studio Plugin (obs-lanvid.dll) & Control Center"; Types: auto video custom
 Name: "crosslink";      Description: "CrossLink Controller — 64ch AoIP (CLAP v1), MIDI 2.0, Personal Monitor & Grid L2"; Types: auto audio custom
@@ -72,6 +75,11 @@ Name: "envsdk";      Description: "Set LANVID_SDK_DIR and CROSSLINK_SDK_DIR envi
 ; 1. LanVid Monitor + Proprietary 9-Slot DirectShow Virtual Camera Driver (LanVidVirtualCam.dll)
 Source: "{#StageDir}\Monitor\*"; Excludes: "LanVidVirtualCam.dll"; DestDir: "{app}\Monitor"; Components: monitor; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\Monitor\LanVidVirtualCam.dll"; DestDir: "{app}\Monitor"; Components: monitor; Flags: ignoreversion regserver 64bit restartreplace uninsrestartdelete
+
+#ifdef HasSender
+; 1b. LanVid Sender (9-Camera Physical Capture & LanVid Transmitter)
+Source: "{#StageDir}\Sender\*"; DestDir: "{app}\Sender"; Components: sender; Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
 
 ; 2. LanVid Intercom
 Source: "{#StageDir}\Intercom\*"; DestDir: "{app}\Intercom"; Components: intercom; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -104,6 +112,9 @@ Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 ; Start Menu
 Name: "{group}\LanVid Monitor"; Filename: "{app}\Monitor\LanVidMonitor.exe"; Components: monitor
+#ifdef HasSender
+Name: "{group}\LanVid Sender"; Filename: "{app}\Sender\LanVidSender.exe"; Components: sender
+#endif
 Name: "{group}\LanVid Intercom"; Filename: "{app}\Intercom\LanVidIntercom.exe"; Components: intercom
 Name: "{group}\CrossLink Controller"; Filename: "{app}\CrossLink\CrossLinkController.exe"; Components: crosslink
 Name: "{group}\LanVid OBS Control Center"; Filename: "{app}\OBS-LanVid\lanvid_obs_ui_preview.exe"; Components: obs
@@ -114,6 +125,9 @@ Name: "{group}\Uninstall LanVid Suite"; Filename: "{uninstallexe}"
 
 ; Desktop
 Name: "{autodesktop}\LanVid Monitor"; Filename: "{app}\Monitor\LanVidMonitor.exe"; Components: monitor; Tasks: desktopicon
+#ifdef HasSender
+Name: "{autodesktop}\LanVid Sender"; Filename: "{app}\Sender\LanVidSender.exe"; Components: sender; Tasks: desktopicon
+#endif
 Name: "{autodesktop}\LanVid Intercom"; Filename: "{app}\Intercom\LanVidIntercom.exe"; Components: intercom; Tasks: desktopicon
 Name: "{autodesktop}\CrossLink Controller"; Filename: "{app}\CrossLink\CrossLinkController.exe"; Components: crosslink; Tasks: desktopicon
 Name: "{autodesktop}\LanVid OBS Control Center"; Filename: "{app}\OBS-LanVid\lanvid_obs_ui_preview.exe"; Components: obs; Tasks: desktopicon
@@ -144,6 +158,13 @@ Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid 
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - Monitor"""; Components: monitor; Tasks: firewall; Flags: runhidden waituntilterminated
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - Monitor"" dir=in action=allow program=""{app}\Monitor\LanVidMonitor.exe"" enable=yes profile=any"; Components: monitor; Tasks: firewall; Flags: runhidden waituntilterminated
 
+#ifdef HasSender
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - Sender"""; Components: sender; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - Sender"" dir=in action=allow program=""{app}\Sender\LanVidSender.exe"" enable=yes profile=any"; Components: sender; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid & CrossLink Suite LVSP TCP"""; Components: sender; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid & CrossLink Suite LVSP TCP"" dir=in action=allow protocol=TCP localport=5029-5044 profile=any"; Components: sender; Tasks: firewall; Flags: runhidden waituntilterminated
+#endif
+
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - Intercom"""; Components: intercom; Tasks: firewall; Flags: runhidden waituntilterminated
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - Intercom"" dir=in action=allow program=""{app}\Intercom\LanVidIntercom.exe"" enable=yes profile=any"; Components: intercom; Tasks: firewall; Flags: runhidden waituntilterminated
 
@@ -156,6 +177,9 @@ Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid 
 ; 4. Post-install interactive Doctor & Launch options
 Filename: "powershell.exe"; Parameters: "-NoExit -NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\lanvid-doctor.ps1"" -InstallDir ""{app}"""; Description: "Run LanVid Doctor to verify everything is ready (Перевірити готовність системи)"; Components: sysconfig; Flags: nowait postinstall skipifsilent
 Filename: "{app}\Monitor\LanVidMonitor.exe"; Description: "Launch LanVid Monitor"; Components: monitor; Flags: nowait postinstall skipifsilent unchecked
+#ifdef HasSender
+Filename: "{app}\Sender\LanVidSender.exe"; Description: "Launch LanVid Sender"; Components: sender; Flags: nowait postinstall skipifsilent unchecked
+#endif
 Filename: "{app}\CrossLink\CrossLinkController.exe"; Description: "Launch CrossLink Controller"; Components: crosslink; Flags: nowait postinstall skipifsilent unchecked
 
 [UninstallRun]
@@ -165,6 +189,8 @@ Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\CrossLink\CrossLinkAS
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid & CrossLink Suite UDP"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwUdpIn"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid & CrossLink Suite UDP Out"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwUdpOut"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - Monitor"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwMon"
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - Sender"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwSnd"
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid & CrossLink Suite LVSP TCP"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwLvspTcp"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - Intercom"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwInt"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - CrossLink"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwCL"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - OBS Control Center"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwOBS"

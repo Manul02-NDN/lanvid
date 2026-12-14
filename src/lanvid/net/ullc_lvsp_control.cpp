@@ -846,6 +846,140 @@ bool parse_mdns_lanvid_response(const uint8_t* pkt, size_t len, const char* fall
 }
 
 // ==============================================================================
+// Shared Process-Wide UDP `:5028` Camera Discovery Multiplexer
+// Ensures all 1..16 simultaneous UllcCamServer instances in one process (e.g.
+// LanVid Sender 9-Camera Host) respond to every `LVCAM_PRB|<token>` scan on
+// Windows, Linux, and macOS without Winsock single-socket UDP capture contention.
+// ==============================================================================
+class SharedCamDiscoveryHub {
+public:
+    static SharedCamDiscoveryHub& instance() {
+        static SharedCamDiscoveryHub s_hub;
+        return s_hub;
+    }
+
+    void register_server(UllcCamServer* srv) {
+        if (!srv) return;
+        std::lock_guard<std::mutex> lk(lifecycle_mu_);
+        {
+            std::lock_guard<std::mutex> slk(servers_mu_);
+            if (std::find(servers_.begin(), servers_.end(), srv) == servers_.end()) {
+                servers_.push_back(srv);
+            }
+        }
+        if (!hub_running_.load(std::memory_order_acquire)) {
+            start_locked();
+        }
+    }
+
+    void unregister_server(UllcCamServer* srv) {
+        if (!srv) return;
+        std::lock_guard<std::mutex> lk(lifecycle_mu_);
+        bool empty_now = false;
+        {
+            std::lock_guard<std::mutex> slk(servers_mu_);
+            servers_.erase(std::remove(servers_.begin(), servers_.end(), srv), servers_.end());
+            empty_now = servers_.empty();
+        }
+        if (empty_now && hub_running_.load(std::memory_order_acquire)) {
+            stop_locked();
+        }
+    }
+
+private:
+    SharedCamDiscoveryHub() = default;
+    ~SharedCamDiscoveryHub() {
+        std::lock_guard<std::mutex> lk(lifecycle_mu_);
+        if (hub_running_.load(std::memory_order_acquire)) {
+            stop_locked();
+        }
+    }
+
+    void start_locked() {
+        ensure_sockets_init();
+        SockT ds = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (ds == kBadSock) return;
+        int one = 1;
+        (void)::setsockopt(ds, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+#if defined(SO_REUSEPORT) && !defined(_WIN32)
+        (void)::setsockopt(ds, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+        sockaddr_in dsa{};
+        dsa.sin_family      = AF_INET;
+        dsa.sin_addr.s_addr = htonl(INADDR_ANY);
+        dsa.sin_port        = htons(LV_CAMERA_DISCOVERY_PORT);
+        if (::bind(ds, reinterpret_cast<const sockaddr*>(&dsa), sizeof(dsa)) != 0) {
+            close_sock(ds);
+            return;
+        }
+        (void)set_nonblocking(ds, true);
+        disc_sock_ = to_raw(ds);
+        hub_running_.store(true, std::memory_order_release);
+        disc_thread_ = std::thread(&SharedCamDiscoveryHub::loop, this);
+    }
+
+    void stop_locked() {
+        hub_running_.store(false, std::memory_order_release);
+        if (disc_sock_ >= 0) {
+            close_sock(from_raw(disc_sock_));
+            disc_sock_ = -1;
+        }
+        if (disc_thread_.joinable()) {
+            disc_thread_.join();
+        }
+    }
+
+    void loop() {
+        const size_t pfx_len = std::strlen(kCamDiscProbePrefix);
+        char rx_buf[512]{};
+        std::vector<UllcCamServer*> snap;
+        snap.reserve(16);
+
+        while (hub_running_.load(std::memory_order_acquire)) {
+            const SockT ds = from_raw(disc_sock_);
+            if (ds == kBadSock || !wait_sock_ready(ds, false, 60)) continue;
+
+            while (hub_running_.load(std::memory_order_acquire)) {
+                sockaddr_in from{};
+#if defined(_WIN32)
+                int flen = sizeof(from);
+#else
+                socklen_t flen = sizeof(from);
+#endif
+                const auto n = ::recvfrom(ds, rx_buf, sizeof(rx_buf) - 1, 0,
+                                          reinterpret_cast<sockaddr*>(&from), &flen);
+                if (n <= static_cast<int>(pfx_len)) break;
+                rx_buf[n] = '\0';
+                if (std::strncmp(rx_buf, kCamDiscProbePrefix, pfx_len) != 0) continue;
+
+                const char* token = rx_buf + pfx_len;
+                snap.clear();
+                {
+                    std::lock_guard<std::mutex> slk(servers_mu_);
+                    snap = servers_;
+                    for (UllcCamServer* srv : snap) {
+                        if (!srv || !srv->is_running()) continue;
+                        char resp[384]{};
+                        const int rlen = srv->format_discovery_response(token, resp, sizeof(resp));
+                        if (rlen > 0) {
+                            (void)::sendto(ds, resp, std::min<int>(rlen, int(sizeof(resp) - 1)), 0,
+                                           reinterpret_cast<const sockaddr*>(&from), flen);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::mutex                  lifecycle_mu_;
+    std::mutex                  servers_mu_;
+    std::vector<UllcCamServer*> servers_;
+    std::atomic<bool>           hub_running_{false};
+    intptr_t                    disc_sock_ = -1;
+    std::thread                 disc_thread_;
+};
+
+// ==============================================================================
 // UllcCamServer (Standby Camera LVSP TCP Server + UDP Discovery Responder)
 // ==============================================================================
 UllcCamServer::UllcCamServer(const char* uuid, const char* name, const char* codecs_csv, uint16_t preferred_port)
@@ -859,7 +993,7 @@ UllcCamServer::UllcCamServer(const char* uuid, const char* name, const char* cod
     const uint16_t base_p = (preferred_port > 0u) ? preferred_port : uint16_t(LV_DEFAULT_LVSP_CTRL_PORT);
     SockT ls = kBadSock;
     uint16_t chosen = 0u;
-    for (uint16_t step = 0u; step < 16u; ++step) {
+    for (uint16_t step = 0u; step < 32u; ++step) {
         const uint16_t cand = static_cast<uint16_t>(base_p + step);
         SockT s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == kBadSock) break;
@@ -881,27 +1015,8 @@ UllcCamServer::UllcCamServer(const char* uuid, const char* name, const char* cod
     listen_sock_ = to_raw(ls);
     bound_port_.store(chosen, std::memory_order_release);
 
-    // Companion UDP camera discovery responder on `:5028` so PC finds Standby cameras in < 50 ms even if Wi-Fi AP filters mDNS!
-    SockT ds = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (ds != kBadSock) {
-        int one = 1;
-        (void)::setsockopt(ds, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
-#if defined(SO_REUSEPORT) && !defined(_WIN32)
-        (void)::setsockopt(ds, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-#endif
-        sockaddr_in dsa{};
-        dsa.sin_family      = AF_INET;
-        dsa.sin_addr.s_addr = htonl(INADDR_ANY);
-        dsa.sin_port        = htons(LV_CAMERA_DISCOVERY_PORT);
-        if (::bind(ds, reinterpret_cast<const sockaddr*>(&dsa), sizeof(dsa)) == 0) {
-            (void)set_nonblocking(ds, true);
-            disc_sock_ = to_raw(ds);
-        } else {
-            close_sock(ds);
-        }
-    }
-
     running_.store(true, std::memory_order_release);
+    SharedCamDiscoveryHub::instance().register_server(this);
 #if defined(__APPLE__)
     {
         // Register native Bonjour `_lanvid._tcp` service on the bound LVSP TCP port (`chosen`)
@@ -941,13 +1056,11 @@ UllcCamServer::UllcCamServer(const char* uuid, const char* name, const char* cod
     }
 #endif
     accept_thread_ = std::thread(&UllcCamServer::tcp_accept_loop, this);
-    if (disc_sock_ >= 0) {
-        disc_thread_ = std::thread(&UllcCamServer::udp_discovery_loop, this);
-    }
 }
 
 UllcCamServer::~UllcCamServer() {
     running_.store(false, std::memory_order_release);
+    SharedCamDiscoveryHub::instance().unregister_server(this);
 #if defined(__APPLE__)
     if (dnssd_ref_ != nullptr) {
         DNSServiceRefDeallocate(static_cast<DNSServiceRef>(dnssd_ref_));
@@ -958,10 +1071,6 @@ UllcCamServer::~UllcCamServer() {
         close_sock(from_raw(listen_sock_));
         listen_sock_ = -1;
     }
-    if (disc_sock_ >= 0) {
-        close_sock(from_raw(disc_sock_));
-        disc_sock_ = -1;
-    }
     {
         std::lock_guard<std::mutex> lk(clients_mu_);
         for (intptr_t cs : active_clients_) {
@@ -970,7 +1079,6 @@ UllcCamServer::~UllcCamServer() {
         active_clients_.clear();
     }
     if (accept_thread_.joinable()) accept_thread_.join();
-    if (disc_thread_.joinable()) disc_thread_.join();
 }
 
 void UllcCamServer::set_callbacks(LV_UllcOnStartCallback on_start,
@@ -1153,48 +1261,23 @@ void UllcCamServer::handle_client_socket(intptr_t raw_sock) {
     }
 }
 
-void UllcCamServer::udp_discovery_loop() {
-    const SockT ds = from_raw(disc_sock_);
-    const size_t pfx_len = std::strlen(kCamDiscProbePrefix);
-    char rx_buf[512]{};
-
-    while (running_.load(std::memory_order_acquire)) {
-        if (!wait_sock_ready(ds, false, 100)) continue;
-
-        sockaddr_in from{};
-#if defined(_WIN32)
-        int flen = sizeof(from);
-#else
-        socklen_t flen = sizeof(from);
-#endif
-        const auto n = ::recvfrom(ds, rx_buf, sizeof(rx_buf) - 1, 0,
-                                  reinterpret_cast<sockaddr*>(&from), &flen);
-        if (n <= static_cast<int>(pfx_len)) continue;
-        rx_buf[n] = '\0';
-        if (std::strncmp(rx_buf, kCamDiscProbePrefix, pfx_len) != 0) continue;
-
-        const char* token = rx_buf + pfx_len;
-        uint8_t tally = 0u;
-        {
-            std::lock_guard<std::mutex> lk(state_mu_);
-            tally = tally_state_;
-        }
-        char resp[384]{};
-        const int rlen = std::snprintf(resp, sizeof(resp), "%s%s|%u|%s|%s|%u|%s%s|%s",
-                                       kCamDiscRespPrefix,
-                                       token,
-                                       unsigned(bound_port_.load(std::memory_order_acquire)),
-                                       uuid_.c_str(),
-                                       codecs_.c_str(),
-                                       unsigned(tally),
-                                       kCamDiscOsTag,
-                                       os_.c_str(),
-                                       name_.c_str());
-        if (rlen > 0) {
-            (void)::sendto(ds, resp, std::min<int>(rlen, int(sizeof(resp) - 1)), 0,
-                           reinterpret_cast<const sockaddr*>(&from), flen);
-        }
+int UllcCamServer::format_discovery_response(const char* token, char* out_buf, size_t out_cap) {
+    if (!token || !out_buf || out_cap == 0u) return 0;
+    uint8_t tally = 0u;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        tally = tally_state_;
     }
+    return std::snprintf(out_buf, out_cap, "%s%s|%u|%s|%s|%u|%s%s|%s",
+                         kCamDiscRespPrefix,
+                         token,
+                         unsigned(bound_port_.load(std::memory_order_acquire)),
+                         uuid_.c_str(),
+                         codecs_.c_str(),
+                         unsigned(tally),
+                         kCamDiscOsTag,
+                         os_.c_str(),
+                         name_.c_str());
 }
 
 // ==============================================================================

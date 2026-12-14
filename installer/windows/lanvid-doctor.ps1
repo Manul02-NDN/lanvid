@@ -34,7 +34,7 @@ if (-not $InstallDir) {
     "$env:LOCALAPPDATA\Programs\LanVid Suite"
   )
   foreach ($c in $candidates) {
-    if ($c -and (Test-Path $c) -and ((Test-Path "$c\Monitor") -or (Test-Path "$c\CrossLink") -or (Test-Path "$c\SDK"))) {
+    if ($c -and (Test-Path $c) -and ((Test-Path "$c\Monitor") -or (Test-Path "$c\Sender") -or (Test-Path "$c\CrossLink") -or (Test-Path "$c\SDK"))) {
       $InstallDir = $c
       break
     }
@@ -111,6 +111,7 @@ Write-Sec "2. Встановлені програми, OBS-плагін та 64-
 if ($InstallDir) {
   $appChecks = @(
     @{ Name = "LanVid Monitor";       Path = "$InstallDir\Monitor\LanVidMonitor.exe" },
+    @{ Name = "LanVid Sender";        Path = "$InstallDir\Sender\LanVidSender.exe" },
     @{ Name = "LanVid Intercom";      Path = "$InstallDir\Intercom\LanVidIntercom.exe" },
     @{ Name = "CrossLink Controller"; Path = "$InstallDir\CrossLink\CrossLinkController.exe" },
     @{ Name = "OBS Control Center";   Path = "$InstallDir\OBS-LanVid\lanvid_obs_ui_preview.exe" }
@@ -268,7 +269,7 @@ if ($fwRule -or ($fwDevRule -and $fwUllc)) {
     & netsh.exe advfirewall firewall add rule name="LanVid & CrossLink Suite UDP" dir=in action=allow protocol=UDP localport=5000,5004-5028,5099,5353,51220-51235 profile=any | Out-Null
     & netsh.exe advfirewall firewall add rule name="LanVid & CrossLink Suite UDP Out" dir=out action=allow protocol=UDP remoteport=5000,5004-5028,5099,5353,51220-51235 profile=any | Out-Null
     if ($InstallDir) {
-      foreach ($exe in @("$InstallDir\Monitor\LanVidMonitor.exe", "$InstallDir\Intercom\LanVidIntercom.exe", "$InstallDir\CrossLink\CrossLinkController.exe", "$InstallDir\OBS-LanVid\lanvid_obs_ui_preview.exe")) {
+      foreach ($exe in @("$InstallDir\Monitor\LanVidMonitor.exe", "$InstallDir\Sender\LanVidSender.exe", "$InstallDir\Intercom\LanVidIntercom.exe", "$InstallDir\CrossLink\CrossLinkController.exe", "$InstallDir\OBS-LanVid\lanvid_obs_ui_preview.exe")) {
         if (Test-Path $exe) {
           $bn = [System.IO.Path]::GetFileNameWithoutExtension($exe)
           & netsh.exe advfirewall firewall add rule name="LanVid Suite - $bn" dir=in action=allow program="$exe" enable=yes profile=any | Out-Null

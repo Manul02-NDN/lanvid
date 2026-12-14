@@ -18,18 +18,19 @@ irm https://raw.githubusercontent.com/Manul02-NDN/lanvid/main/installer/install.
 
 ---
 
-## Склад LanVid & CrossLink Studio Suite (8 компонентів — разом або вибірково)
+## Склад LanVid & CrossLink Studio Suite (9 компонентів — разом або вибірково)
 
 | # | Компонент | Призначення | macOS | Windows | Linux |
 |---|---|---|---|---|---|
-| 1 | **LanVid Monitor** | Нативний студійний відеомонітор + CLI | `/Applications/LanVid Monitor.app` | `LanVidMonitor.exe` | `$PREFIX/bin/LanVidMonitor` |
-| 2 | **LanVid Intercom** | Повнодуплексний інтерком зі спектральним шумозаглушенням + CLI | `/Applications/LanVid Intercom.app` | `LanVidIntercom.exe` | `$PREFIX/bin/LanVidIntercom` |
-| 3 | **OBS Studio Plugin (`obs-lanvid`)** | Multi-Cam Source, Control Center, Live Dock, Dedicated Filter, Tally/Intercom | `/Library/Application Support/obs-studio/plugins/obs-lanvid.plugin` | `%ProgramData%\obs-studio\plugins\obs-lanvid\bin\64bit\obs-lanvid.dll` + `lanvid_obs_ui_preview.exe` | Native & Flatpak OBS `obs-lanvid.so` + Control Center |
-| 4 | **CrossLink Controller** | 64-канальний AoIP (`CLAP v1`), MIDI 2.0, Personal Monitor Bus, Grid L2 256ch | `/Applications/CrossLink Controller.app` | `CrossLinkController.exe` | `$PREFIX/bin/CrossLinkController` |
-| 5 | **CrossLink Virtual 64ch Driver** | Віртуальний 64 In / 64 Out аудіодрайвер для всіх DAW | `/Library/Audio/Plug-Ins/HAL/CrossLinkAudio.driver` *(auto `coreaudiod` restart)* | `CrossLinkASIO.dll` *(auto `regsvr32` ASIO)* | `crosslink-audio-bridge` *(PipeWire/JACK + systemd user unit)* |
-| 6 | **LanVid + CrossLink SDKs** | C/C++20, CMake (`LanVidSDK` + `CrossLinkSDK`), pkg-config, Python, XCFrameworks | `/usr/local/LanVidSDK` & `/usr/local/CrossLinkSDK` | `{app}\SDK` + `LANVID_SDK_DIR` / `CROSSLINK_SDK_DIR` | `$PREFIX/LanVidSDK` & `$PREFIX/CrossLinkSDK` |
-| 7 | **LanVid Camera (Mobile)** | Android APK + посилання на iOS App Store | `~/Downloads/LanVid-Camera/*.apk` | `{app}\Mobile\*.apk` | `~/Downloads/LanVid-Camera/*.apk` |
-| 8 | **Zero-Config OS + `lanvid-doctor`** | Залежності, Firewall, UDP 16 МБ `sysctl`, `PATH`, перевірка й авторемонт | `lanvid-doctor` + `com.lanvid.sysctl.plist` | `vc_redist.x64`, Firewall, `lanvid-doctor.ps1` | `apt/dnf/pacman`, `sysctl`, RT audio, `ufw/firewalld`, Avahi, `lanvid-doctor` |
+| 1 | **LanVid Monitor** | Нативний студійний відеомонітор (3×3 9 камер + Virtual Camera) + CLI | `/Applications/LanVid Monitor.app` | `LanVidMonitor.exe` + `LanVidVirtualCam.dll` | `$PREFIX/bin/LanVidMonitor` |
+| 2 | **LanVid Sender** | Захват до 9 фізичних камер (USB/HDMI/SDI) та передача по LanVid (ULLC-HE / LVSP) + CLI | `/Applications/LanVid Sender.app` | `LanVidSender.exe` | `$PREFIX/bin/LanVidSender` |
+| 3 | **LanVid Intercom** | Повнодуплексний інтерком зі спектральним шумозаглушенням + CLI | `/Applications/LanVid Intercom.app` | `LanVidIntercom.exe` | `$PREFIX/bin/LanVidIntercom` |
+| 4 | **OBS Studio Plugin (`obs-lanvid`)** | Multi-Cam Source, Control Center, Live Dock, Dedicated Filter, Tally/Intercom | `/Library/Application Support/obs-studio/plugins/obs-lanvid.plugin` | `%ProgramData%\obs-studio\plugins\obs-lanvid\bin\64bit\obs-lanvid.dll` + `lanvid_obs_ui_preview.exe` | Native & Flatpak OBS `obs-lanvid.so` + Control Center |
+| 5 | **CrossLink Controller** | 64-канальний AoIP (`CLAP v1`), MIDI 2.0, Personal Monitor Bus, Grid L2 256ch | `/Applications/CrossLink Controller.app` | `CrossLinkController.exe` | `$PREFIX/bin/CrossLinkController` |
+| 6 | **CrossLink Virtual 64ch Driver** | Віртуальний 64 In / 64 Out аудіодрайвер для всіх DAW | `/Library/Audio/Plug-Ins/HAL/CrossLinkAudio.driver` *(auto `coreaudiod` restart)* | `CrossLinkASIO.dll` *(auto `regsvr32` ASIO)* | `crosslink-audio-bridge` *(PipeWire/JACK + systemd user unit)* |
+| 7 | **LanVid + CrossLink SDKs** | C/C++20, CMake (`LanVidSDK` + `CrossLinkSDK`), pkg-config, Python, XCFrameworks | `/usr/local/LanVidSDK` & `/usr/local/CrossLinkSDK` | `{app}\SDK` + `LANVID_SDK_DIR` / `CROSSLINK_SDK_DIR` | `$PREFIX/LanVidSDK` & `$PREFIX/CrossLinkSDK` |
+| 8 | **LanVid Camera (Mobile)** | Android APK + посилання на iOS App Store | `~/Downloads/LanVid-Camera/*.apk` | `{app}\Mobile\*.apk` | `~/Downloads/LanVid-Camera/*.apk` |
+| 9 | **Zero-Config OS + `lanvid-doctor`** | Залежності, Firewall, UDP 16 МБ `sysctl`, `PATH`, перевірка й авторемонт | `lanvid-doctor` + `com.lanvid.sysctl.plist` | `vc_redist.x64`, Firewall, `lanvid-doctor.ps1` | `apt/dnf/pacman`, `sysctl`, RT audio, `ufw/firewalld`, Avahi, `lanvid-doctor` |
 
 - **iOS LanVid Camera:** [App Store](https://apps.apple.com/us/app/lanvid-camera/id6839672027) (`com.manul02.lanvid.camera`)
 
