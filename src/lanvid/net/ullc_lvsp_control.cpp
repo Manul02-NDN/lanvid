@@ -1076,14 +1076,14 @@ UllcCamServer::~UllcCamServer() {
         std::unique_lock<std::mutex> lk(clients_mu_);
         for (intptr_t cs : active_clients_) {
             const SockT s = from_raw(cs);
+            if (s != kBadSock) {
 #if defined(_WIN32)
-            (void)::shutdown(s, SD_BOTH);
+                (void)::shutdown(s, SD_BOTH);
 #else
-            (void)::shutdown(s, SHUT_RDWR);
+                (void)::shutdown(s, SHUT_RDWR);
 #endif
-            close_sock(s);
+            }
         }
-        active_clients_.clear();
         clients_cv_.wait(lk, [this]() { return active_client_handlers_ == 0; });
     }
 }
@@ -1125,14 +1125,16 @@ int UllcCamServer::broadcast_epoch_info(const LV_UllcEpochInfo& info) {
 
     std::lock_guard<std::mutex> clk(clients_mu_);
     int sent_cnt = 0;
-    for (auto it = active_clients_.begin(); it != active_clients_.end();) {
-        SockT s = from_raw(*it);
+    for (intptr_t cs : active_clients_) {
+        SockT s = from_raw(cs);
         if (send_lvsp_frame(s, kMsgUllcEpochInfo, wire, kWireEpochBytes, 80)) {
             ++sent_cnt;
-            ++it;
-        } else {
-            close_sock(s);
-            it = active_clients_.erase(it);
+        } else if (s != kBadSock) {
+#if defined(_WIN32)
+            (void)::shutdown(s, SD_BOTH);
+#else
+            (void)::shutdown(s, SHUT_RDWR);
+#endif
         }
     }
     return sent_cnt;
@@ -1167,10 +1169,12 @@ void UllcCamServer::tcp_accept_loop() {
 void UllcCamServer::handle_client_socket(intptr_t raw_sock) {
     SockT s = from_raw(raw_sock);
     while (running_.load(std::memory_order_acquire)) {
+        if (!wait_sock_ready(s, false, 80)) {
+            continue;
+        }
         uint8_t mtype = 0u;
         std::vector<uint8_t> pay;
-        if (!recv_lvsp_frame_blocking(s, mtype, pay, 1500)) {
-            // Check if socket is still open (idle keep-open between commands) or closed by peer
+        if (!recv_lvsp_frame_blocking(s, mtype, pay, 350)) {
             char peek_c = 0;
             const auto pn = ::recv(s, &peek_c, 1, MSG_PEEK);
             if (pn == 0 || (pn < 0 && !sock_would_block())) break;
@@ -1265,9 +1269,9 @@ void UllcCamServer::handle_client_socket(intptr_t raw_sock) {
         std::lock_guard<std::mutex> lk(clients_mu_);
         auto it = std::find(active_clients_.begin(), active_clients_.end(), raw_sock);
         if (it != active_clients_.end()) {
-            close_sock(s);
             active_clients_.erase(it);
         }
+        close_sock(s);
         if (--active_client_handlers_ <= 0) {
             active_client_handlers_ = 0;
             clients_cv_.notify_all();
