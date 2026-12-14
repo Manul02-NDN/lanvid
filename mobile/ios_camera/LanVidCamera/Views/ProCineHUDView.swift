@@ -31,52 +31,53 @@ struct ProCineHUDView: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let isLandscape = geo.size.width > geo.size.height
-            let isCompact = geo.size.width < 395 && !isLandscape
-            let safeTop = max(geo.safeAreaInsets.top, isLandscape ? 10 : 12)
-            let safeBot = max(geo.safeAreaInsets.bottom, isLandscape ? 10 : 12)
-            let safeLead = max(geo.safeAreaInsets.leading, isLandscape ? 16 : 12)
-            let safeTrail = max(geo.safeAreaInsets.trailing, isLandscape ? 16 : 12)
+        ZStack {
+            s.canvas.ignoresSafeArea()
 
-            ZStack {
-                s.canvas.ignoresSafeArea()
-
-                if engine.duoMode == .duoCompanion {
-                    duoCompanionDesk(isLandscape: isLandscape, safeTop: safeTop, safeBot: safeBot,
-                                     safeLead: safeLead, safeTrail: safeTrail)
-                } else {
-                    // Full-bleed interactive viewfinder with touch gestures (works in normal AND clean-HUD mode,
-                    // disabled only by Touch Lock or while a drawer/popover window is open).
+            if engine.duoMode != .duoCompanion {
+                // Full-bleed interactive viewfinder edge-to-edge across the entire display
+                GeometryReader { fullGeo in
                     ViewfinderStageView(
                         engine: engine,
-                        isLandscape: isLandscape,
+                        isLandscape: fullGeo.size.width > fullGeo.size.height,
                         interactionEnabled: !touchLocked && !(anyOverlayOpen && !engine.cleanHUD)
                     )
-                    .ignoresSafeArea()
+                }
+                .ignoresSafeArea()
 
-                    // Dismiss scrim: a tap outside an open drawer/popover closes it without refocusing the camera,
-                    // and drags/pinches are swallowed so they never change EV / focus / zoom underneath.
-                    if anyOverlayOpen && !touchLocked && !engine.cleanHUD {
-                        Color.black.opacity(0.001)
-                            .ignoresSafeArea()
-                            .contentShape(Rectangle())
-                            .onTapGesture { closeAllOverlays() }
-                            .gesture(DragGesture(minimumDistance: 0))
-                    }
+                // Dismiss scrim behind open drawers/popovers
+                if anyOverlayOpen && !touchLocked && !engine.cleanHUD {
+                    Color.black.opacity(0.001)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture { closeAllOverlays() }
+                        .gesture(DragGesture(minimumDistance: 0))
+                }
 
-                    // Crisp broadcast Tally frame border (only in PVW / PGM)
-                    if engine.tallyState != .standby {
-                        RoundedRectangle(cornerRadius: 24, style: .continuous)
-                            .stroke(tallyColor, lineWidth: engine.tallyState == .program ? 6 : 4)
-                            .ignoresSafeArea()
-                            .allowsHitTesting(false)
-                    }
+                // Crisp broadcast Tally frame border (only in PVW / PGM)
+                if engine.tallyState != .standby {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous)
+                        .stroke(tallyColor, lineWidth: engine.tallyState == .program ? 6 : 4)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
+            }
 
-                    if touchLocked {
-                        touchLockOverlay(safeTop: safeTop, safeBot: safeBot, safeLead: safeLead, safeTrail: safeTrail)
+            // Safe-area-bounded HUD layer: strictly clamped to safeGeo.size so Portrait (375..430 pt)
+            // and Landscape (Dynamic Island / Notch) can NEVER overflow past any screen edge!
+            GeometryReader { safeGeo in
+                let isLandscape = safeGeo.size.width > safeGeo.size.height
+                let isCompact = safeGeo.size.width < 395 && !isLandscape
+                let hPad: CGFloat = isLandscape ? 12 : 10
+                let vPad: CGFloat = isLandscape ? 6 : 6
+
+                Group {
+                    if engine.duoMode == .duoCompanion {
+                        duoCompanionDesk(isLandscape: isLandscape)
+                    } else if touchLocked {
+                        touchLockOverlay()
                     } else if engine.cleanHUD {
-                        cleanHudOverlay(safeTop: safeTop, safeBot: safeBot, safeLead: safeLead, safeTrail: safeTrail)
+                        cleanHudOverlay()
                     } else {
                         VStack(spacing: isCompact ? 6 : 8) {
                             topStudioBar(isLandscape: isLandscape, isCompact: isCompact)
@@ -88,26 +89,29 @@ struct ProCineHUDView: View {
 
                             // Active expandable LanVid Studio Drawer OR unobstructed viewfinder quick controls
                             if let drawer = activeDrawer {
-                                drawerContainer(for: drawer, maxHeight: isLandscape ? geo.size.height * 0.64 : geo.size.height * 0.56, isCompact: isCompact)
-                                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                                drawerContainer(
+                                    for: drawer,
+                                    maxHeight: isLandscape ? safeGeo.size.height * 0.64 : safeGeo.size.height * 0.54,
+                                    isCompact: isCompact
+                                )
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
                             } else {
                                 if showStabPopover {
                                     stabilizationQuickPopover
                                         .transition(.move(edge: .bottom).combined(with: .opacity))
                                 }
-                                viewfinderQuickStrip(isCompact: isCompact)
+                                viewfinderQuickStrip(isLandscape: isLandscape, isCompact: isCompact)
                             }
 
                             bottomStudioDock(isLandscape: isLandscape, isCompact: isCompact)
                         }
-                        .padding(.top, safeTop)
-                        .padding(.bottom, safeBot)
-                        .padding(.leading, safeLead)
-                        .padding(.trailing, safeTrail)
+                        .padding(.horizontal, hPad)
+                        .padding(.vertical, vPad)
                     }
                 }
+                .frame(width: safeGeo.size.width, height: safeGeo.size.height)
+                .clipped()
             }
-            .ignoresSafeArea()
         }
         .sheet(isPresented: $showDuoSheet) {
             DuoSyncSheetView()
@@ -134,7 +138,7 @@ struct ProCineHUDView: View {
 
     // MARK: - Operator Touch Lock Overlay (hold ~1 s to unlock)
 
-    private func touchLockOverlay(safeTop: CGFloat, safeBot: CGFloat, safeLead: CGFloat, safeTrail: CGFloat) -> some View {
+    private func touchLockOverlay() -> some View {
         ZStack {
             // Transparent full-screen touch shield blocking accidental taps on viewfinder/controls
             Color.black.opacity(0.001)
@@ -167,6 +171,8 @@ struct ProCineHUDView: View {
                          ? tr("Розблокування...", "Unlocking...")
                          : tr("Екран заблоковано · Утримуйте 1 с", "Touch Locked · Hold 1s"))
                         .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 .foregroundColor(.white)
                 .padding(.horizontal, 16)
@@ -178,8 +184,6 @@ struct ProCineHUDView: View {
                     Capsule().stroke(isHoldingUnlock ? s.accent : Color.white.opacity(0.25), lineWidth: 1)
                 )
                 .gesture(
-                    // @GestureState resets automatically when iOS cancels the gesture (Home swipe, call, banner),
-                    // so an interrupted hold can never unlock the screen unattended.
                     DragGesture(minimumDistance: 0)
                         .updating($isHoldingUnlock) { _, state, _ in state = true }
                 )
@@ -194,20 +198,16 @@ struct ProCineHUDView: View {
                         }
                     }
                 }
-                .padding(.bottom, 14)
+                .padding(.bottom, 10)
             }
-            .padding(.top, safeTop)
-            .padding(.bottom, safeBot)
-            .padding(.leading, safeLead)
-            .padding(.trailing, safeTrail)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
     }
 
     // MARK: - Clean Viewfinder Mode (minimal chrome)
 
-    private func cleanHudOverlay(safeTop: CGFloat, safeBot: CGFloat, safeLead: CGFloat, safeTrail: CGFloat) -> some View {
-        // Clean camera image: no bars or pills. Camera gestures stay fully active underneath;
-        // only a discreet 44 pt restore button (shielded so near-misses never refocus the camera).
+    private func cleanHudOverlay() -> some View {
         VStack {
             HStack {
                 Spacer()
@@ -231,24 +231,24 @@ struct ProCineHUDView: View {
             if let toast = engine.touchHUD.toastText {
                 touchToastPill(text: toast, icon: engine.touchHUD.toastIcon)
                     .allowsHitTesting(false)
-                    .padding(.bottom, 12)
+                    .padding(.bottom, 10)
             }
         }
-        .padding(.top, safeTop)
-        .padding(.bottom, safeBot)
-        .padding(.leading, safeLead)
-        .padding(.trailing, safeTrail)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
     }
 
     // MARK: - Top LanVid Studio Header Bar (matches ref1–ref4 titlebar)
 
     private func topStudioBar(isLandscape: Bool, isCompact: Bool) -> some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                // Brand mark + Status/Tally pill
+        let iconSz: CGFloat = isLandscape ? 30 : 28
+        let iconGap: CGFloat = isLandscape ? 5 : 4
+        return VStack(spacing: 6) {
+            HStack(spacing: isLandscape ? 8 : 6) {
+                // Brand mark + Status/Tally pill (wordmark only in Landscape so Portrait never overflows!)
                 HStack(spacing: 6) {
-                    LanVidBrandMark(size: 23)
-                    if isLandscape || (!isCompact && !engine.remoteRec) {
+                    LanVidBrandMark(size: isLandscape ? 23 : 22)
+                    if isLandscape {
                         Text("LanVid")
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundColor(s.text)
@@ -268,7 +268,7 @@ struct ProCineHUDView: View {
                 } label: {
                     let pillLabel: String = {
                         if engine.codec == .ullc && engine.isStreaming {
-                            let tallyBadge = engine.tallyState == .program ? "ON AIR" : "PREVIEW"
+                            let tallyBadge = engine.tallyState == .program ? "ON AIR" : "PVW"
                             return "\(engine.displayBadgeTag) · \(tallyBadge)"
                         }
                         if engine.tallyState != .standby {
@@ -278,7 +278,7 @@ struct ProCineHUDView: View {
                             return "\(engine.displayBadgeTag) · \(tr("Онлайн", "Online"))"
                         }
                         if engine.isIntercomActive {
-                            return "\(engine.displayBadgeTag) · \(tr("Інтерком", "Intercom"))"
+                            return "\(engine.displayBadgeTag) · IC"
                         }
                         return engine.displayBadgeTag
                     }()
@@ -308,7 +308,7 @@ struct ProCineHUDView: View {
                 if engine.remoteRec {
                     StudioBadge(text: "● REC", tone: .red)
                 }
-                if engine.isIntercomActive, let activeGrp = engine.activeIntercomGroup {
+                if isLandscape, engine.isIntercomActive, let activeGrp = engine.activeIntercomGroup {
                     Button {
                         withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
                             activeDrawer = .monitor
@@ -327,7 +327,7 @@ struct ProCineHUDView: View {
                         .overlay(Capsule().stroke(activeGrp.accentColor.opacity(0.55), lineWidth: 0.75))
                     }
                     .buttonStyle(.plain)
-                } else if engine.isIntercomActive && !engine.directorSpeaking && (isLandscape || !isCompact) {
+                } else if isLandscape && engine.isIntercomActive && !engine.directorSpeaking {
                     StudioBadge(text: "IFB", tone: .green)
                 }
                 if engine.directorSpeaking && isLandscape {
@@ -336,22 +336,22 @@ struct ProCineHUDView: View {
 
                 Spacer(minLength: 2)
 
-                // Right icon controls (Duo, Theme toggle, Clean HUD, Settings — matching ref1–ref4 top-right)
-                HStack(spacing: 5) {
+                // Right icon controls (Duo, Theme toggle, Touch Lock, Clean HUD, Settings)
+                HStack(spacing: iconGap) {
                     StudioIconButton(
                         systemName: "rectangle.split.2x1",
                         active: engine.duoMode != .singleHUD,
-                        size: 30
+                        size: iconSz
                     ) { showDuoSheet = true }
 
                     StudioIconButton(
                         systemName: engine.themeMode == .dark ? "moon" : "sun.max",
-                        size: 30
+                        size: iconSz
                     ) { engine.toggleTheme() }
 
                     StudioIconButton(
                         systemName: "lock.open",
-                        size: 30
+                        size: iconSz
                     ) {
                         withAnimation(.easeInOut(duration: 0.18)) {
                             activeDrawer = nil
@@ -363,7 +363,7 @@ struct ProCineHUDView: View {
 
                     StudioIconButton(
                         systemName: "eye",
-                        size: 30
+                        size: iconSz
                     ) {
                         withAnimation(.easeInOut(duration: 0.18)) {
                             activeDrawer = nil
@@ -375,66 +375,65 @@ struct ProCineHUDView: View {
 
                     StudioIconButton(
                         systemName: "gearshape",
-                        size: 30
+                        size: iconSz
                     ) { showSettingsSheet = true }
                 }
+                .fixedSize()
             }
 
             // Secondary compact telemetry bar in Portrait (timecode + format + bitrate + latency + battery/temp)
             if !isLandscape {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Text(engine.telemetry.timecode)
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundColor(s.text)
+                        .lineLimit(1)
                         .fixedSize()
 
                     Text("·").foregroundColor(s.text3)
 
                     if engine.codec == .ullc {
                         let resTag = "\(engine.resolution == .hd720 ? "720p" : "1080p")\(engine.fps)"
-                        Text(String(format: "%@ • %.1fM • Metal %.1f%@ • RTT %.1f%@ • %d/5",
+                        Text(String(format: "%@ · %.1fM · %.1f%@ · %d/5",
                                     resTag,
                                     engine.telemetry.bitrateMbps,
                                     engine.telemetry.ullcMetalMs, tr("мс", "ms"),
-                                    engine.telemetry.ullcRttMs, tr("мс", "ms"),
                                     engine.telemetry.ullcCleanSlots))
-                            .font(.system(size: 10.2, weight: .medium).monospacedDigit())
+                            .font(.system(size: 10, weight: .medium).monospacedDigit())
                             .foregroundColor(s.text2)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     } else {
                         Text(String(format: "%@ %dp · %.1fM · %.0f%@",
                                     engine.resolution.rawValue, engine.fps,
                                     engine.telemetry.bitrateMbps, engine.telemetry.latencyMs,
                                     tr("мс", "ms")))
-                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .font(.system(size: 10, weight: .medium).monospacedDigit())
                             .foregroundColor(s.text2)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                     }
 
                     if engine.directorSpeaking {
                         HStack(spacing: 3) {
                             Image(systemName: "mic.fill")
-                                .font(.system(size: 9, weight: .bold))
-                            Text(tr("Режисер", "Dir"))
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 8.5, weight: .bold))
+                            Text(tr("Реж.", "Dir"))
+                                .font(.system(size: 9.5, weight: .semibold))
                         }
                         .foregroundColor(s.accent)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(s.accentSoft))
                         .fixedSize()
                     } else if engine.isIntercomActive {
-                        HStack(spacing: 3) {
-                            Image(systemName: "headphones")
-                                .font(.system(size: 9, weight: .bold))
-                            Text("IFB")
-                                .font(.system(size: 10, weight: .semibold))
-                        }
-                        .foregroundColor(s.green)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(s.greenSoft))
-                        .fixedSize()
+                        Text(engine.activeIntercomGroup?.name ?? "IFB")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(engine.activeIntercomGroup?.accentColor ?? s.green)
+                            .lineLimit(1)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(s.greenSoft))
                     }
 
                     Spacer(minLength: 2)
@@ -447,12 +446,13 @@ struct ProCineHUDView: View {
                             .foregroundColor(engine.telemetry.batteryPct <= 15 ? s.red : s.text2)
                     }
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .lineLimit(1)
                     .fixedSize()
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, isLandscape ? 10 : 8)
+        .padding(.vertical, 7)
         .background(
             RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous)
                 .fill(s.hudBar)
@@ -611,7 +611,7 @@ struct ProCineHUDView: View {
 
     // MARK: - Viewfinder Quick Strip (Stabilization Pill + Zoom Wheel Pill + Flip + Demo Quick Pill)
 
-    private func viewfinderQuickStrip(isCompact: Bool) -> some View {
+    private func viewfinderQuickStrip(isLandscape: Bool, isCompact: Bool) -> some View {
         VStack(spacing: 8) {
             // Subtle idle quick-connect strip when not live (leaves viewfinder completely open!)
             if !engine.isStreaming && !engine.isDemoMode {
@@ -626,6 +626,7 @@ struct ProCineHUDView: View {
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(s.text)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
                         .buttonStyle(.plain)
                     } else {
@@ -633,6 +634,7 @@ struct ProCineHUDView: View {
                             .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                             .foregroundColor(s.text2)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                     Spacer(minLength: 4)
                     Button {
@@ -643,6 +645,7 @@ struct ProCineHUDView: View {
                                 .font(.system(size: 11))
                             Text(tr("Демо", "Demo"))
                                 .font(.system(size: 11.5, weight: .semibold))
+                                .lineLimit(1)
                         }
                         .foregroundColor(s.text)
                         .padding(.horizontal, 10)
@@ -652,14 +655,14 @@ struct ProCineHUDView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .background(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).fill(s.hudBar))
                 .overlay(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).stroke(s.border, lineWidth: 0.75))
             }
 
             // Main tactile quick strip: Stabilization | Zoom/Lenses | Flip
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 // Quick Stabilization pill (tap opens 5-level selector in all codecs including ULLC)
                 Button {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.85)) {
@@ -674,8 +677,9 @@ struct ProCineHUDView: View {
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(engine.stabilizationLevel == .off ? s.text2 : s.text)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.82)
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .frame(height: 32)
                     .background(
                         Capsule().fill(showStabPopover ? s.accentSoft : s.hudBar)
@@ -690,16 +694,18 @@ struct ProCineHUDView: View {
 
                 Spacer(minLength: 2)
 
-                // LanVid Studio Zoom Pill (.zoom-pill from ref1 & ref2!)
+                // LanVid Studio Zoom Pill (+/- steppers shown in Landscape; Portrait uses crisp 4-lens pill + pinch zoom)
                 HStack(spacing: 2) {
-                    Button { engine.stepZoom(up: false) } label: {
-                        Text("−")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(s.text2)
-                            .frame(width: 26, height: 26)
-                            .contentShape(Rectangle())
+                    if isLandscape {
+                        Button { engine.stepZoom(up: false) } label: {
+                            Text("−")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(s.text2)
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
 
                     ForEach([CineLens.ultraWide, .wide, .tele, .tele3x]) { preset in
                         let isSelected = (engine.lens == preset)
@@ -710,7 +716,8 @@ struct ProCineHUDView: View {
                             Text(showLiveZoom ? String(format: "%.1f×", engine.zoomFactor) : preset.rawValue.replacingOccurrences(of: "x", with: "×"))
                                 .font(.system(size: 11, weight: isSelected ? .bold : .medium, design: .monospaced))
                                 .foregroundColor(isSelected ? s.accent : s.text2)
-                                .padding(.horizontal, isCompact ? 6 : 8)
+                                .lineLimit(1)
+                                .padding(.horizontal, isLandscape ? 8 : 7)
                                 .frame(height: 26)
                                 .background(
                                     Capsule().fill(isSelected ? s.accentSoft : Color.clear)
@@ -720,14 +727,16 @@ struct ProCineHUDView: View {
                         .buttonStyle(.plain)
                     }
 
-                    Button { engine.stepZoom(up: true) } label: {
-                        Text("+")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(s.text2)
-                            .frame(width: 26, height: 26)
-                            .contentShape(Rectangle())
+                    if isLandscape {
+                        Button { engine.stepZoom(up: true) } label: {
+                            Text("+")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(s.text2)
+                                .frame(width: 26, height: 26)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(3)
                 .background(Capsule().fill(s.hudBar))
@@ -917,11 +926,13 @@ struct ProCineHUDView: View {
 
             // Exposure: EV compensation + Shutter Angle + ISO
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
+                HStack(spacing: 6) {
                     Text(tr("Експозиція", "Exposure"))
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundColor(s.text)
-                    Spacer()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 4)
                     StudioPresetChip(
                         title: engine.autoExposure ? tr("Авто (AE)", "Auto (AE)") : tr("Ручна (M)", "Manual (M)"),
                         active: !engine.autoExposure
@@ -970,12 +981,16 @@ struct ProCineHUDView: View {
                     Text("SHUTTER")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundColor(s.text3)
-                        .frame(width: 64, alignment: .leading)
-                    ForEach([45, 90, 180, 360], id: \.self) { ang in
-                        StudioPresetChip(title: "\(ang)°", active: !engine.autoExposure && engine.shutterAngle == ang) {
-                            engine.autoExposure = false
-                            engine.shutterAngle = ang
-                            engine.applyManualCameraControls()
+                        .frame(width: 54, alignment: .leading)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach([45, 90, 180, 360], id: \.self) { ang in
+                                StudioPresetChip(title: "\(ang)°", active: !engine.autoExposure && engine.shutterAngle == ang) {
+                                    engine.autoExposure = false
+                                    engine.shutterAngle = ang
+                                    engine.applyManualCameraControls()
+                                }
+                            }
                         }
                     }
                 }
@@ -1077,8 +1092,11 @@ struct ProCineHUDView: View {
                     }
                     Spacer()
                     if engine.codec == .ullc {
+                        let stabTag = engine.activeHardwareStabilization == .off
+                            ? "OIS"
+                            : engine.activeHardwareStabilization.title
                         StudioBadge(
-                            text: engine.telemetry.ullcThermalSevere ? "Zero-IDR • 1/8 Thermal" : "Zero-IDR • OIS 0 ms",
+                            text: engine.telemetry.ullcThermalSevere ? "Zero-IDR • 1/8 Thermal" : "Zero-IDR • \(stabTag)",
                             tone: engine.telemetry.ullcThermalSevere ? .amber : .green
                         )
                     } else {
@@ -1150,6 +1168,7 @@ struct ProCineHUDView: View {
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundColor(s.text3)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                         }
                         Spacer()
                         StudioBadge(
@@ -1409,12 +1428,14 @@ struct ProCineHUDView: View {
 
             // Live Dual-Line Telemetry Graph (.net-chart-card from ref3 & ref4)
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
+                HStack(spacing: 6) {
                     Text(tr("Трафік і затримка в реальному часі", "Real-Time Traffic & Latency"))
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(s.text2)
-                    Spacer()
-                    HStack(spacing: 10) {
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.76)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 8) {
                         HStack(spacing: 4) {
                             Circle().fill(s.accent).frame(width: 6, height: 6)
                             Text(tr("Трафік", "Traffic")).font(.system(size: 10)).foregroundColor(s.text3)
@@ -1424,6 +1445,7 @@ struct ProCineHUDView: View {
                             Text(tr("Затримка", "Latency")).font(.system(size: 10)).foregroundColor(s.text3)
                         }
                     }
+                    .fixedSize()
                 }
 
                 liveTelemetryGraph
@@ -1648,7 +1670,7 @@ struct ProCineHUDView: View {
 
             // Vertical Intercom Mixer Strips (exact .mixer strips from ref3!)
             if engine.showHistogram {
-            HStack(spacing: 12) {
+            HStack(spacing: isCompact ? 8 : 12) {
                 let micOpen = engine.isIntercomActive && (engine.pttActive || engine.latchActive)
                 let ifbOpen = engine.isIntercomActive && engine.ifbEnabled
                 mixerStrip(
@@ -1874,9 +1896,9 @@ struct ProCineHUDView: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 9)
         .padding(.vertical, 8)
-        .frame(width: 88)
+        .frame(width: 84)
         .background(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).fill(s.surface))
         .overlay(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).stroke(s.border, lineWidth: 0.75))
     }
@@ -1893,6 +1915,8 @@ struct ProCineHUDView: View {
                     Text("\(engine.browser.studios.count) \(tr("відео", "video")) · \(engine.browser.intercomDesks.count) \(tr("інтерком", "intercom")) · \(engine.browser.duoPeers.count) Duo")
                         .font(.system(size: 11))
                         .foregroundColor(s.text3)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.80)
                 }
                 Spacer()
                 StudioIconButton(systemName: "arrow.clockwise", size: 28, bordered: true) {
@@ -2142,126 +2166,223 @@ struct ProCineHUDView: View {
         }
     }
 
-    // MARK: - Bottom LanVid Studio Dock (Stacked Icon+Label Segmented Tabs + Intercom + Primary GO LIVE Button)
+    // MARK: - Bottom LanVid Studio Dock (Adaptive: 2-row Portrait / 1-row Landscape)
 
-    private func bottomStudioDock(isLandscape: Bool, isCompact: Bool) -> some View {
-        HStack(spacing: 6) {
-            // 4 LanVid Studio Segmented Tabs (stacked icon + full crisp label — zero truncation!)
-            HStack(spacing: 2) {
-                ForEach(StudioDrawerTab.allCases) { tab in
-                    let isActive = (activeDrawer == tab)
-                    Button {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                            showStabPopover = false
-                            activeDrawer = isActive ? nil : tab
-                        }
-                    } label: {
-                        Group {
-                            if isLandscape {
-                                HStack(spacing: 5) {
-                                    Image(systemName: tab.icon)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                    Text(tab.title)
-                                        .font(.system(size: 12, weight: isActive ? .semibold : .medium))
-                                        .lineLimit(1)
-                                }
-                            } else {
-                                VStack(spacing: 2) {
-                                    Image(systemName: tab.icon)
-                                        .font(.system(size: 13.5, weight: isActive ? .semibold : .medium))
-                                    Text(tab.title)
-                                        .font(.system(size: 9.5, weight: isActive ? .semibold : .medium))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.8)
-                                }
+    private func studioDrawerTabsBar(isLandscape: Bool) -> some View {
+        HStack(spacing: 2) {
+            ForEach(StudioDrawerTab.allCases) { tab in
+                let isActive = (activeDrawer == tab)
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        showStabPopover = false
+                        activeDrawer = isActive ? nil : tab
+                    }
+                } label: {
+                    Group {
+                        if isLandscape {
+                            HStack(spacing: 5) {
+                                Image(systemName: tab.icon)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                Text(tab.title)
+                                    .font(.system(size: 12, weight: isActive ? .semibold : .medium))
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            VStack(spacing: 2) {
+                                Image(systemName: tab.icon)
+                                    .font(.system(size: 13.5, weight: isActive ? .semibold : .medium))
+                                Text(tab.title)
+                                    .font(.system(size: 10.5, weight: isActive ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
                             }
                         }
-                        .foregroundColor(isActive ? s.text : s.text2)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: isLandscape ? 34 : 40)
-                        .padding(.horizontal, 3)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(isActive ? s.segActive : Color.clear)
-                                .shadow(color: isActive ? Color.black.opacity(s.isDark ? 0.30 : 0.08) : .clear, radius: 2, y: 1)
-                        )
-                        .contentShape(Rectangle())
+                    }
+                    .foregroundColor(isActive ? s.text : s.text2)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: isLandscape ? 34 : 38)
+                    .padding(.horizontal, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(isActive ? s.segActive : Color.clear)
+                            .shadow(color: isActive ? Color.black.opacity(s.isDark ? 0.30 : 0.08) : .clear, radius: 2, y: 1)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(s.surface2))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(s.border, lineWidth: 0.75))
+    }
+
+    private func primaryGoLiveButton(height: CGFloat) -> some View {
+        Button {
+            engine.toggleStreaming()
+        } label: {
+            HStack(spacing: 5) {
+                if engine.isStreaming || engine.isDemoMode {
+                    RoundedRectangle(cornerRadius: 2).fill(Color.white).frame(width: 8.5, height: 8.5)
+                    Text(tr("Стоп", "Stop"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                } else {
+                    Circle().fill(s.red).frame(width: 7.5, height: 7.5)
+                    Text(tr("Ефір", "Live"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                }
+            }
+            .foregroundColor((engine.isStreaming || engine.isDemoMode) ? .white : s.primaryFg)
+            .padding(.horizontal, 13)
+            .frame(height: height)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill((engine.isStreaming || engine.isDemoMode) ? s.red : s.primaryBg)
+            )
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func bottomStudioDock(isLandscape: Bool, isCompact: Bool) -> some View {
+        let micLive = engine.isIntercomActive && (engine.pttActive || engine.latchActive)
+        return Group {
+            if isLandscape {
+                HStack(spacing: 6) {
+                    studioDrawerTabsBar(isLandscape: true)
+
+                    Button {
+                        engine.toggleIntercom()
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "headphones")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(engine.isIntercomActive ? s.green : s.text3)
+                                .frame(width: 34, height: 40)
+                            if engine.isIntercomActive {
+                                Circle()
+                                    .fill(engine.directorSpeaking ? s.accent : s.green)
+                                    .frame(width: 6.5, height: 6.5)
+                                    .padding(5)
+                            }
+                        }
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(engine.isIntercomActive ? s.greenSoft : s.surface2))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(engine.isIntercomActive ? (engine.directorSpeaking ? s.accent : s.green.opacity(0.65)) : s.border, lineWidth: 0.75))
                     }
                     .buttonStyle(.plain)
-                }
-            }
-            .padding(3)
-            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(s.surface2))
-            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(s.border, lineWidth: 0.75))
+                    .accessibilityLabel(engine.isIntercomActive ? tr("Вимкнути інтерком", "Turn Intercom Off") : tr("Увімкнути інтерком", "Turn Intercom On"))
 
-            // Independent Intercom ON/OFF + Quick Mic PTT pills (always visible, even in compact portrait!)
-            let quickBtnW: CGFloat = (isCompact && !isLandscape) ? 32 : 34
-            let micLive = engine.isIntercomActive && (engine.pttActive || engine.latchActive)
-
-            Button {
-                engine.toggleIntercom()
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "headphones")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(engine.isIntercomActive ? s.green : s.text3)
-                        .frame(width: quickBtnW, height: isLandscape ? 40 : 46)
-                    if engine.isIntercomActive {
-                        Circle()
-                            .fill(engine.directorSpeaking ? s.accent : s.green)
-                            .frame(width: 6.5, height: 6.5)
-                            .padding(5)
+                    Button {
+                        engine.togglePtt()
+                    } label: {
+                        Image(systemName: micLive ? "mic.fill" : "mic")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(micLive ? .white : (engine.isIntercomActive ? s.text : s.text3))
+                            .frame(width: 34, height: 40)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(micLive ? s.red : s.surface2))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(micLive ? s.red : s.border, lineWidth: 0.75))
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(micLive ? tr("Вимкнути мікрофон", "Mute Intercom Mic") : tr("Говорити в інтерком", "Intercom Mic PTT"))
+
+                    primaryGoLiveButton(height: 40)
                 }
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(engine.isIntercomActive ? s.greenSoft : s.surface2)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(engine.isIntercomActive ? (engine.directorSpeaking ? s.accent : s.green.opacity(0.65)) : s.border, lineWidth: 0.75)
-                )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(engine.isIntercomActive ? tr("Вимкнути інтерком", "Turn Intercom Off") : tr("Увімкнути інтерком", "Turn Intercom On"))
+            } else {
+                // Portrait 2-row Studio Dock:
+                // Row 1: Intercom + PTT + Latch + Chime + Primary GO LIVE / STOP button
+                // Row 2: Full-width 4-tab Studio navigation (Камера | Якість | Монітор | Мережа)
+                VStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Button {
+                            engine.toggleIntercom()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "headphones")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(tr("Інтерком", "Intercom"))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.80)
+                                if engine.isIntercomActive {
+                                    Circle()
+                                        .fill(engine.directorSpeaking ? s.accent : s.green)
+                                        .frame(width: 6, height: 6)
+                                }
+                            }
+                            .foregroundColor(engine.isIntercomActive ? s.green : s.text2)
+                            .padding(.horizontal, 9)
+                            .frame(height: 34)
+                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(engine.isIntercomActive ? s.greenSoft : s.surface2))
+                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(engine.isIntercomActive ? (engine.directorSpeaking ? s.accent : s.green.opacity(0.65)) : s.border, lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
 
-            Button {
-                engine.togglePtt()
-            } label: {
-                Image(systemName: micLive ? "mic.fill" : "mic")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundColor(micLive ? .white : (engine.isIntercomActive ? s.text : s.text3))
-                    .frame(width: quickBtnW, height: isLandscape ? 40 : 46)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(micLive ? s.red : s.surface2))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(micLive ? s.red : s.border, lineWidth: 0.75))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(micLive ? tr("Вимкнути мікрофон", "Mute Intercom Mic") : tr("Говорити в інтерком", "Intercom Mic PTT"))
+                        Button {
+                            engine.togglePtt()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: micLive ? "mic.fill" : "mic")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text("PTT")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundColor(micLive ? .white : (engine.isIntercomActive ? s.text : s.text3))
+                            .padding(.horizontal, 8)
+                            .frame(height: 34)
+                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(micLive ? s.red : s.surface2))
+                            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(micLive ? s.red : s.border, lineWidth: 0.75))
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .buttonStyle(.plain)
 
-            // Primary Action Button (.btn-primary white / .btn-danger.solid red when live)
-            Button {
-                engine.toggleStreaming()
-            } label: {
-                HStack(spacing: 5) {
-                    if engine.isStreaming || engine.isDemoMode {
-                        RoundedRectangle(cornerRadius: 2).fill(Color.white).frame(width: 8.5, height: 8.5)
-                        Text(tr("Стоп", "Stop"))
-                            .font(.system(size: 12, weight: .semibold))
-                    } else {
-                        Circle().fill(s.red).frame(width: 7.5, height: 7.5)
-                        Text(tr("Ефір", "Live"))
-                            .font(.system(size: 12, weight: .semibold))
+                        let latchOn = engine.isIntercomActive && engine.latchActive
+                        Button {
+                            engine.toggleLatch()
+                        } label: {
+                            Text("Latch")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(latchOn ? .black : (engine.isIntercomActive ? s.text2 : s.text3))
+                                .lineLimit(1)
+                                .padding(.horizontal, 8)
+                                .frame(height: 34)
+                                .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(latchOn ? s.yellow : s.surface2))
+                                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .stroke(latchOn ? s.yellow : s.border, lineWidth: 0.75))
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            engine.triggerCallChime()
+                        } label: {
+                            Image(systemName: "bell.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(engine.chimeActive ? .white : s.amber)
+                                .frame(width: 34, height: 34)
+                                .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(engine.chimeActive ? s.amber : s.surface2))
+                                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .stroke(s.amber.opacity(0.45), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(tr("Сигнал виклику", "Call Chime"))
+
+                        Spacer(minLength: 4)
+
+                        primaryGoLiveButton(height: 34)
                     }
+
+                    studioDrawerTabsBar(isLandscape: false)
                 }
-                .foregroundColor((engine.isStreaming || engine.isDemoMode) ? .white : s.primaryFg)
-                .padding(.horizontal, 11)
-                .frame(height: isLandscape ? 40 : 46)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill((engine.isStreaming || engine.isDemoMode) ? s.red : s.primaryBg)
-                )
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 7)
@@ -2272,28 +2393,32 @@ struct ProCineHUDView: View {
 
     // MARK: - Mode 3: iPhone Duo Director Companion Desk
 
-    private func duoCompanionDesk(isLandscape: Bool, safeTop: CGFloat, safeBot: CGFloat,
-                                  safeLead: CGFloat, safeTrail: CGFloat) -> some View {
+    private func duoCompanionDesk(isLandscape: Bool) -> some View {
         ScrollView {
             VStack(spacing: 14) {
-                HStack {
+                HStack(spacing: 8) {
                     LanVidBrandMark(size: 26)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(tr("iPhone Duo — Пульт Режисера", "iPhone Duo — Director Companion"))
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundColor(s.text)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.80)
                         Text(tr("Бездротовий контроль фокусу, експозиції, Tally та інтеркому",
                                 "Wireless Focus Pull, Exposure, Tally & Duplex Intercom"))
                             .font(.system(size: 11.5))
                             .foregroundColor(s.text2)
+                            .lineLimit(2)
                     }
-                    Spacer()
+                    Spacer(minLength: 4)
                     Button(tr("Видошукач", "Viewfinder")) { engine.setDuoMode(.singleHUD) }
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(s.primaryFg)
-                        .padding(.horizontal, 12)
+                        .lineLimit(1)
+                        .padding(.horizontal, 11)
                         .frame(height: 32)
                         .background(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).fill(s.primaryBg))
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 // Tally Switcher
@@ -2308,7 +2433,9 @@ struct ProCineHUDView: View {
                                 engine.sendCompanionCommandToSelectedPeer()
                             } label: {
                                 Text(st.badgeText)
-                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.80)
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 40)
                                     .background(RoundedRectangle(cornerRadius: StudioPalette.rSm, style: .continuous).fill(active ? tint : s.surface2))
@@ -2326,10 +2453,13 @@ struct ProCineHUDView: View {
                             Text(tr("Бездротовий фокус (Rack Focus A ↔ B)", "Wireless Focus Pull (A ↔ B)"))
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(s.text)
-                            Spacer()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.80)
+                            Spacer(minLength: 4)
                             Text("\(Int(engine.focusPosition * 100))%")
                                 .font(.system(size: 13, weight: .bold, design: .monospaced))
                                 .foregroundColor(s.accent)
+                                .fixedSize()
                         }
                         Slider(value: $engine.focusPosition, in: 0...1)
                             .onChange(of: engine.focusPosition) { _ in
@@ -2341,12 +2471,16 @@ struct ProCineHUDView: View {
                             Button(tr("Точка A", "Mark A") + " (\(Int(engine.focusPointA * 100))%)") { engine.rackFocus(to: engine.focusPointA) }
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(s.text)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
                                 .frame(maxWidth: .infinity, minHeight: 36)
                                 .background(RoundedRectangle(cornerRadius: StudioPalette.rSm).fill(s.surface2))
                                 .overlay(RoundedRectangle(cornerRadius: StudioPalette.rSm).stroke(s.borderStrong, lineWidth: 0.75))
                             Button(tr("Точка B", "Mark B") + " (\(Int(engine.focusPointB * 100))%)") { engine.rackFocus(to: engine.focusPointB) }
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(s.text)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
                                 .frame(maxWidth: .infinity, minHeight: 36)
                                 .background(RoundedRectangle(cornerRadius: StudioPalette.rSm).fill(s.surface2))
                                 .overlay(RoundedRectangle(cornerRadius: StudioPalette.rSm).stroke(s.borderStrong, lineWidth: 0.75))
@@ -2354,10 +2488,8 @@ struct ProCineHUDView: View {
                     }
                 }
             }
-            .padding(.top, safeTop)
-            .padding(.bottom, safeBot)
-            .padding(.leading, safeLead)
-            .padding(.trailing, safeTrail)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
         .background(s.bg.ignoresSafeArea())
     }

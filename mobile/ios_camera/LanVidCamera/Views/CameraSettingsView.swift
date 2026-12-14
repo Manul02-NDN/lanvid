@@ -32,7 +32,7 @@ struct CameraSettingsView: View {
                                     title: { $0 == .dark ? tr("Темна", "Dark") : tr("Світла", "Light") },
                                     compact: true
                                 )
-                                .frame(width: 152)
+                                .frame(maxWidth: 148)
                             }
 
                             Divider().overlay(s.border)
@@ -248,31 +248,35 @@ struct CameraSettingsView: View {
                     // Section 4b: Intercom V2 Voice Profile & Spectral NR
                     sectionBlock(title: tr("Інтерком V2 — Профіль мови та Шумодав", "Intercom V2 — Voice Profile & Spectral NR")) {
                         VStack(alignment: .leading, spacing: 10) {
-                            HStack {
+                            HStack(spacing: 8) {
                                 Text(tr("Бітрейт Opus", "Opus Bitrate"))
                                     .font(.system(size: 13))
                                     .foregroundColor(s.text)
-                                Spacer()
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                Spacer(minLength: 4)
                                 Picker("", selection: $engine.intercomBitrateKbps) {
                                     Text("12k").tag(12)
                                     Text("16k").tag(16)
                                     Text("24k").tag(24)
                                 }
                                 .pickerStyle(.segmented)
-                                .frame(width: 170)
+                                .frame(maxWidth: 162)
                             }
                             Divider().overlay(s.border)
-                            HStack {
+                            HStack(spacing: 8) {
                                 Text(tr("Розмір кадру", "Frame Size"))
                                     .font(.system(size: 13))
                                     .foregroundColor(s.text)
-                                Spacer()
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                Spacer(minLength: 4)
                                 Picker("", selection: $engine.intercomFrameMs) {
                                     Text("20 ms (FEC)").tag(20)
                                     Text("10 ms").tag(10)
                                 }
                                 .pickerStyle(.segmented)
-                                .frame(width: 170)
+                                .frame(maxWidth: 162)
                             }
                             Divider().overlay(s.border)
                             Toggle(tr("Захист втрат (Opus In-Band FEC)", "Packet Loss Recovery (In-Band FEC)"),
@@ -313,14 +317,17 @@ struct CameraSettingsView: View {
                             }
                             if engine.isIntercomActive {
                                 Divider().overlay(s.border)
-                                HStack {
+                                VStack(alignment: .leading, spacing: 3) {
                                     Text(String(format: "TX %.1f / RX %.1f kbps", engine.intercomStats.txKbps, engine.intercomStats.rxKbps))
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundColor(s.text2)
-                                    Spacer()
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.80)
                                     Text("FEC \(engine.intercomStats.fecRecovered) · PLC \(engine.intercomStats.plcConcealed) · NR -\(String(format: "%.1f", engine.intercomStats.nrReductionDb)) dB")
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundColor(s.text3)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.80)
                                 }
                             }
                         }
@@ -421,23 +428,25 @@ struct CameraSettingsView: View {
                                 // Live photometric & AE->10ms exposure invariant chips (prevents under-exposure / maxISO clipping!)
                                 let yOk = (ullcLab.liveMeanY >= 92.0 && ullcLab.liveMeanY <= 132.0)
                                 let isoOk = !ullcLab.lockShutter10ms || (ullcLab.liveIsoAt10ms <= ullcLab.liveMaxIso * 1.02)
-                                HStack(spacing: 6) {
-                                    Text(String(format: "Ȳ = %.1f [95..125]", ullcLab.liveMeanY))
-                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                        .foregroundColor(yOk ? .green : .orange)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 5)
-                                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(s.surface2))
-                                    Text(String(format: "ISO@10%@ = %.0f / max %.0f%@",
-                                                tr("мс", "ms"),
-                                                ullcLab.liveIsoAt10ms,
-                                                ullcLab.liveMaxIso,
-                                                isoOk ? "" : " (!)" ))
-                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                        .foregroundColor(isoOk ? .green : .orange)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 5)
-                                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(s.surface2))
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        Text(String(format: "Ȳ = %.1f [95..125]", ullcLab.liveMeanY))
+                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                            .foregroundColor(yOk ? .green : .orange)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 5)
+                                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(s.surface2))
+                                        Text(String(format: "ISO@10%@ = %.0f / max %.0f%@",
+                                                    tr("мс", "ms"),
+                                                    ullcLab.liveIsoAt10ms,
+                                                    ullcLab.liveMaxIso,
+                                                    isoOk ? "" : " (!)" ))
+                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                            .foregroundColor(isoOk ? .green : .orange)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 5)
+                                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(s.surface2))
+                                    }
                                 }
                                 Toggle(tr("Ручна витримка 10 мс (1/100с, AE Lock)", "10 ms Manual Shutter (1/100s)"),
                                        isOn: $ullcLab.lockShutter10ms)

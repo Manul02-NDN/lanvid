@@ -494,10 +494,12 @@ struct ViewfinderStageView: View {
     // MARK: - Touch Reticle + Vertical Exposure (EV) Sun Slider
 
     private func touchReticleOverlay(in size: CGSize) -> some View {
-        let px = engine.touchHUD.normalizedPoint.x * size.width
-        let py = engine.touchHUD.normalizedPoint.y * size.height
+        let rawPx = engine.touchHUD.normalizedPoint.x * size.width
+        let rawPy = engine.touchHUD.normalizedPoint.y * size.height
+        let px = max(42, min(max(42, size.width - 42), rawPx))
+        let py = max(64, min(max(64, size.height - 64), rawPy))
         let reticleTint: Color = engine.touchHUD.locked ? s.amber : s.yellow
-        let sliderOnLeft = px > size.width * 0.74
+        let sliderOnLeft = px > size.width * 0.70
         let evNorm = CGFloat((engine.exposureBias + 3.0) / 6.0) // 0..1
 
         return ZStack {
@@ -641,7 +643,7 @@ struct ViewfinderStageView: View {
                 .clipShape(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).stroke(s.borderStrong, lineWidth: 1.5))
                 .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
-                .padding(.top, 96)
+                .padding(.top, isLandscape ? 64 : 138)
                 .padding(.trailing, 16)
         }
     }
@@ -670,7 +672,7 @@ struct ViewfinderStageView: View {
                     .clipShape(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: StudioPalette.rMd, style: .continuous).stroke(s.borderStrong, lineWidth: 1.5))
                     .shadow(color: .black.opacity(0.5), radius: 10, y: 4)
-                    .padding(.top, isLandscape ? 70 : 104)
+                    .padding(.top, isLandscape ? 64 : 138)
                     .padding(.trailing, 14)
             }
         } else {
@@ -760,6 +762,9 @@ struct ViewfinderStageView: View {
                         }
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(Color(hex: 0xA8A8AD).opacity(0.75))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .padding(.horizontal, 12)
                     }
                 }
                 .scaleEffect(zoomScale)

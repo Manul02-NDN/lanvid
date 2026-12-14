@@ -162,14 +162,15 @@ struct StudioSegmentedControl<Item: Identifiable & Hashable>: View {
                                 .font(.system(size: compact ? 10 : 12, weight: .medium))
                         }
                         Text(title(item))
-                            .font(.system(size: compact ? 11 : 12.5, weight: active ? .semibold : .medium))
+                            .font(.system(size: compact ? 11 : 12, weight: active ? .semibold : .medium))
                             .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                            .minimumScaleFactor(0.72)
+                            .allowsTightening(true)
                     }
                     .foregroundColor(active ? s.text : s.text2)
                     .frame(maxWidth: .infinity)
-                    .frame(height: compact ? 25 : 29)
-                    .padding(.horizontal, compact ? 6 : 10)
+                    .frame(height: compact ? 26 : 30)
+                    .padding(.horizontal, compact ? 4 : 8)
                     .background(
                         RoundedRectangle(cornerRadius: compact ? 6.5 : 7.5, style: .continuous)
                             .fill(active ? s.segActive : Color.clear)
@@ -214,16 +215,18 @@ struct StudioStatusPill: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(s.text)
                 .lineLimit(1)
-                .fixedSize()
+                .minimumScaleFactor(0.82)
+                .truncationMode(.tail)
             if let detail, !detail.isEmpty {
                 Text(detail)
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundColor(s.text3)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 11)
+        .padding(.leading, 9)
+        .padding(.trailing, 10)
         .frame(height: 30)
         .background(Capsule().fill(s.surface2))
         .overlay(Capsule().stroke(s.border, lineWidth: 0.75))
@@ -256,7 +259,7 @@ struct StudioBadge: View {
             .font(.system(size: 10.5, weight: .semibold))
             .foregroundColor(fg)
             .lineLimit(1)
-            .fixedSize()
+            .minimumScaleFactor(0.80)
             .padding(.horizontal, 7)
             .padding(.vertical, 2.5)
             .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(bg))
@@ -277,9 +280,12 @@ struct StudioPresetChip: View {
             HStack(spacing: 4) {
                 Text(title)
                     .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
                 if let subtitle {
                     Text(subtitle)
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .lineLimit(1)
                         .opacity(0.85)
                 }
             }
@@ -399,6 +405,7 @@ struct StudioKpiTile: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(s.text3)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.80)
                 Spacer(minLength: 4)
                 Text(trailingTag)
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
@@ -410,16 +417,19 @@ struct StudioKpiTile: View {
                     .font(.system(size: 20, weight: .semibold).monospacedDigit())
                     .foregroundColor(s.text)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                 if !unit.isEmpty {
                     Text(unit)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(s.text3)
+                        .lineLimit(1)
                 }
             }
             Text(subtitle)
                 .font(.system(size: 10.5))
                 .foregroundColor(s.text2)
                 .lineLimit(1)
+                .minimumScaleFactor(0.80)
             GeometryReader { g in
                 ZStack(alignment: .leading) {
                     Capsule().fill(s.surface2)
