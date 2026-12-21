@@ -274,7 +274,21 @@ platform :ios do
       cert_opts[:keychain_path] = ci_keychain
       cert_opts[:keychain_password] = ""
     end
-    get_certificates(**cert_opts)
+    begin
+      get_certificates(**cert_opts)
+    rescue StandardError => e
+      raise unless ENV["CI"].to_s == "true" && e.message.to_s.include?("maximum number of available Distribution certificates")
+      UI.important("CI ephemeral runner hit Apple Distribution certificate limit; recycling previous ephemeral CI certificate slot...")
+      dist_certs = Spaceship::ConnectAPI::Certificate.all.select do |c|
+        t = c.certificate_type.to_s.upcase
+        t.include?("DISTRIBUTION") && !t.include?("MAC_INSTALLER") && !t.include?("DEVELOPER_ID")
+      end
+      victim = dist_certs.sort_by { |c| c.expiration_date.to_s }.last
+      UI.user_error!("No Distribution certificate found to recycle: #{e.message}") if victim.nil?
+      UI.important("Recycling ephemeral CI Distribution certificate #{victim.id} (expires=#{victim.expiration_date}) and retrying...")
+      victim.delete!
+      get_certificates(**cert_opts)
+    end
     cert_id = lane_context[SharedValues::CERT_CERTIFICATE_ID]
 
     if ci_keychain
