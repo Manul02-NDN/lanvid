@@ -14,6 +14,11 @@ GEN="Unix Makefiles"; command -v ninja >/dev/null 2>&1 && GEN="Ninja"
 rm -rf "$OUT/LanVidCore.xcframework" "$OUT/fw-ios" "$OUT/fw-sim"
 mkdir -p "$OUT"
 
+ULLC_DIR="${ULLC_CODEC_DIR:-$ROOT/../ullc-codec}"
+if [ ! -f "$ULLC_DIR/CMakeLists.txt" ] && [ -f "$ROOT/_deps/ullc-codec/CMakeLists.txt" ]; then
+  ULLC_DIR="$ROOT/_deps/ullc-codec"
+fi
+
 OPUS_SRC=""
 slice() {  # name sysroot archs neon
   local b="$OUT/core-$1"
@@ -22,10 +27,11 @@ slice() {  # name sysroot archs neon
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT="$2" \
     -DCMAKE_OSX_ARCHITECTURES="$3" -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOY" \
     -DLANVID_SDK_COMPONENTS=VIDEO -DLANVID_SDK_CORE_ONLY=ON -DLANVID_ULLC_LAB=ON -DLANVID_ULLC_IOS_TX=ON \
+    -DULLC_CODEC_DIR="$ULLC_DIR" \
     -DLANVID_BUILD_SHARED=OFF -DLANVID_BUILD_TESTS=OFF \
     ${OPUS_SRC:+"-DFETCHCONTENT_SOURCE_DIR_OPUS=$OPUS_SRC"} -DLANVID_ENABLE_AVX2=OFF -DLANVID_ENABLE_NEON="$4" >/dev/null
   local extra_targets=(lanvid_core lanvid_ullc_lab)
-  if [ -d "$ROOT/../ullc-codec" ]; then
+  if [ -f "$ULLC_DIR/CMakeLists.txt" ]; then
     extra_targets+=(lanvid_ullc_ios)
   fi
   cmake --build "$b" --target "${extra_targets[@]}" --parallel "$(sysctl -n hw.ncpu)"

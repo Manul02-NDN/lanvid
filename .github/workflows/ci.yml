@@ -150,6 +150,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ullc-codec
+          path: _deps/ullc-codec
+
       - name: Install XcodeGen + Ninja (if missing)
         run: |
           command -v xcodegen >/dev/null 2>&1 || brew install xcodegen

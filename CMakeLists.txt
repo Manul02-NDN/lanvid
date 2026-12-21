@@ -76,8 +76,13 @@ option(LANVID_ENABLE_NEON   "Enable ARM64/Apple Silicon NEON codec kernels (LanV
 option(LANVID_BUILD_SHARED  "Build shared C ABI SDK libraries (DLL/.so/.dylib)" ON)
 option(LANVID_BUILD_TESTS   "Build unit test suites for enabled SDK protocols" ON)
 option(LANVID_ULLC_LAB      "Build isolated ULLC lab raw capture & paced HW replay harness" OFF)
+set(_LV_DEFAULT_ULLC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../ullc-codec")
+if(NOT EXISTS "${_LV_DEFAULT_ULLC_DIR}/CMakeLists.txt" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/_deps/ullc-codec/CMakeLists.txt")
+  set(_LV_DEFAULT_ULLC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/_deps/ullc-codec")
+endif()
+set(ULLC_CODEC_DIR "${_LV_DEFAULT_ULLC_DIR}" CACHE PATH "Path to ullc-codec repository")
 set(_LV_DEFAULT_ULLC_IOS_TX OFF)
-if(APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../ullc-codec/CMakeLists.txt")
+if(APPLE AND EXISTS "${ULLC_CODEC_DIR}/CMakeLists.txt")
   set(_LV_DEFAULT_ULLC_IOS_TX ON)
 endif()
 option(LANVID_ULLC_IOS_TX   "Build Gate M6 Apple Metal live ULLC v12.2 transmitter C ABI (lanvid_ullc_ios)" ${_LV_DEFAULT_ULLC_IOS_TX})
@@ -166,14 +171,14 @@ endif()
 # ==============================================================================
 if(_ENABLE_LANVID)
   set(_LV_HAS_APPLE_ULLC_TX FALSE)
-  if(APPLE AND LANVID_ULLC_IOS_TX AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../ullc-codec/CMakeLists.txt")
+  if(APPLE AND LANVID_ULLC_IOS_TX AND EXISTS "${ULLC_CODEC_DIR}/CMakeLists.txt")
     set(_LV_HAS_APPLE_ULLC_TX TRUE)
     set(ULLC_BUILD_TESTS          OFF CACHE BOOL "" FORCE)
     set(ULLC_BUILD_LAB            OFF CACHE BOOL "" FORCE)
     set(ULLC_BUILD_GPU_BENCH      OFF CACHE BOOL "" FORCE)
     set(ULLC_BUILD_D3D11_RECEIVER OFF CACHE BOOL "" FORCE)
     add_subdirectory(
-      "${CMAKE_CURRENT_SOURCE_DIR}/../ullc-codec"
+      "${ULLC_CODEC_DIR}"
       "${CMAKE_CURRENT_BINARY_DIR}/ullc_codec_build"
       EXCLUDE_FROM_ALL
     )
