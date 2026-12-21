@@ -361,6 +361,102 @@ static inline void lv_ullc_camera_ctrl_init(LV_UllcCameraCtrlCmd* cmd) {
     cmd->ctrl_seq     = 0u;
 }
 
+/* ---- Studio Auto Camera Match: Physical ISP / UVC Color & Exposure Control (LVSP V2) ---- */
+#define LV_STUDIO_MATCH_ROLE_OFF     0u
+#define LV_STUDIO_MATCH_ROLE_MASTER  1u
+#define LV_STUDIO_MATCH_ROLE_SLAVE   2u
+#define LV_STUDIO_MATCH_ROLE_KEEP    255u
+
+#define LV_ULLC_WB_AUTO              0u
+#define LV_ULLC_WB_LOCK              1u
+#define LV_ULLC_WB_MANUAL            2u
+#define LV_ULLC_WB_UNCHANGED         255u
+
+#define LV_ULLC_COLOR_EV_UNCHANGED   (-32768)
+#define LV_ULLC_COLOR_TINT_UNCHANGED (-32768)
+#define LV_ULLC_COLOR_UVC_UNCHANGED  (-1)
+
+#define LV_ULLC_COLOR_FLAG_RESET_AUTO       0x01u
+#define LV_ULLC_COLOR_FLAG_ANTIBANDING_50HZ 0x02u
+
+/* Camera physical hardware capabilities bitmask (reported in LV_UllcPhysColorTelemetry.phys_caps_mask) */
+#define LV_CAM_PHYS_CAP_EV           0x01u
+#define LV_CAM_PHYS_CAP_AE_LOCK      0x02u
+#define LV_CAM_PHYS_CAP_WB_KELVIN    0x04u
+#define LV_CAM_PHYS_CAP_WB_LOCK      0x08u
+#define LV_CAM_PHYS_CAP_UVC_PROCAMP  0x10u
+#define LV_CAM_PHYS_CAP_REPORTED     0x80u /* Set whenever device explicitly probed capabilities (0x80 alone => HDMI capture card without HW controls) */
+
+/* Camera physical limit / lock status bitmask (reported in LV_UllcPhysColorTelemetry.limit_flags) */
+#define LV_CAM_PHYS_LIM_EV_CLAMPED   0x01u
+#define LV_CAM_PHYS_LIM_WB_CLAMPED   0x02u
+#define LV_CAM_PHYS_LIM_AE_LOCKED    0x04u
+#define LV_CAM_PHYS_LIM_WB_LOCKED    0x08u
+
+typedef struct LV_UllcCameraColorCtrlCmd {
+    uint16_t stream_id;
+    uint8_t  studio_match_role;     /* 0=Off, 1=Master Reference, 2=Auto-Matched Slave, 255=unchanged */
+    uint8_t  ae_lock;               /* 0=Auto AE, 1=Lock AE, 255=unchanged */
+    uint8_t  wb_mode;               /* 0=Auto AWB, 1=Lock AWB, 2=Manual Kelvin+Tint, 255=unchanged */
+    uint8_t  flags;                 /* bit0=reset auto, bit1=keep 50Hz anti-banding */
+    int16_t  ev_x100;               /* -300..+300 (-3.00..+3.00 EV, 0.01 EV precision); -32768=unchanged */
+    uint16_t wb_kelvin;             /* 2200..9500 K when wb_mode==2; 0=unchanged */
+    int16_t  wb_tint;               /* -150..+150 Green/Magenta when wb_mode==2; -32768=unchanged */
+    int16_t  uvc_brightness_permil; /* 0..1000 for UVC VideoProcAmp; -1=unchanged */
+    int16_t  uvc_contrast_permil;   /* 0..1000 for UVC VideoProcAmp; -1=unchanged */
+    int16_t  uvc_saturation_permil; /* 0..1000 for UVC VideoProcAmp; -1=unchanged */
+    int16_t  uvc_gain_permil;       /* 0..1000 for UVC VideoProcAmp; -1=unchanged */
+    uint32_t ctrl_seq;              /* Monotonic command counter echoed in LV_UllcPhysColorTelemetry */
+} LV_UllcCameraColorCtrlCmd;
+
+static inline void lv_ullc_camera_color_ctrl_init(LV_UllcCameraColorCtrlCmd* cmd) {
+    if (!cmd) return;
+    cmd->stream_id             = 0u;
+    cmd->studio_match_role     = LV_STUDIO_MATCH_ROLE_KEEP;
+    cmd->ae_lock               = LV_ULLC_CAM_AE_UNCHANGED;
+    cmd->wb_mode               = LV_ULLC_WB_UNCHANGED;
+    cmd->flags                 = LV_ULLC_COLOR_FLAG_ANTIBANDING_50HZ;
+    cmd->ev_x100               = (int16_t)LV_ULLC_COLOR_EV_UNCHANGED;
+    cmd->wb_kelvin             = 0u;
+    cmd->wb_tint               = (int16_t)LV_ULLC_COLOR_TINT_UNCHANGED;
+    cmd->uvc_brightness_permil = (int16_t)LV_ULLC_COLOR_UVC_UNCHANGED;
+    cmd->uvc_contrast_permil   = (int16_t)LV_ULLC_COLOR_UVC_UNCHANGED;
+    cmd->uvc_saturation_permil = (int16_t)LV_ULLC_COLOR_UVC_UNCHANGED;
+    cmd->uvc_gain_permil       = (int16_t)LV_ULLC_COLOR_UVC_UNCHANGED;
+    cmd->ctrl_seq              = 0u;
+}
+
+typedef struct LV_UllcPhysColorTelemetry {
+    uint16_t stream_id;
+    uint8_t  phys_caps_mask;        /* LV_CAM_PHYS_CAP_* bitmask */
+    uint8_t  limit_flags;           /* LV_CAM_PHYS_LIM_* bitmask */
+    int16_t  applied_ev_x100;       /* Confirmed ISP / UVC exposure compensation (x100 EV) */
+    uint16_t applied_wb_kelvin;     /* Confirmed ISP / UVC white balance temperature (Kelvin, 0 if unknown) */
+    int16_t  applied_wb_tint;       /* Confirmed ISP / UVC white balance tint (-150..+150) */
+    int16_t  min_ev_x100;           /* Device minimum EV compensation (x100 EV, e.g. -200) */
+    int16_t  max_ev_x100;           /* Device maximum EV compensation (x100 EV, e.g. +200) */
+    uint8_t  studio_match_role;     /* Active role badge on camera (0=Off, 1=Master, 2=Slave) */
+    uint8_t  antibanding_50hz;      /* 1 when 50 Hz studio LED anti-banding is active */
+    uint32_t applied_ctrl_seq;      /* Latest ctrl_seq confirmed applied on sensor / ISP */
+    uint32_t updated_ms;            /* Monotonic camera timestamp (ms) */
+} LV_UllcPhysColorTelemetry;
+
+static inline void lv_ullc_phys_color_telemetry_init(LV_UllcPhysColorTelemetry* t) {
+    if (!t) return;
+    t->stream_id         = 0u;
+    t->phys_caps_mask    = 0u;
+    t->limit_flags       = 0u;
+    t->applied_ev_x100   = 0;
+    t->applied_wb_kelvin = 5600u;
+    t->applied_wb_tint   = 0;
+    t->min_ev_x100       = -200;
+    t->max_ev_x100       = 200;
+    t->studio_match_role = LV_STUDIO_MATCH_ROLE_OFF;
+    t->antibanding_50hz  = 1u;
+    t->applied_ctrl_seq  = 0u;
+    t->updated_ms        = 0u;
+}
+
 /* Returns human-readable static string describing an LV_ErrorCode. */
 LV_API const char* lv_error_string(int err);
 

@@ -1,5 +1,6 @@
 #include "mini_test.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -372,6 +373,128 @@ TEST(ullc_lvsp_9_simultaneous_cameras_discovery_mux) {
     for (int i = 0; i < kNumCams; ++i) {
         lv_ullc_cam_server_destroy(srvs[i]);
     }
+}
+
+TEST(ullc_lvsp_color_ctrl_v2_and_hdmi_fallback) {
+    struct ColorCtx {
+        LvUllcCamServerHandle* srv = nullptr;
+        std::atomic<int>       calls{0};
+        std::atomic<int16_t>   ev_x100{0};
+        std::atomic<uint16_t>  wb_k{5600u};
+        std::atomic<int16_t>   wb_tint{0};
+        std::atomic<uint8_t>   wb_mode{0u};
+        std::atomic<uint8_t>   role{0u};
+        std::atomic<uint32_t>  seq{0u};
+    } ctx;
+
+    LvUllcCamServerHandle* srv = lv_ullc_cam_server_create(
+        "auto-match-color-ctrl-v2-uuid",
+        "Pixel 8 Pro ColorMatch",
+        "ullc12.2,hevc,h264",
+        5048u);
+    REQUIRE(srv != nullptr);
+    ctx.srv = srv;
+    const uint16_t port = lv_ullc_cam_server_port(srv);
+
+    LV_UllcPhysColorTelemetry init_st{};
+    lv_ullc_phys_color_telemetry_init(&init_st);
+    init_st.phys_caps_mask    = LV_CAM_PHYS_CAP_REPORTED | LV_CAM_PHYS_CAP_EV | LV_CAM_PHYS_CAP_AE_LOCK |
+                                LV_CAM_PHYS_CAP_WB_KELVIN | LV_CAM_PHYS_CAP_WB_LOCK;
+    init_st.min_ev_x100       = -200;
+    init_st.max_ev_x100       = 200;
+    init_st.applied_ev_x100   = 0;
+    init_st.applied_wb_kelvin = 5500u;
+    init_st.antibanding_50hz  = 1u;
+    CHECK(lv_ullc_cam_server_update_phys_color_state(srv, &init_st, 0) == 0);
+
+    lv_ullc_cam_server_set_color_ctrl_callback(
+        srv,
+        [](const LV_UllcCameraColorCtrlCmd* cmd, void* ud) {
+            auto* c = static_cast<ColorCtx*>(ud);
+            if (cmd->studio_match_role <= LV_STUDIO_MATCH_ROLE_SLAVE) c->role.store(cmd->studio_match_role);
+            if (cmd->ev_x100 != LV_ULLC_COLOR_EV_UNCHANGED) c->ev_x100.store(cmd->ev_x100);
+            if (cmd->wb_mode != LV_ULLC_WB_UNCHANGED) c->wb_mode.store(cmd->wb_mode);
+            if (cmd->wb_kelvin != 0u) c->wb_k.store(cmd->wb_kelvin);
+            if (cmd->wb_tint != LV_ULLC_COLOR_TINT_UNCHANGED) c->wb_tint.store(cmd->wb_tint);
+            c->seq.store(cmd->ctrl_seq);
+            c->calls.fetch_add(1);
+
+            LV_UllcPhysColorTelemetry st{};
+            lv_ullc_phys_color_telemetry_init(&st);
+            st.phys_caps_mask    = LV_CAM_PHYS_CAP_REPORTED | LV_CAM_PHYS_CAP_EV | LV_CAM_PHYS_CAP_WB_KELVIN;
+            st.applied_ev_x100   = std::clamp<int16_t>(c->ev_x100.load(), -200, 200);
+            if (c->ev_x100.load() > 200 || c->ev_x100.load() < -200) st.limit_flags |= LV_CAM_PHYS_LIM_EV_CLAMPED;
+            st.applied_wb_kelvin = c->wb_k.load();
+            st.applied_wb_tint   = c->wb_tint.load();
+            st.studio_match_role = c->role.load();
+            st.antibanding_50hz  = 1u;
+            st.applied_ctrl_seq  = cmd->ctrl_seq;
+            (void)lv_ullc_cam_server_update_phys_color_state(c->srv, &st, 1);
+        },
+        &ctx);
+
+    // 1) Persistent Primary client send_color_ctrl + poll_phys_color_state
+    LvUllcPcClientHandle* cli = lv_ullc_pc_client_create();
+    REQUIRE(cli != nullptr);
+    char routed[48]{};
+    REQUIRE(lv_ullc_pc_client_connect_and_get_routed_ip(cli, "127.0.0.1", port, routed, sizeof(routed), 500) == LV_OK);
+
+    LV_UllcCameraColorCtrlCmd cmd1{};
+    lv_ullc_camera_color_ctrl_init(&cmd1);
+    cmd1.studio_match_role = LV_STUDIO_MATCH_ROLE_SLAVE;
+    cmd1.ev_x100           = -85;
+    cmd1.wb_mode           = LV_ULLC_WB_MANUAL;
+    cmd1.wb_kelvin         = 4400u;
+    cmd1.wb_tint           = 18;
+    cmd1.ctrl_seq          = 77u;
+    REQUIRE(lv_ullc_pc_client_send_color_ctrl(cli, &cmd1) == LV_OK);
+
+    LV_UllcPhysColorTelemetry got_st{};
+    bool polled = false;
+    for (int w = 0; w < 40; ++w) {
+        if (lv_ullc_pc_client_poll_phys_color_state(cli, &got_st) > 0) {
+            polled = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(polled);
+    CHECK(got_st.applied_ev_x100 == -85);
+    CHECK(got_st.applied_wb_kelvin == 4400u);
+    CHECK(got_st.applied_wb_tint == 18);
+    CHECK(got_st.studio_match_role == LV_STUDIO_MATCH_ROLE_SLAVE);
+    CHECK(got_st.antibanding_50hz == 1u);
+    CHECK(got_st.applied_ctrl_seq == 77u);
+
+    // 2) Stateless direct send_color_ctrl_direct (with EV saturation clamp feedback)
+    LV_UllcCameraColorCtrlCmd cmd2{};
+    lv_ullc_camera_color_ctrl_init(&cmd2);
+    cmd2.ev_x100  = 275; // exceeds +2.00 EV hardware limit -> clamped to +200 with LV_CAM_PHYS_LIM_EV_CLAMPED
+    cmd2.wb_mode  = LV_ULLC_WB_MANUAL;
+    cmd2.wb_kelvin= 6500u;
+    cmd2.wb_tint  = -25;
+    cmd2.ctrl_seq = 78u;
+    LV_UllcPhysColorTelemetry ack_st{};
+    REQUIRE(lv_ullc_pc_client_send_color_ctrl_direct("127.0.0.1", port, &cmd2, &ack_st, 500) == LV_OK);
+    CHECK(ack_st.applied_ev_x100 == 200);
+    CHECK((ack_st.limit_flags & LV_CAM_PHYS_LIM_EV_CLAMPED) != 0u);
+    CHECK(ack_st.applied_wb_kelvin == 6500u);
+    CHECK(ack_st.applied_wb_tint == -25);
+    CHECK(ack_st.applied_ctrl_seq == 78u);
+
+    // 3) Simulate raw HDMI capture card (`ezcap Game Link Raw`: LV_CAM_PHYS_CAP_REPORTED with 0 hardware controls)
+    LV_UllcPhysColorTelemetry hdmi_st{};
+    lv_ullc_phys_color_telemetry_init(&hdmi_st);
+    hdmi_st.phys_caps_mask = LV_CAM_PHYS_CAP_REPORTED; // 0x80 alone => 0 physical controls!
+    (void)lv_ullc_cam_server_update_phys_color_state(srv, &hdmi_st, 0);
+
+    LV_UllcPhysColorTelemetry queried{};
+    REQUIRE(lv_ullc_pc_client_query_phys_color_direct("127.0.0.1", port, &queried, 500) == LV_OK);
+    CHECK(queried.phys_caps_mask == LV_CAM_PHYS_CAP_REPORTED);
+    CHECK((queried.phys_caps_mask & 0x1Fu) == 0u);
+
+    lv_ullc_pc_client_destroy(cli);
+    lv_ullc_cam_server_destroy(srv);
 }
 
 #if defined(__APPLE__)

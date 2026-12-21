@@ -571,6 +571,8 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published var isIntercomActive = false
     @Published var intercomDeskConfirmed = false
     @Published var tallyState: ProTallyState = .standby
+    @Published var studioMatchRole: Int = 0
+    private var lastAppliedColorCtrlSeq: UInt32 = 0
     @Published var remoteRec = false
     @Published var directorSpeaking = false
     @Published var duckingGain: Float = 1.0
@@ -2776,6 +2778,18 @@ final class CameraEngine: NSObject, ObservableObject {
             },
             ctx
         )
+        lv_ullc_cam_server_set_color_ctrl_callback(
+            srv,
+            { cmdPtr, userData in
+                guard let cmdPtr, let userData else { return }
+                let ccmd = cmdPtr.pointee
+                let engine = Unmanaged<CameraEngine>.fromOpaque(userData).takeUnretainedValue()
+                Task { @MainActor in
+                    engine.handleLvspColorCtrlOnMain(cmd: ccmd)
+                }
+            },
+            ctx
+        )
 
         ullcTxLock.lock()
         ullcCamServerHandle = srv
@@ -3038,6 +3052,23 @@ final class CameraEngine: NSObject, ObservableObject {
         ep.t_hal_p50_us = UInt32(clamping: Int(((got && ust.t_hal_p50_ms > 0.5 ? ust.t_hal_p50_ms : 11.4) * 1000.0).rounded()))
         ep.tx_frames_sent = got ? ust.frames_encoded : 0
         let tVal: UInt8 = isStreaming ? (tallyState == .program ? 2 : 1) : 0
+        let snapRole = studioMatchRole
+        let snapSeq = lastAppliedColorCtrlSeq
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.ullcTxLock.lock()
+            let srvNow = self.ullcCamServerHandle
+            self.ullcTxLock.unlock()
+            if let srvNow {
+                self.updateServerPhysColorTelemetry(
+                    srv: srvNow,
+                    devOverride: self.primaryDevice,
+                    roleOverride: snapRole,
+                    seq: snapSeq,
+                    broadcastNow: false
+                )
+            }
+        }
         lv_ullc_cam_server_update_state(srv, tVal, &ep)
         if isStreaming && codec == .ullc {
             _ = lv_ullc_cam_server_broadcast_epoch_info(srv, &ep)
@@ -3622,6 +3653,191 @@ final class CameraEngine: NSObject, ObservableObject {
             setTouchManualFocus(pos, activeDrag: false)
         default:
             break
+        }
+    }
+
+    private nonisolated func updateServerPhysColorTelemetry(
+        srv: OpaquePointer,
+        devOverride: AVCaptureDevice? = nil,
+        roleOverride: Int? = nil,
+        seq: UInt32,
+        broadcastNow: Bool
+    ) {
+        var phys = LV_UllcPhysColorTelemetry()
+        lv_ullc_phys_color_telemetry_init(&phys)
+        var caps: UInt8 = UInt8(LV_CAM_PHYS_CAP_REPORTED)
+        var lims: UInt8 = 0
+
+        if let dev = devOverride {
+            let minB = dev.minExposureTargetBias
+            let maxB = dev.maxExposureTargetBias
+            if maxB > minB {
+                caps |= UInt8(LV_CAM_PHYS_CAP_EV)
+            }
+            if dev.isExposureModeSupported(.locked) {
+                caps |= UInt8(LV_CAM_PHYS_CAP_AE_LOCK)
+            }
+            if dev.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+                caps |= UInt8(LV_CAM_PHYS_CAP_WB_KELVIN)
+            }
+            if dev.isWhiteBalanceModeSupported(.locked) {
+                caps |= UInt8(LV_CAM_PHYS_CAP_WB_LOCK)
+            }
+            phys.min_ev_x100 = Int16(clamping: Int((minB * 100.0).rounded()))
+            phys.max_ev_x100 = Int16(clamping: Int((maxB * 100.0).rounded()))
+            let curB = dev.exposureTargetBias
+            phys.applied_ev_x100 = Int16(clamping: Int((curB * 100.0).rounded()))
+            if maxB > minB && (curB <= minB + 0.02 || curB >= maxB - 0.02) && abs(curB) > 0.2 {
+                lims |= UInt8(LV_CAM_PHYS_LIM_EV_CLAMPED)
+            }
+            if dev.exposureMode == .locked {
+                lims |= UInt8(LV_CAM_PHYS_LIM_AE_LOCKED)
+            }
+            if dev.whiteBalanceMode == .locked {
+                lims |= UInt8(LV_CAM_PHYS_LIM_WB_LOCKED)
+            }
+            let gains = dev.deviceWhiteBalanceGains
+            let safeGains = AVCaptureDevice.WhiteBalanceGains(
+                redGain: max(1.0, min(dev.maxWhiteBalanceGain, gains.redGain)),
+                greenGain: max(1.0, min(dev.maxWhiteBalanceGain, gains.greenGain)),
+                blueGain: max(1.0, min(dev.maxWhiteBalanceGain, gains.blueGain))
+            )
+            let tt = dev.temperatureAndTintValues(for: safeGains)
+            phys.applied_wb_kelvin = UInt16(clamping: max(2000, min(10000, Int(tt.temperature.rounded()))))
+            phys.applied_wb_tint = Int16(clamping: max(-150, min(150, Int(tt.tint.rounded()))))
+        } else {
+            caps |= UInt8(LV_CAM_PHYS_CAP_EV | LV_CAM_PHYS_CAP_AE_LOCK | LV_CAM_PHYS_CAP_WB_KELVIN | LV_CAM_PHYS_CAP_WB_LOCK)
+        }
+        phys.phys_caps_mask = caps
+        phys.limit_flags = lims
+        if let r = roleOverride {
+            phys.studio_match_role = UInt8(clamping: max(0, min(2, r)))
+        }
+        phys.antibanding_50hz = 1
+        phys.applied_ctrl_seq = seq
+        _ = lv_ullc_cam_server_update_phys_color_state(srv, &phys, broadcastNow ? 1 : 0)
+    }
+
+    private func handleLvspColorCtrlOnMain(cmd: LV_UllcCameraColorCtrlCmd) {
+        isApplyingRemoteSync = true
+        defer { isApplyingRemoteSync = false }
+
+        if cmd.studio_match_role <= 2 {
+            studioMatchRole = Int(cmd.studio_match_role)
+        } else if (cmd.flags & UInt8(LV_ULLC_COLOR_FLAG_RESET_AUTO)) != 0 {
+            studioMatchRole = 0
+        }
+        lastAppliedColorCtrlSeq = cmd.ctrl_seq
+        let snapRole = studioMatchRole
+        let snapSeq = cmd.ctrl_seq
+
+        if (cmd.flags & UInt8(LV_ULLC_COLOR_FLAG_RESET_AUTO)) != 0 {
+            autoExposure = true
+            exposureBias = 0.0
+            autoWhiteBalance = true
+            wbKelvin = 5600
+            wbTint = 0
+            aeAfLocked = false
+            touchHUD.locked = false
+            sessionQueue.async { [weak self] in
+                guard let self else { return }
+                if let dev = self.primaryDevice {
+                    do {
+                        try dev.lockForConfiguration()
+                        if dev.isExposureModeSupported(.continuousAutoExposure) {
+                            dev.exposureMode = .continuousAutoExposure
+                        }
+                        dev.setExposureTargetBias(0.0, completionHandler: nil)
+                        if dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                            dev.whiteBalanceMode = .continuousAutoWhiteBalance
+                        }
+                        dev.unlockForConfiguration()
+                    } catch {}
+                }
+                self.ullcTxLock.lock()
+                let srv = self.ullcCamServerHandle
+                self.ullcTxLock.unlock()
+                if let srv {
+                    self.updateServerPhysColorTelemetry(srv: srv, devOverride: self.primaryDevice, roleOverride: snapRole, seq: snapSeq, broadcastNow: true)
+                }
+            }
+            return
+        }
+
+        let wantEvBias: Float? = (cmd.ev_x100 >= -400 && cmd.ev_x100 <= 400) ? (Float(cmd.ev_x100) / 100.0) : nil
+        if let ev = wantEvBias {
+            autoExposure = true
+            exposureBias = ev
+        }
+        let wantAeLock: Bool? = (cmd.ae_lock == 1) ? true : ((cmd.ae_lock == 0) ? false : nil)
+        let wantWbMode = cmd.wb_mode
+        if wantWbMode == 0 {
+            autoWhiteBalance = true
+        } else if wantWbMode == 2 {
+            autoWhiteBalance = false
+            if cmd.wb_kelvin >= 2200 && cmd.wb_kelvin <= 9500 {
+                wbKelvin = Float(cmd.wb_kelvin)
+            }
+            if cmd.wb_tint >= -150 && cmd.wb_tint <= 150 {
+                wbTint = Float(cmd.wb_tint)
+            }
+        }
+        let snapKelvin = wbKelvin
+        let snapTint = wbTint
+
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if let dev = self.primaryDevice {
+                do {
+                    try dev.lockForConfiguration()
+                    if let ev = wantEvBias {
+                        if wantAeLock != true && dev.isExposureModeSupported(.continuousAutoExposure) {
+                            dev.exposureMode = .continuousAutoExposure
+                        }
+                        let clamped = max(dev.minExposureTargetBias, min(dev.maxExposureTargetBias, ev))
+                        dev.setExposureTargetBias(clamped, completionHandler: nil)
+                    }
+                    if let lockAe = wantAeLock {
+                        if lockAe, dev.isExposureModeSupported(.locked) {
+                            dev.exposureMode = .locked
+                        } else if !lockAe, dev.isExposureModeSupported(.continuousAutoExposure) {
+                            dev.exposureMode = .continuousAutoExposure
+                        }
+                    }
+                    switch wantWbMode {
+                    case 0:
+                        if dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                            dev.whiteBalanceMode = .continuousAutoWhiteBalance
+                        }
+                    case 1:
+                        if dev.isWhiteBalanceModeSupported(.locked) {
+                            dev.whiteBalanceMode = .locked
+                        }
+                    case 2:
+                        if dev.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+                            let tt = AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: snapKelvin, tint: snapTint)
+                            let gains = dev.deviceWhiteBalanceGains(for: tt)
+                            let clamped = AVCaptureDevice.WhiteBalanceGains(
+                                redGain: max(1.0, min(dev.maxWhiteBalanceGain, gains.redGain)),
+                                greenGain: max(1.0, min(dev.maxWhiteBalanceGain, gains.greenGain)),
+                                blueGain: max(1.0, min(dev.maxWhiteBalanceGain, gains.blueGain))
+                            )
+                            dev.setWhiteBalanceModeLocked(with: clamped, completionHandler: nil)
+                        } else if dev.isWhiteBalanceModeSupported(.locked) {
+                            dev.whiteBalanceMode = .locked
+                        }
+                    default:
+                        break
+                    }
+                    dev.unlockForConfiguration()
+                } catch {}
+            }
+            self.ullcTxLock.lock()
+            let srv = self.ullcCamServerHandle
+            self.ullcTxLock.unlock()
+            if let srv {
+                self.updateServerPhysColorTelemetry(srv: srv, devOverride: self.primaryDevice, roleOverride: snapRole, seq: snapSeq, broadcastNow: true)
+            }
         }
     }
 

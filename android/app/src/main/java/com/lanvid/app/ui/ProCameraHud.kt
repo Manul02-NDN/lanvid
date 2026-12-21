@@ -149,6 +149,7 @@ data class ProCameraState(
     val syncedDelayMs: Int = 33,
     val syncedFixedDelay: Boolean = true,
     val lastSyncRev: Long = 0L,
+    val studioMatchRole: Int = 0, // 0=Off, 1=Master Reference (★ Еталон), 2=Auto-Matched Slave (🎨 Авто)
 ) {
     val badgeDisplayText: String
         get() = assignedCamTag.ifBlank {
@@ -218,6 +219,30 @@ fun ProSubTopBar(
                         "IFB",
                         Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
                         color = Studio.green,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                    )
+                }
+            }
+            if (state.studioMatchRole == 1) {
+                val gold = Color(0xFFE5A043)
+                Surface(color = gold.copy(alpha = 0.18f), shape = RoundedCornerShape(8.dp), border = BorderStroke(0.75.dp, gold)) {
+                    Text(
+                        "★ Еталон",
+                        Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                        color = gold,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                    )
+                }
+            } else if (state.studioMatchRole == 2) {
+                Surface(color = Studio.accentSoft, shape = RoundedCornerShape(8.dp), border = BorderStroke(0.75.dp, Studio.accent)) {
+                    Text(
+                        "🎨 Авто",
+                        Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                        color = Studio.accent,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 10.sp,
                         maxLines = 1,

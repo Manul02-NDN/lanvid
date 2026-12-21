@@ -140,6 +140,9 @@ constexpr uint8_t  kMsgUllcStop            = 0x55u;
 constexpr uint8_t  kMsgCameraQuery         = 0x56u;
 constexpr uint8_t  kMsgCameraInfo          = 0x57u;
 constexpr uint8_t  kMsgUllcCameraCtrl      = 0x58u;
+constexpr uint8_t  kMsgUllcCameraColorCtrl = 0x59u;
+constexpr uint8_t  kMsgUllcPhysColorState  = 0x5Au;
+constexpr uint8_t  kMsgUllcPhysColorQuery  = 0x5Bu;
 constexpr size_t   kLvspFrameHdrBytes      = 8u;
 // Platform of the process running `UllcCamServer` (= the camera), advertised as TXT `os=`, in the UDP
 // discovery reply (`os:<platform>|` before the name) and in `CameraInfo` bytes 168..183.
@@ -352,6 +355,8 @@ constexpr size_t kWireReconfigBytes = 24u;
 constexpr size_t kWireEpochBytes    = 36u;
 constexpr size_t kWireStopBytes     = 4u;
 constexpr size_t kWireCamCtrlBytes  = 16u;
+constexpr size_t kWireColorCtrlBytes = 24u;
+constexpr size_t kWirePhysColorBytes = 24u;
 constexpr size_t kWireCamInfoBytes  = 184u; // v1 cameras send 168 B (no `os` field)
 constexpr size_t kWireCamInfoMinBytes = 168u;
 
@@ -456,6 +461,76 @@ bool unpack_cam_ctrl(const std::vector<uint8_t>& b, LV_UllcCameraCtrlCmd& c) noe
     c.focus_permil = r16(b.data() + 8u);
     c.ev_x10       = static_cast<int16_t>(r16(b.data() + 10u));
     c.ctrl_seq     = r32(b.data() + 12u);
+    return true;
+}
+
+void pack_color_ctrl(const LV_UllcCameraColorCtrlCmd& c, uint8_t out[kWireColorCtrlBytes]) noexcept {
+    std::memset(out, 0, kWireColorCtrlBytes);
+    w16(out + 0u,  c.stream_id);
+    out[2] = c.studio_match_role;
+    out[3] = c.ae_lock;
+    out[4] = c.wb_mode;
+    out[5] = c.flags;
+    w16(out + 6u,  static_cast<uint16_t>(c.ev_x100));
+    w16(out + 8u,  c.wb_kelvin);
+    w16(out + 10u, static_cast<uint16_t>(c.wb_tint));
+    w16(out + 12u, static_cast<uint16_t>(c.uvc_brightness_permil));
+    w16(out + 14u, static_cast<uint16_t>(c.uvc_contrast_permil));
+    w16(out + 16u, static_cast<uint16_t>(c.uvc_saturation_permil));
+    w16(out + 18u, static_cast<uint16_t>(c.uvc_gain_permil));
+    w32(out + 20u, c.ctrl_seq);
+}
+
+bool unpack_color_ctrl(const std::vector<uint8_t>& b, LV_UllcCameraColorCtrlCmd& c) noexcept {
+    if (b.size() < kWireColorCtrlBytes) return false;
+    std::memset(&c, 0, sizeof(c));
+    c.stream_id             = r16(b.data() + 0u);
+    c.studio_match_role     = b[2];
+    c.ae_lock               = b[3];
+    c.wb_mode               = b[4];
+    c.flags                 = b[5];
+    c.ev_x100               = static_cast<int16_t>(r16(b.data() + 6u));
+    c.wb_kelvin             = r16(b.data() + 8u);
+    c.wb_tint               = static_cast<int16_t>(r16(b.data() + 10u));
+    c.uvc_brightness_permil = static_cast<int16_t>(r16(b.data() + 12u));
+    c.uvc_contrast_permil   = static_cast<int16_t>(r16(b.data() + 14u));
+    c.uvc_saturation_permil = static_cast<int16_t>(r16(b.data() + 16u));
+    c.uvc_gain_permil       = static_cast<int16_t>(r16(b.data() + 18u));
+    c.ctrl_seq              = r32(b.data() + 20u);
+    return true;
+}
+
+void pack_phys_color(const LV_UllcPhysColorTelemetry& t, uint8_t out[kWirePhysColorBytes]) noexcept {
+    std::memset(out, 0, kWirePhysColorBytes);
+    w16(out + 0u,  t.stream_id);
+    out[2] = t.phys_caps_mask;
+    out[3] = t.limit_flags;
+    w16(out + 4u,  static_cast<uint16_t>(t.applied_ev_x100));
+    w16(out + 6u,  t.applied_wb_kelvin);
+    w16(out + 8u,  static_cast<uint16_t>(t.applied_wb_tint));
+    w16(out + 10u, static_cast<uint16_t>(t.min_ev_x100));
+    w16(out + 12u, static_cast<uint16_t>(t.max_ev_x100));
+    out[14] = t.studio_match_role;
+    out[15] = t.antibanding_50hz;
+    w32(out + 16u, t.applied_ctrl_seq);
+    w32(out + 20u, t.updated_ms);
+}
+
+bool unpack_phys_color(const std::vector<uint8_t>& b, LV_UllcPhysColorTelemetry& t) noexcept {
+    if (b.size() < kWirePhysColorBytes) return false;
+    std::memset(&t, 0, sizeof(t));
+    t.stream_id         = r16(b.data() + 0u);
+    t.phys_caps_mask    = b[2];
+    t.limit_flags       = b[3];
+    t.applied_ev_x100   = static_cast<int16_t>(r16(b.data() + 4u));
+    t.applied_wb_kelvin = r16(b.data() + 6u);
+    t.applied_wb_tint   = static_cast<int16_t>(r16(b.data() + 8u));
+    t.min_ev_x100       = static_cast<int16_t>(r16(b.data() + 10u));
+    t.max_ev_x100       = static_cast<int16_t>(r16(b.data() + 12u));
+    t.studio_match_role = b[14];
+    t.antibanding_50hz  = b[15];
+    t.applied_ctrl_seq  = r32(b.data() + 16u);
+    t.updated_ms        = r32(b.data() + 20u);
     return true;
 }
 
@@ -1105,6 +1180,12 @@ void UllcCamServer::set_camera_ctrl_callback(LV_UllcOnCameraCtrlCallback on_cam_
     cam_ctrl_cb_user_ = user_data;
 }
 
+void UllcCamServer::set_color_ctrl_callback(LV_UllcOnCameraColorCtrlCallback on_color_ctrl, void* user_data) {
+    std::lock_guard<std::mutex> lk(cb_mu_);
+    on_color_ctrl_      = on_color_ctrl;
+    color_ctrl_cb_user_ = user_data;
+}
+
 void UllcCamServer::update_state(uint8_t tally_state, const LV_UllcEpochInfo* latest_epoch) {
     std::lock_guard<std::mutex> lk(state_mu_);
     tally_state_ = tally_state;
@@ -1114,20 +1195,65 @@ void UllcCamServer::update_state(uint8_t tally_state, const LV_UllcEpochInfo* la
     }
 }
 
-int UllcCamServer::broadcast_epoch_info(const LV_UllcEpochInfo& info) {
-    {
-        std::lock_guard<std::mutex> lk(state_mu_);
-        latest_epoch_ = info;
-        has_epoch_    = true;
-    }
-    uint8_t wire[kWireEpochBytes]{};
-    pack_epoch_info(info, wire);
+int UllcCamServer::broadcast_phys_color_snapshot(const LV_UllcPhysColorTelemetry& st) {
+    uint8_t wire[kWirePhysColorBytes]{};
+    pack_phys_color(st, wire);
 
     std::lock_guard<std::mutex> clk(clients_mu_);
     int sent_cnt = 0;
     for (intptr_t cs : active_clients_) {
         SockT s = from_raw(cs);
-        if (send_lvsp_frame(s, kMsgUllcEpochInfo, wire, kWireEpochBytes, 80)) {
+        if (send_lvsp_frame(s, kMsgUllcPhysColorState, wire, kWirePhysColorBytes, 80)) {
+            ++sent_cnt;
+        } else if (s != kBadSock) {
+#if defined(_WIN32)
+            (void)::shutdown(s, SD_BOTH);
+#else
+            (void)::shutdown(s, SHUT_RDWR);
+#endif
+        }
+    }
+    return sent_cnt;
+}
+
+int UllcCamServer::update_phys_color_state(const LV_UllcPhysColorTelemetry& state, bool broadcast_now) {
+    LV_UllcPhysColorTelemetry snap = state;
+    if (snap.stream_id == 0u) snap.stream_id = stream_id_;
+    if (snap.updated_ms == 0u) snap.updated_ms = static_cast<uint32_t>(steady_ms());
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        latest_phys_color_ = snap;
+        has_phys_color_    = true;
+    }
+    return broadcast_now ? broadcast_phys_color_snapshot(snap) : 0;
+}
+
+int UllcCamServer::broadcast_epoch_info(const LV_UllcEpochInfo& info) {
+    LV_UllcPhysColorTelemetry phys_snap{};
+    bool send_phys = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        latest_epoch_ = info;
+        has_epoch_    = true;
+        if (has_phys_color_) {
+            phys_snap = latest_phys_color_;
+            send_phys = true;
+        }
+    }
+    uint8_t wire[kWireEpochBytes]{};
+    pack_epoch_info(info, wire);
+    uint8_t wire_phys[kWirePhysColorBytes]{};
+    if (send_phys) pack_phys_color(phys_snap, wire_phys);
+
+    std::lock_guard<std::mutex> clk(clients_mu_);
+    int sent_cnt = 0;
+    for (intptr_t cs : active_clients_) {
+        SockT s = from_raw(cs);
+        bool ok = send_lvsp_frame(s, kMsgUllcEpochInfo, wire, kWireEpochBytes, 80);
+        if (ok && send_phys) {
+            (void)send_lvsp_frame(s, kMsgUllcPhysColorState, wire_phys, kWirePhysColorBytes, 80);
+        }
+        if (ok) {
             ++sent_cnt;
         } else if (s != kBadSock) {
 #if defined(_WIN32)
@@ -1248,6 +1374,48 @@ void UllcCamServer::handle_client_socket(intptr_t raw_sock) {
                 }
                 if (cb) cb(&ccmd, ud);
             }
+        } else if (mtype == kMsgUllcCameraColorCtrl) {
+            LV_UllcCameraColorCtrlCmd ccmd{};
+            if (unpack_color_ctrl(pay, ccmd)) {
+                if (ccmd.stream_id == 0u) ccmd.stream_id = stream_id_;
+                LV_UllcOnCameraColorCtrlCallback cb = nullptr;
+                void* ud = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(cb_mu_);
+                    cb = on_color_ctrl_;
+                    ud = color_ctrl_cb_user_;
+                }
+                if (cb) cb(&ccmd, ud);
+                LV_UllcPhysColorTelemetry snap{};
+                lv_ullc_phys_color_telemetry_init(&snap);
+                snap.stream_id = stream_id_;
+                {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    if (has_phys_color_) snap = latest_phys_color_;
+                    if (ccmd.studio_match_role <= LV_STUDIO_MATCH_ROLE_SLAVE) {
+                        snap.studio_match_role = ccmd.studio_match_role;
+                        latest_phys_color_.studio_match_role = ccmd.studio_match_role;
+                    }
+                    if ((ccmd.flags & LV_ULLC_COLOR_FLAG_RESET_AUTO) != 0u && ccmd.studio_match_role == LV_STUDIO_MATCH_ROLE_KEEP) {
+                        snap.studio_match_role = LV_STUDIO_MATCH_ROLE_OFF;
+                        latest_phys_color_.studio_match_role = LV_STUDIO_MATCH_ROLE_OFF;
+                    }
+                }
+                uint8_t wire_st[kWirePhysColorBytes]{};
+                pack_phys_color(snap, wire_st);
+                (void)send_lvsp_frame(s, kMsgUllcPhysColorState, wire_st, kWirePhysColorBytes, 150);
+            }
+        } else if (mtype == kMsgUllcPhysColorQuery) {
+            LV_UllcPhysColorTelemetry snap{};
+            lv_ullc_phys_color_telemetry_init(&snap);
+            snap.stream_id = stream_id_;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                if (has_phys_color_) snap = latest_phys_color_;
+            }
+            uint8_t wire_st[kWirePhysColorBytes]{};
+            pack_phys_color(snap, wire_st);
+            (void)send_lvsp_frame(s, kMsgUllcPhysColorState, wire_st, kWirePhysColorBytes, 150);
         } else if (mtype == kMsgCameraQuery) {
             uint8_t wire[kWireCamInfoBytes]{};
             w16(wire + 0u, bound_port_.load(std::memory_order_acquire));
@@ -1312,6 +1480,7 @@ void UllcPcClient::disconnect() {
     }
     rx_accum_.clear();
     epoch_queue_.clear();
+    phys_color_queue_.clear();
 }
 
 bool UllcPcClient::is_connected() const noexcept {
@@ -1374,6 +1543,9 @@ int UllcPcClient::send_start(const LV_UllcStartCmd& cmd, LV_UllcStartAck& out_ac
         if (mtype == kMsgUllcEpochInfo) {
             LV_UllcEpochInfo ep{};
             if (unpack_epoch_info(pay, ep)) epoch_queue_.push_back(ep);
+        } else if (mtype == kMsgUllcPhysColorState) {
+            LV_UllcPhysColorTelemetry pt{};
+            if (unpack_phys_color(pay, pt)) phys_color_queue_.push_back(pt);
         }
     }
     return LV_ERR_SOCKET;
@@ -1405,48 +1577,81 @@ int UllcPcClient::send_camera_ctrl(const LV_UllcCameraCtrlCmd& cmd) {
     return LV_OK;
 }
 
-int UllcPcClient::poll_epoch_info(LV_UllcEpochInfo& out_info) {
+int UllcPcClient::send_color_ctrl(const LV_UllcCameraColorCtrlCmd& cmd) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (sock_ >= 0) {
-        SockT s = from_raw(sock_);
-        uint8_t tmp[512];
-        while (true) {
-            const auto n = ::recv(s, reinterpret_cast<char*>(tmp), sizeof(tmp), 0);
-            if (n > 0) {
-                rx_accum_.insert(rx_accum_.end(), tmp, tmp + n);
-            } else {
-                if (n == 0 || !sock_would_block()) {
-                    close_sock(s);
-                    sock_ = -1;
-                }
-                break;
+    if (sock_ < 0) return LV_ERR_NOT_RUNNING;
+    uint8_t wire[kWireColorCtrlBytes]{};
+    pack_color_ctrl(cmd, wire);
+    if (!send_lvsp_frame(from_raw(sock_), kMsgUllcCameraColorCtrl, wire, kWireColorCtrlBytes, 250)) {
+        close_sock(from_raw(sock_));
+        sock_ = -1;
+        return LV_ERR_SOCKET;
+    }
+    return LV_OK;
+}
+
+void UllcPcClient::drain_incoming_locked() {
+    if (sock_ < 0) return;
+    SockT s = from_raw(sock_);
+    uint8_t tmp[512];
+    while (true) {
+        const auto n = ::recv(s, reinterpret_cast<char*>(tmp), sizeof(tmp), 0);
+        if (n > 0) {
+            rx_accum_.insert(rx_accum_.end(), tmp, tmp + n);
+        } else {
+            if (n == 0 || !sock_would_block()) {
+                close_sock(s);
+                sock_ = -1;
             }
+            break;
         }
-        while (rx_accum_.size() >= kLvspFrameHdrBytes) {
-            if (r32(rx_accum_.data()) != kLvspWireMagic) {
-                rx_accum_.clear();
-                break;
+    }
+    while (rx_accum_.size() >= kLvspFrameHdrBytes) {
+        if (r32(rx_accum_.data()) != kLvspWireMagic) {
+            rx_accum_.clear();
+            break;
+        }
+        const uint8_t  mtype = rx_accum_[4];
+        const uint16_t plen  = r16(rx_accum_.data() + 6u);
+        if (rx_accum_.size() < kLvspFrameHdrBytes + plen) break;
+        std::vector<uint8_t> pay(rx_accum_.begin() + kLvspFrameHdrBytes,
+                                 rx_accum_.begin() + kLvspFrameHdrBytes + plen);
+        rx_accum_.erase(rx_accum_.begin(), rx_accum_.begin() + kLvspFrameHdrBytes + plen);
+        if (mtype == kMsgUllcEpochInfo) {
+            LV_UllcEpochInfo ep{};
+            if (unpack_epoch_info(pay, ep)) {
+                if (epoch_queue_.size() >= 32u) epoch_queue_.pop_front();
+                epoch_queue_.push_back(ep);
             }
-            const uint8_t  mtype = rx_accum_[4];
-            const uint16_t plen  = r16(rx_accum_.data() + 6u);
-            if (rx_accum_.size() < kLvspFrameHdrBytes + plen) break;
-            std::vector<uint8_t> pay(rx_accum_.begin() + kLvspFrameHdrBytes,
-                                     rx_accum_.begin() + kLvspFrameHdrBytes + plen);
-            rx_accum_.erase(rx_accum_.begin(), rx_accum_.begin() + kLvspFrameHdrBytes + plen);
-            if (mtype == kMsgUllcEpochInfo) {
-                LV_UllcEpochInfo ep{};
-                if (unpack_epoch_info(pay, ep)) {
-                    if (epoch_queue_.size() >= 32u) epoch_queue_.pop_front();
-                    epoch_queue_.push_back(ep);
-                }
+        } else if (mtype == kMsgUllcPhysColorState) {
+            LV_UllcPhysColorTelemetry pt{};
+            if (unpack_phys_color(pay, pt)) {
+                if (phys_color_queue_.size() >= 32u) phys_color_queue_.pop_front();
+                phys_color_queue_.push_back(pt);
             }
         }
     }
+}
+
+int UllcPcClient::poll_epoch_info(LV_UllcEpochInfo& out_info) {
+    std::lock_guard<std::mutex> lk(mu_);
+    drain_incoming_locked();
     if (epoch_queue_.empty()) {
         return (sock_ < 0) ? LV_ERR_NOT_RUNNING : 0;
     }
     out_info = epoch_queue_.front();
     epoch_queue_.pop_front();
+    return 1;
+}
+
+int UllcPcClient::poll_phys_color_state(LV_UllcPhysColorTelemetry& out_state) {
+    std::lock_guard<std::mutex> lk(mu_);
+    drain_incoming_locked();
+    if (phys_color_queue_.empty()) {
+        return (sock_ < 0) ? LV_ERR_NOT_RUNNING : 0;
+    }
+    out_state = phys_color_queue_.back(); // Always prefer freshest ISP telemetry snapshot
+    phys_color_queue_.clear();
     return 1;
 }
 
@@ -1479,6 +1684,52 @@ int UllcPcClient::send_camera_ctrl_direct(const char* camera_ip,
     const bool ok = send_lvsp_frame(s, kMsgUllcCameraCtrl, wire, kWireCamCtrlBytes, timeout_ms);
     close_sock(s);
     return ok ? LV_OK : LV_ERR_SOCKET;
+}
+
+int UllcPcClient::send_color_ctrl_direct(const char* camera_ip,
+                                         uint16_t lvsp_port,
+                                         const LV_UllcCameraColorCtrlCmd& cmd,
+                                         LV_UllcPhysColorTelemetry* out_ack_state,
+                                         int timeout_ms) {
+    if (!camera_ip || !*camera_ip) return LV_ERR_INVALID_ARG;
+    const uint16_t port = (lvsp_port > 0u) ? lvsp_port : uint16_t(LV_DEFAULT_LVSP_CTRL_PORT);
+    SockT s = connect_tcp_timeout(camera_ip, port, timeout_ms, nullptr);
+    if (s == kBadSock) return LV_ERR_SOCKET;
+    uint8_t wire[kWireColorCtrlBytes]{};
+    pack_color_ctrl(cmd, wire);
+    const bool ok = send_lvsp_frame(s, kMsgUllcCameraColorCtrl, wire, kWireColorCtrlBytes, timeout_ms);
+    if (ok && out_ack_state) {
+        uint8_t mtype = 0u;
+        std::vector<uint8_t> pay;
+        if (recv_lvsp_frame_blocking(s, mtype, pay, std::max(40, timeout_ms)) &&
+            mtype == kMsgUllcPhysColorState) {
+            (void)unpack_phys_color(pay, *out_ack_state);
+        }
+    }
+    close_sock(s);
+    return ok ? LV_OK : LV_ERR_SOCKET;
+}
+
+int UllcPcClient::query_phys_color_direct(const char* camera_ip,
+                                          uint16_t lvsp_port,
+                                          LV_UllcPhysColorTelemetry* out_state,
+                                          int timeout_ms) {
+    if (!camera_ip || !*camera_ip || !out_state) return LV_ERR_INVALID_ARG;
+    const uint16_t port = (lvsp_port > 0u) ? lvsp_port : uint16_t(LV_DEFAULT_LVSP_CTRL_PORT);
+    SockT s = connect_tcp_timeout(camera_ip, port, timeout_ms, nullptr);
+    if (s == kBadSock) return LV_ERR_SOCKET;
+    bool got = false;
+    if (send_lvsp_frame(s, kMsgUllcPhysColorQuery, nullptr, 0u, timeout_ms)) {
+        uint8_t mtype = 0u;
+        std::vector<uint8_t> pay;
+        if (recv_lvsp_frame_blocking(s, mtype, pay, std::max(40, timeout_ms)) &&
+            mtype == kMsgUllcPhysColorState &&
+            unpack_phys_color(pay, *out_state)) {
+            got = true;
+        }
+    }
+    close_sock(s);
+    return got ? LV_OK : LV_ERR_SOCKET;
 }
 
 // ==============================================================================

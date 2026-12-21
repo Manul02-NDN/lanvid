@@ -1036,6 +1036,15 @@ struct RemoteUllcSessionState {
     uint16_t rem_zoom_x100     = 0u;
     uint16_t rem_focus_permil  = 500u;
     int16_t  rem_ev_x10        = LV_ULLC_CAM_EV_UNCHANGED;
+    uint64_t color_ctrl_rev       = 0ull;
+    uint8_t  rem_match_role       = LV_STUDIO_MATCH_ROLE_OFF;
+    uint8_t  rem_color_ae_lock    = LV_ULLC_CAM_AE_UNCHANGED;
+    uint8_t  rem_color_wb_mode    = LV_ULLC_WB_UNCHANGED;
+    uint8_t  rem_color_flags      = LV_ULLC_COLOR_FLAG_ANTIBANDING_50HZ;
+    int16_t  rem_color_ev_x100    = LV_ULLC_COLOR_EV_UNCHANGED;
+    uint16_t rem_color_wb_kelvin  = 0u;
+    int16_t  rem_color_wb_tint    = LV_ULLC_COLOR_TINT_UNCHANGED;
+    uint32_t rem_color_ctrl_seq   = 0u;
 };
 static std::mutex g_remote_ullc_mu;
 static RemoteUllcSessionState g_remote_ullc{};
@@ -1229,6 +1238,29 @@ static void on_lvsp_ullc_cam_ctrl_cb(const LV_UllcCameraCtrlCmd* cmd, void*) {
             unsigned(cmd->ae_lock), int(cmd->ev_x10), unsigned(cmd->flags));
 }
 
+static void on_lvsp_ullc_color_ctrl_cb(const LV_UllcCameraColorCtrlCmd* cmd, void*) {
+    if (!cmd) return;
+    std::lock_guard<std::mutex> rlk(g_remote_ullc_mu);
+    if (cmd->studio_match_role <= LV_STUDIO_MATCH_ROLE_SLAVE) {
+        g_remote_ullc.rem_match_role = cmd->studio_match_role;
+    } else if ((cmd->flags & LV_ULLC_COLOR_FLAG_RESET_AUTO) != 0u) {
+        g_remote_ullc.rem_match_role = LV_STUDIO_MATCH_ROLE_OFF;
+    }
+    g_remote_ullc.rem_color_ae_lock   = cmd->ae_lock;
+    g_remote_ullc.rem_color_wb_mode   = cmd->wb_mode;
+    g_remote_ullc.rem_color_flags     = cmd->flags;
+    g_remote_ullc.rem_color_ev_x100   = cmd->ev_x100;
+    g_remote_ullc.rem_color_wb_kelvin = cmd->wb_kelvin;
+    g_remote_ullc.rem_color_wb_tint   = cmd->wb_tint;
+    g_remote_ullc.rem_color_ctrl_seq  = cmd->ctrl_seq;
+    ++g_remote_ullc.color_ctrl_rev;
+    LV_LOGI("LVSP_ULLC_COLOR_CTRL rev=%llu seq=%u role=%u ae=%u wbMode=%u evX100=%d wbK=%u tint=%d flags=0x%x",
+            static_cast<unsigned long long>(g_remote_ullc.color_ctrl_rev),
+            unsigned(cmd->ctrl_seq), unsigned(g_remote_ullc.rem_match_role),
+            unsigned(cmd->ae_lock), unsigned(cmd->wb_mode),
+            int(cmd->ev_x100), unsigned(cmd->wb_kelvin), int(cmd->wb_tint), unsigned(cmd->flags));
+}
+
 JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcStreamIdFromUuid(
     JNIEnv* env, jclass, jstring uuid) {
     const char* c_u = uuid ? env->GetStringUTFChars(uuid, nullptr) : "";
@@ -1258,6 +1290,8 @@ JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcCamServerStart
                 g_ullc_cam_srv, on_lvsp_ullc_start_cb, on_lvsp_ullc_reconfig_cb, on_lvsp_ullc_stop_cb, nullptr);
             lv_ullc_cam_server_set_camera_ctrl_callback(
                 g_ullc_cam_srv, on_lvsp_ullc_cam_ctrl_cb, nullptr);
+            lv_ullc_cam_server_set_color_ctrl_callback(
+                g_ullc_cam_srv, on_lvsp_ullc_color_ctrl_cb, nullptr);
             port = lv_ullc_cam_server_port(g_ullc_cam_srv);
         }
     }
@@ -1545,7 +1579,7 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxGetLiveJs
     }
     const std::string gpu_esc = json_escape(st.gpu_name.c_str(), st.gpu_name.size());
     const std::string ip_esc  = json_escape(rem.rx_ip, sizeof(rem.rx_ip));
-    char buf[1660];
+    char buf[2048];
     std::snprintf(
         buf, sizeof(buf),
         "{\"running\":%s,\"remote\":%s,\"rev\":%llu,"
@@ -1557,7 +1591,10 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxGetLiveJs
         "\"gpuName\":\"%s\",\"gpuFreqMhz\":%.0f,\"cleanSlots\":%u,\"epochId\":%u,"
         "\"thermalStatus\":%u,\"warmStandby\":%s,\"framesEncoded\":%llu,"
         "\"camCtrlRev\":%llu,\"remLens\":%u,\"remAfMode\":%u,\"remAeLock\":%u,"
-        "\"remCtrlFlags\":%u,\"remZoomX100\":%u,\"remFocusPermil\":%u,\"remEvX10\":%d}",
+        "\"remCtrlFlags\":%u,\"remZoomX100\":%u,\"remFocusPermil\":%u,\"remEvX10\":%d,"
+        "\"colorCtrlRev\":%llu,\"remMatchRole\":%u,\"remColorAeLock\":%u,\"remColorWbMode\":%u,"
+        "\"remColorFlags\":%u,\"remColorEvX100\":%d,\"remColorWbKelvin\":%u,\"remColorWbTint\":%d,"
+        "\"remColorCtrlSeq\":%u}",
         running ? "true" : "false",
         rem.remote_controlled ? "true" : "false",
         static_cast<unsigned long long>(rem.session_rev),
@@ -1576,12 +1613,43 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcTxGetLiveJs
         static_cast<unsigned long long>(rem.cam_ctrl_rev),
         unsigned(rem.rem_lens), unsigned(rem.rem_af_mode), unsigned(rem.rem_ae_lock),
         unsigned(rem.rem_ctrl_flags), unsigned(rem.rem_zoom_x100), unsigned(rem.rem_focus_permil),
-        int(rem.rem_ev_x10));
+        int(rem.rem_ev_x10),
+        static_cast<unsigned long long>(rem.color_ctrl_rev),
+        unsigned(rem.rem_match_role), unsigned(rem.rem_color_ae_lock), unsigned(rem.rem_color_wb_mode),
+        unsigned(rem.rem_color_flags), int(rem.rem_color_ev_x100), unsigned(rem.rem_color_wb_kelvin),
+        int(rem.rem_color_wb_tint), unsigned(rem.rem_color_ctrl_seq));
     return env->NewStringUTF(buf);
 #else
     (void)rem;
     return env->NewStringUTF("{\"running\":false}");
 #endif
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeUllcReportPhysColorState(
+    JNIEnv*, jclass,
+    jint phys_caps, jint limit_flags, jint applied_ev_x100,
+    jint applied_wb_kelvin, jint applied_wb_tint,
+    jint min_ev_x100, jint max_ev_x100,
+    jint match_role, jboolean antibanding_50hz,
+    jlong applied_ctrl_seq, jboolean broadcast_now) {
+    LV_UllcPhysColorTelemetry st{};
+    lv_ullc_phys_color_telemetry_init(&st);
+    st.stream_id         = g_ullc_cam_stream_id;
+    st.phys_caps_mask    = static_cast<uint8_t>(phys_caps & 0xFF);
+    st.limit_flags       = static_cast<uint8_t>(limit_flags & 0xFF);
+    st.applied_ev_x100   = static_cast<int16_t>(std::clamp<int>(applied_ev_x100, -1200, 1200));
+    st.applied_wb_kelvin = static_cast<uint16_t>(std::clamp<int>(applied_wb_kelvin, 0, 20000));
+    st.applied_wb_tint   = static_cast<int16_t>(std::clamp<int>(applied_wb_tint, -300, 300));
+    st.min_ev_x100       = static_cast<int16_t>(std::clamp<int>(min_ev_x100, -1200, 0));
+    st.max_ev_x100       = static_cast<int16_t>(std::clamp<int>(max_ev_x100, 0, 1200));
+    st.studio_match_role = static_cast<uint8_t>(std::clamp<int>(match_role, 0, 2));
+    st.antibanding_50hz  = (antibanding_50hz != JNI_FALSE) ? 1u : 0u;
+    st.applied_ctrl_seq  = static_cast<uint32_t>(applied_ctrl_seq & 0xFFFFFFFFLL);
+    std::lock_guard<std::mutex> lk(g_ullc_srv_mu);
+    if (g_ullc_cam_srv) {
+        (void)lv_ullc_cam_server_update_phys_color_state(
+            g_ullc_cam_srv, &st, (broadcast_now != JNI_FALSE) ? 1 : 0);
+    }
 }
 
 JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeBindHardwareBufferOes(

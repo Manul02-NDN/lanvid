@@ -473,6 +473,7 @@ typedef int  (*LV_UllcOnStartCallback)(const LV_UllcStartCmd* cmd, LV_UllcStartA
 typedef void (*LV_UllcOnReconfigCallback)(const LV_UllcReconfigCmd* cmd, void* user_data);
 typedef void (*LV_UllcOnStopCallback)(const LV_UllcStopCmd* cmd, void* user_data);
 typedef void (*LV_UllcOnCameraCtrlCallback)(const LV_UllcCameraCtrlCmd* cmd, void* user_data);
+typedef void (*LV_UllcOnCameraColorCtrlCallback)(const LV_UllcCameraColorCtrlCmd* cmd, void* user_data);
 
 /* Deterministic 16-bit canonical stream_id = fnv1a_16_nonzero(camera_uuid) in [1..65535]. */
 LV_API uint16_t lv_ullc_stream_id_from_uuid(const char* camera_uuid);
@@ -492,9 +493,15 @@ LV_API void     lv_ullc_cam_server_set_callbacks(LvUllcCamServerHandle*    srv,
 LV_API void     lv_ullc_cam_server_set_camera_ctrl_callback(LvUllcCamServerHandle*      srv,
                                                             LV_UllcOnCameraCtrlCallback on_cam_ctrl,
                                                             void*                       user_data);
+LV_API void     lv_ullc_cam_server_set_color_ctrl_callback(LvUllcCamServerHandle*           srv,
+                                                           LV_UllcOnCameraColorCtrlCallback on_color_ctrl,
+                                                           void*                            user_data);
 LV_API void     lv_ullc_cam_server_update_state(LvUllcCamServerHandle*   srv,
                                                 uint8_t                  tally_state,
                                                 const LV_UllcEpochInfo*  latest_epoch);
+LV_API int      lv_ullc_cam_server_update_phys_color_state(LvUllcCamServerHandle*           srv,
+                                                           const LV_UllcPhysColorTelemetry* state,
+                                                           int                              broadcast_now);
 LV_API int      lv_ullc_cam_server_broadcast_epoch_info(LvUllcCamServerHandle*  srv,
                                                         const LV_UllcEpochInfo* info);
 
@@ -515,8 +522,12 @@ LV_API int  lv_ullc_pc_client_send_reconfig(LvUllcPcClientHandle*     cli,
                                             const LV_UllcReconfigCmd* cmd);
 LV_API int  lv_ullc_pc_client_send_camera_ctrl(LvUllcPcClientHandle*       cli,
                                                const LV_UllcCameraCtrlCmd* cmd);
+LV_API int  lv_ullc_pc_client_send_color_ctrl(LvUllcPcClientHandle*            cli,
+                                              const LV_UllcCameraColorCtrlCmd* cmd);
 LV_API int  lv_ullc_pc_client_poll_epoch_info(LvUllcPcClientHandle* cli,
                                               LV_UllcEpochInfo*     out_info);
+LV_API int  lv_ullc_pc_client_poll_phys_color_state(LvUllcPcClientHandle*      cli,
+                                                    LV_UllcPhysColorTelemetry* out_state);
 LV_API int  lv_ullc_pc_client_is_connected(LvUllcPcClientHandle* cli);
 
 /* Direct stateless LVSP_ULLC_STOP sender invoked strictly when the LAST PC consumer closes. */
@@ -530,6 +541,17 @@ LV_API int  lv_ullc_pc_client_send_camera_ctrl_direct(const char*               
                                                       uint16_t                    lvsp_port,
                                                       const LV_UllcCameraCtrlCmd* cmd,
                                                       int                         timeout_ms);
+
+/* Direct stateless Studio Auto Camera Match physical color control & telemetry query. */
+LV_API int  lv_ullc_pc_client_send_color_ctrl_direct(const char*                      camera_ip,
+                                                     uint16_t                         lvsp_port,
+                                                     const LV_UllcCameraColorCtrlCmd* cmd,
+                                                     LV_UllcPhysColorTelemetry*       out_ack_state,
+                                                     int                              timeout_ms);
+LV_API int  lv_ullc_pc_client_query_phys_color_direct(const char*                camera_ip,
+                                                      uint16_t                   lvsp_port,
+                                                      LV_UllcPhysColorTelemetry* out_state,
+                                                      int                        timeout_ms);
 
 /* Discovers Standby/Active LanVid Cameras via _lanvid._tcp mDNS/DNS-SD + UDP camera probe. */
 LV_API int  lv_camera_discover(int timeout_ms, LV_DiscoveredCamera* out_cams, int max_cams);

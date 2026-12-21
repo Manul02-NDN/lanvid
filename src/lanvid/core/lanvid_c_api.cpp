@@ -2083,10 +2083,23 @@ void lv_ullc_cam_server_set_camera_ctrl_callback(LvUllcCamServerHandle*      srv
     if (srv) srv->srv.set_camera_ctrl_callback(on_cam_ctrl, user_data);
 }
 
+void lv_ullc_cam_server_set_color_ctrl_callback(LvUllcCamServerHandle*           srv,
+                                                LV_UllcOnCameraColorCtrlCallback on_color_ctrl,
+                                                void*                            user_data) {
+    if (srv) srv->srv.set_color_ctrl_callback(on_color_ctrl, user_data);
+}
+
 void lv_ullc_cam_server_update_state(LvUllcCamServerHandle*  srv,
                                      uint8_t                 tally_state,
                                      const LV_UllcEpochInfo* latest_epoch) {
     if (srv) srv->srv.update_state(tally_state, latest_epoch);
+}
+
+int lv_ullc_cam_server_update_phys_color_state(LvUllcCamServerHandle*           srv,
+                                               const LV_UllcPhysColorTelemetry* state,
+                                               int                              broadcast_now) {
+    if (!srv || !state) return LV_ERR_INVALID_ARG;
+    return srv->srv.update_phys_color_state(*state, broadcast_now != 0);
 }
 
 int lv_ullc_cam_server_broadcast_epoch_info(LvUllcCamServerHandle*  srv,
@@ -2133,10 +2146,22 @@ int lv_ullc_pc_client_send_camera_ctrl(LvUllcPcClientHandle*       cli,
     return cli->cli.send_camera_ctrl(*cmd);
 }
 
+int lv_ullc_pc_client_send_color_ctrl(LvUllcPcClientHandle*            cli,
+                                      const LV_UllcCameraColorCtrlCmd* cmd) {
+    if (!cli || !cmd) return LV_ERR_INVALID_ARG;
+    return cli->cli.send_color_ctrl(*cmd);
+}
+
 int lv_ullc_pc_client_poll_epoch_info(LvUllcPcClientHandle* cli,
                                       LV_UllcEpochInfo*     out_info) {
     if (!cli || !out_info) return 0;
     return cli->cli.poll_epoch_info(*out_info);
+}
+
+int lv_ullc_pc_client_poll_phys_color_state(LvUllcPcClientHandle*      cli,
+                                            LV_UllcPhysColorTelemetry* out_state) {
+    if (!cli || !out_state) return 0;
+    return cli->cli.poll_phys_color_state(*out_state);
 }
 
 int lv_ullc_pc_client_is_connected(LvUllcPcClientHandle* cli) {
@@ -2157,6 +2182,23 @@ int lv_ullc_pc_client_send_camera_ctrl_direct(const char*                 camera
                                               int                         timeout_ms) {
     if (!cmd) return LV_ERR_INVALID_ARG;
     return lv::UllcPcClient::send_camera_ctrl_direct(camera_ip, lvsp_port, *cmd, timeout_ms);
+}
+
+int lv_ullc_pc_client_send_color_ctrl_direct(const char*                      camera_ip,
+                                             uint16_t                         lvsp_port,
+                                             const LV_UllcCameraColorCtrlCmd* cmd,
+                                             LV_UllcPhysColorTelemetry*       out_ack_state,
+                                             int                              timeout_ms) {
+    if (!cmd) return LV_ERR_INVALID_ARG;
+    return lv::UllcPcClient::send_color_ctrl_direct(camera_ip, lvsp_port, *cmd, out_ack_state, timeout_ms);
+}
+
+int lv_ullc_pc_client_query_phys_color_direct(const char*                camera_ip,
+                                              uint16_t                   lvsp_port,
+                                              LV_UllcPhysColorTelemetry* out_state,
+                                              int                        timeout_ms) {
+    if (!out_state) return LV_ERR_INVALID_ARG;
+    return lv::UllcPcClient::query_phys_color_direct(camera_ip, lvsp_port, out_state, timeout_ms);
 }
 
 int lv_camera_discover(int timeout_ms, LV_DiscoveredCamera* out_cams, int max_cams) {

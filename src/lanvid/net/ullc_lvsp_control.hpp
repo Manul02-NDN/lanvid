@@ -31,14 +31,17 @@ public:
                        LV_UllcOnStopCallback on_stop,
                        void* user_data);
     void set_camera_ctrl_callback(LV_UllcOnCameraCtrlCallback on_cam_ctrl, void* user_data);
+    void set_color_ctrl_callback(LV_UllcOnCameraColorCtrlCallback on_color_ctrl, void* user_data);
 
     void update_state(uint8_t tally_state, const LV_UllcEpochInfo* latest_epoch);
+    int update_phys_color_state(const LV_UllcPhysColorTelemetry& state, bool broadcast_now);
     int broadcast_epoch_info(const LV_UllcEpochInfo& info);
     int format_discovery_response(const char* token, char* out_buf, size_t out_cap);
 
 private:
     void tcp_accept_loop();
     void handle_client_socket(intptr_t raw_sock);
+    int broadcast_phys_color_snapshot(const LV_UllcPhysColorTelemetry& st);
 
     std::string uuid_;
     std::string name_;
@@ -52,18 +55,22 @@ private:
     void*                 dnssd_ref_   = nullptr;
     std::thread           accept_thread_;
 
-    std::mutex                  cb_mu_;
-    LV_UllcOnStartCallback      on_start_         = nullptr;
-    LV_UllcOnReconfigCallback   on_reconfig_      = nullptr;
-    LV_UllcOnStopCallback       on_stop_          = nullptr;
-    void*                       cb_user_          = nullptr;
-    LV_UllcOnCameraCtrlCallback on_cam_ctrl_      = nullptr;
-    void*                       cam_ctrl_cb_user_ = nullptr;
+    std::mutex                       cb_mu_;
+    LV_UllcOnStartCallback           on_start_           = nullptr;
+    LV_UllcOnReconfigCallback        on_reconfig_        = nullptr;
+    LV_UllcOnStopCallback            on_stop_            = nullptr;
+    void*                            cb_user_            = nullptr;
+    LV_UllcOnCameraCtrlCallback      on_cam_ctrl_        = nullptr;
+    void*                            cam_ctrl_cb_user_   = nullptr;
+    LV_UllcOnCameraColorCtrlCallback on_color_ctrl_      = nullptr;
+    void*                            color_ctrl_cb_user_ = nullptr;
 
-    std::mutex              state_mu_;
-    uint8_t                 tally_state_ = 0u;
-    LV_UllcEpochInfo        latest_epoch_{};
-    bool                    has_epoch_   = false;
+    std::mutex                state_mu_;
+    uint8_t                   tally_state_    = 0u;
+    LV_UllcEpochInfo          latest_epoch_{};
+    bool                      has_epoch_      = false;
+    LV_UllcPhysColorTelemetry latest_phys_color_{};
+    bool                      has_phys_color_ = false;
 
     std::mutex              clients_mu_;
     std::condition_variable clients_cv_;
@@ -88,7 +95,9 @@ public:
     int send_start(const LV_UllcStartCmd& cmd, LV_UllcStartAck& out_ack, int timeout_ms);
     int send_reconfig(const LV_UllcReconfigCmd& cmd);
     int send_camera_ctrl(const LV_UllcCameraCtrlCmd& cmd);
+    int send_color_ctrl(const LV_UllcCameraColorCtrlCmd& cmd);
     int poll_epoch_info(LV_UllcEpochInfo& out_info);
+    int poll_phys_color_state(LV_UllcPhysColorTelemetry& out_state);
     bool is_connected() const noexcept;
     void disconnect();
 
@@ -100,15 +109,27 @@ public:
                                        uint16_t lvsp_port,
                                        const LV_UllcCameraCtrlCmd& cmd,
                                        int timeout_ms);
+    static int send_color_ctrl_direct(const char* camera_ip,
+                                      uint16_t lvsp_port,
+                                      const LV_UllcCameraColorCtrlCmd& cmd,
+                                      LV_UllcPhysColorTelemetry* out_ack_state,
+                                      int timeout_ms);
+    static int query_phys_color_direct(const char* camera_ip,
+                                       uint16_t lvsp_port,
+                                       LV_UllcPhysColorTelemetry* out_state,
+                                       int timeout_ms);
 
 private:
-    mutable std::mutex            mu_;
-    intptr_t                      sock_ = -1;
-    std::string                   routed_local_ip_;
-    std::string                   camera_ip_;
-    uint16_t                      camera_port_ = 0u;
-    std::vector<uint8_t>          rx_accum_;
-    std::deque<LV_UllcEpochInfo>  epoch_queue_;
+    void drain_incoming_locked();
+
+    mutable std::mutex                     mu_;
+    intptr_t                               sock_ = -1;
+    std::string                            routed_local_ip_;
+    std::string                            camera_ip_;
+    uint16_t                               camera_port_ = 0u;
+    std::vector<uint8_t>                   rx_accum_;
+    std::deque<LV_UllcEpochInfo>           epoch_queue_;
+    std::deque<LV_UllcPhysColorTelemetry>  phys_color_queue_;
 };
 
 int discover_lanvid_cameras(int timeout_ms, LV_DiscoveredCamera* out_cams, int max_cams);

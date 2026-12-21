@@ -99,7 +99,16 @@ data class UllcLiveState(
     val remCtrlFlags: Int = 0,
     val remZoomX100: Int = 0,
     val remFocusPermil: Int = 500,
-    val remEvX10: Int = -32768
+    val remEvX10: Int = -32768,
+    val colorCtrlRev: Long = 0L,
+    val remMatchRole: Int = 0,
+    val remColorAeLock: Int = 255,
+    val remColorWbMode: Int = 255,
+    val remColorFlags: Int = 2,
+    val remColorEvX100: Int = -32768,
+    val remColorWbKelvin: Int = 0,
+    val remColorWbTint: Int = -32768,
+    val remColorCtrlSeq: Long = 0L
 )
 
 object LanVidNative {
@@ -212,6 +221,20 @@ object LanVidNative {
     @JvmStatic external fun nativeUllcTxSetThermalStatus(thermalStatus: Int)
 
     @JvmStatic external fun nativeUllcTxSetBatteryStatus(batteryPct: Int, charging: Boolean)
+
+    @JvmStatic external fun nativeUllcReportPhysColorState(
+        physCaps: Int,
+        limitFlags: Int,
+        appliedEvX100: Int,
+        appliedWbKelvin: Int,
+        appliedWbTint: Int,
+        minEvX100: Int,
+        maxEvX100: Int,
+        matchRole: Int,
+        antibanding50Hz: Boolean,
+        appliedCtrlSeq: Long,
+        broadcastNow: Boolean
+    )
 
     @JvmStatic external fun nativeUllcTxPushYuv420(
         yBuf: ByteBuffer,
@@ -445,7 +468,16 @@ object LanVidNative {
             remCtrlFlags = o.optInt("remCtrlFlags", 0),
             remZoomX100 = o.optInt("remZoomX100", 0),
             remFocusPermil = o.optInt("remFocusPermil", 500),
-            remEvX10 = o.optInt("remEvX10", -32768)
+            remEvX10 = o.optInt("remEvX10", -32768),
+            colorCtrlRev = o.optLong("colorCtrlRev", 0L),
+            remMatchRole = o.optInt("remMatchRole", 0),
+            remColorAeLock = o.optInt("remColorAeLock", 255),
+            remColorWbMode = o.optInt("remColorWbMode", 255),
+            remColorFlags = o.optInt("remColorFlags", 2),
+            remColorEvX100 = o.optInt("remColorEvX100", -32768),
+            remColorWbKelvin = o.optInt("remColorWbKelvin", 0),
+            remColorWbTint = o.optInt("remColorWbTint", -32768),
+            remColorCtrlSeq = o.optLong("remColorCtrlSeq", 0L)
         )
     }.getOrDefault(UllcLiveState())
 

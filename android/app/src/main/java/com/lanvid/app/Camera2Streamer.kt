@@ -15,6 +15,7 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.RggbChannelVector
 import android.media.ImageReader
@@ -24,6 +25,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Range
+import android.util.Rational
 import android.util.Size
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -95,6 +97,7 @@ class Camera2Streamer(private val context: Context) {
     @Volatile private var dirtyEv = false
     @Volatile private var dirtyManualFocus = false
     @Volatile private var dirtyManualControls = false
+    @Volatile private var dirtyStudioColor = false
 
     @Volatile var lastPreviewSurface: Surface? = null
         private set
@@ -152,9 +155,26 @@ class Camera2Streamer(private val context: Context) {
     @Volatile private var savedFps: Int = 60
     @Volatile private var savedManualWb: Boolean = false
     @Volatile private var savedWbKelvin: Int = 5600
+    @Volatile private var savedWbTint: Int = 0
+    @Volatile private var savedAwbLocked: Boolean = false
+    @Volatile private var savedAeLocked: Boolean = false
     @Volatile private var savedManualFocus: Boolean = false
     @Volatile private var savedFocusNorm: Float = 0.5f
     @Volatile private var savedExposureEv: Float = 0.0f
+
+    // Studio Auto Camera Match physical ISP calibration & feedback state
+    @Volatile private var studioMatchRoleVolatile: Int = 0
+    @Volatile private var pendingStudioCtrlSeq: Long = 0L
+    @Volatile private var confirmedStudioCtrlSeq: Long = 0L
+    @Volatile private var lastConvergedAwbTransform: ColorSpaceTransform? = null
+    @Volatile private var lastConvergedAwbGains: RggbChannelVector? = null
+    @Volatile private var slewedWbGains: RggbChannelVector? = null
+    @Volatile private var hsManualWbUnsupported: Boolean = false
+    @Volatile private var lastReportedPhysMs: Long = 0L
+    @Volatile private var lastReportedEvX100: Int = Int.MIN_VALUE
+    @Volatile private var lastReportedWbK: Int = -1
+    @Volatile private var lastReportedRole: Int = -1
+    @Volatile private var lastReportedSeq: Long = -1L
 
     // ULLC Lab (Gate M1) raw capture state (isolated from live network streaming)
     private data class LabMetaEntry(
@@ -233,6 +253,8 @@ class Camera2Streamer(private val context: Context) {
         dirtyEv = false
         dirtyManualFocus = false
         dirtyManualControls = false
+        dirtyStudioColor = false
+        hsManualWbUnsupported = false
         bgHandler?.removeCallbacks(flushPendingControlsRunnable)
 
         activeReqBuilder = null
@@ -920,6 +942,7 @@ class Camera2Streamer(private val context: Context) {
                                 b.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_FAST)
                             }
                             b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF)
+                            applyAntibanding50Hz(b, chars)
                             // 3) Target selected 24 / 25 / 30 / 50 / 60 fps (full 33..41 ms exposure at 24..30 fps; 16.67 ms at 60 fps)
                             applyZoomToBuilder(b, chars, currentZoomRatio)
                             applySavedManualControlsToBuilder(b, chars)
@@ -944,6 +967,7 @@ class Camera2Streamer(private val context: Context) {
                                     if (fpsRange != null) {
                                         set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
                                     }
+                                    applyAntibanding50Hz(this, chars)
                                     set(
                                         CaptureRequest.CONTROL_AF_MODE,
                                         CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
@@ -1093,8 +1117,10 @@ class Camera2Streamer(private val context: Context) {
         val doEv = dirtyEv.also { dirtyEv = false }
         val doMf = dirtyManualFocus.also { dirtyManualFocus = false }
         val doManual = dirtyManualControls.also { dirtyManualControls = false }
-        if (!doZoom && !doEv && !doMf && !doManual) return@Runnable
+        val doStudio = dirtyStudioColor.also { dirtyStudioColor = false }
+        if (!doZoom && !doEv && !doMf && !doManual && !doStudio) return@Runnable
 
+        var scheduleSlewFollowup = false
         synchronized(cameraLock) {
             val s = session ?: return@synchronized
             val req = activeReqBuilder ?: return@synchronized
@@ -1108,16 +1134,35 @@ class Camera2Streamer(private val context: Context) {
             if (doZoom) {
                 applyZoomToBuilder(req, chars, currentZoomRatio)
             }
-            if (doManual && !isHs) {
-                applySavedManualControlsToBuilder(req, chars)
+            if ((doManual || doStudio) && !isHs) {
+                scheduleSlewFollowup = applySavedManualControlsToBuilder(req, chars, smoothWbSlew = doStudio)
             } else {
-                if (doEv) {
+                applyAntibanding50Hz(req, chars)
+                if (doEv || doStudio) {
                     val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
                     val step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.333f
                     if (range != null && step > 0f) {
                         val index = (savedExposureEv / step).roundToInt().coerceIn(range.lower, range.upper)
                         req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                         req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, index)
+                    }
+                    if (chars.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true) {
+                        req.set(CaptureRequest.CONTROL_AE_LOCK, savedAeLocked)
+                    }
+                }
+                if (doStudio && isHs) {
+                    // HighSpeed session WB control: try AWB_LOCK or TRANSFORM_MATRIX with graceful fallback
+                    if (savedManualWb && !hsManualWbUnsupported) {
+                        val targetGains = computeManualWbGains(savedWbKelvin, savedWbTint)
+                        req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+                        req.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+                        req.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, resolveValidColorTransform(chars, savedWbKelvin))
+                        req.set(CaptureRequest.COLOR_CORRECTION_GAINS, targetGains)
+                    } else {
+                        req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                        if (chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) {
+                            req.set(CaptureRequest.CONTROL_AWB_LOCK, savedAwbLocked || savedManualWb)
+                        }
                     }
                 }
                 if (doMf && !isHs) {
@@ -1132,8 +1177,20 @@ class Camera2Streamer(private val context: Context) {
 
             try {
                 submitRepeatingSafe(s, req, labCaptureCallback, h)
+                confirmedStudioCtrlSeq = pendingStudioCtrlSeq
             } catch (_: Exception) {
                 if (isHs) {
+                    if (savedManualWb && !hsManualWbUnsupported) {
+                        hsManualWbUnsupported = true
+                        req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                        if (chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) {
+                            req.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                        }
+                        try {
+                            submitRepeatingSafe(s, req, labCaptureCallback, h)
+                            confirmedStudioCtrlSeq = pendingStudioCtrlSeq
+                        } catch (_: Exception) {}
+                    }
                     if (doZoom && prevZoom != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         req.set(CaptureRequest.CONTROL_ZOOM_RATIO, prevZoom)
                     }
@@ -1143,8 +1200,16 @@ class Camera2Streamer(private val context: Context) {
                 }
             }
         }
+        if (scheduleSlewFollowup && !isClosing.get()) {
+            h.postDelayed({
+                if (!isClosing.get()) {
+                    dirtyStudioColor = true
+                    scheduleCoalescedRepeatingFlush()
+                }
+            }, 28L)
+        }
         // If another touch sample arrived while cameraserver IPC was running, schedule one follow-up flush
-        if (!isClosing.get() && (dirtyZoom || dirtyEv || dirtyManualFocus || dirtyManualControls)) {
+        if (!isClosing.get() && (dirtyZoom || dirtyEv || dirtyManualFocus || dirtyManualControls || dirtyStudioColor)) {
             scheduleCoalescedRepeatingFlush()
         }
     }
@@ -1251,6 +1316,7 @@ class Camera2Streamer(private val context: Context) {
     }
 
     fun setAeLock(locked: Boolean) {
+        savedAeLocked = locked
         val h = bgHandler ?: return
         h.post {
             synchronized(cameraLock) {
@@ -1297,9 +1363,115 @@ class Camera2Streamer(private val context: Context) {
         }
     }
 
-    private fun applySavedManualControlsToBuilder(req: CaptureRequest.Builder, chars: CameraCharacteristics) {
+    private fun applyAntibanding50Hz(req: CaptureRequest.Builder, chars: CameraCharacteristics): Boolean {
+        val ab = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES) ?: IntArray(0)
+        return when {
+            ab.contains(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ) -> {
+                req.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ)
+                true
+            }
+            ab.contains(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO) -> {
+                req.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+                false
+            }
+            else -> false
+        }
+    }
+
+    private fun illuminantCodeToKelvin(code: Int): Float = when (code) {
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_TUNGSTEN,
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A -> 2856f
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_COOL_WHITE_FLUORESCENT -> 4150f
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D50 -> 5003f
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D55,
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_FINE_WEATHER,
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_FLASH -> 5500f
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D65,
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_DAYLIGHT -> 6504f
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_CLOUDY_WEATHER -> 6000f
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_SHADE,
+        CameraMetadata.SENSOR_REFERENCE_ILLUMINANT1_D75 -> 7500f
+        else -> 5500f
+    }
+
+    private fun isValidCcm(ccm: ColorSpaceTransform?): Boolean {
+        if (ccm == null) return false
+        var diagSum = 0f
+        for (i in 0..2) {
+            val r = ccm.getElement(i, i)
+            if (r.denominator == 0) return false
+            diagSum += abs(r.toFloat())
+        }
+        return diagSum > 0.25f
+    }
+
+    private fun resolveValidColorTransform(chars: CameraCharacteristics, targetKelvin: Int): ColorSpaceTransform {
+        val cached = lastConvergedAwbTransform
+        if (isValidCcm(cached)) return cached!!
+
+        val ccm1 = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)
+        val ccm2 = chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)
+        if (isValidCcm(ccm1) && isValidCcm(ccm2)) {
+            val ill1 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: 0
+            val ill2 = (chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2) ?: Byte.MIN_VALUE).toInt()
+            val m1 = 1_000_000f / illuminantCodeToKelvin(ill1)
+            val m2 = 1_000_000f / illuminantCodeToKelvin(ill2)
+            val mt = 1_000_000f / targetKelvin.coerceIn(2200, 9500).toFloat()
+            val alpha = if (abs(m2 - m1) > 4f) ((mt - m1) / (m2 - m1)).coerceIn(0f, 1f) else 0.5f
+            val elems = Array(9) { idx ->
+                val col = idx % 3
+                val row = idx / 3
+                val v1 = ccm1!!.getElement(col, row).toFloat()
+                val v2 = ccm2!!.getElement(col, row).toFloat()
+                val v = v1 + alpha * (v2 - v1)
+                Rational((v * 1024f).roundToInt(), 1024)
+            }
+            return ColorSpaceTransform(elems)
+        }
+        if (isValidCcm(ccm1)) return ccm1!!
+
+        return ColorSpaceTransform(
+            intArrayOf(
+                1, 1,  0, 1,  0, 1,
+                0, 1,  1, 1,  0, 1,
+                0, 1,  0, 1,  1, 1
+            )
+        )
+    }
+
+    private fun computeManualWbGains(kelvin: Int, tint: Int): RggbChannelVector {
+        val t = kelvin.coerceIn(2200, 9500).toFloat()
+        val dm = (1_000_000f / 5500f) - (1_000_000f / t)
+        val tintNorm = (tint.coerceIn(-150, 150)).toFloat() / 150f
+        var r = (1.82f * kotlin.math.exp((dm * 0.0031f).toDouble()).toFloat()) * (1.0f + 0.14f * tintNorm)
+        var b = (1.64f * kotlin.math.exp((-dm * 0.0033f).toDouble()).toFloat()) * (1.0f + 0.14f * tintNorm)
+        var g = (1.0f - 0.10f * tintNorm).coerceAtLeast(0.75f)
+        val minCh = minOf(r, g, b).coerceAtLeast(0.25f)
+        r = (r / minCh).coerceIn(1.0f, 3.8f)
+        g = (g / minCh).coerceIn(1.0f, 2.5f)
+        b = (b / minCh).coerceIn(1.0f, 3.8f)
+        return RggbChannelVector(r, g, g, b)
+    }
+
+    private fun estimateKelvinFromGains(gains: RggbChannelVector?): Int {
+        if (gains == null || gains.red <= 0.05f || gains.blue <= 0.05f) return 5500
+        val ratio = (gains.red / gains.blue).coerceIn(0.25f, 4.5f)
+        val neutralRatio = 1.82f / 1.64f
+        val dm = (kotlin.math.ln((ratio / neutralRatio).toDouble()).toFloat()) / 0.0064f
+        val m = (1_000_000f / 5500f) - dm
+        if (m <= 90f) return 9500
+        return (1_000_000f / m).roundToInt().coerceIn(2200, 9500)
+    }
+
+    private fun applySavedManualControlsToBuilder(
+        req: CaptureRequest.Builder,
+        chars: CameraCharacteristics,
+        smoothWbSlew: Boolean = false
+    ): Boolean {
+        var needsWbSlewMore = false
         val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
         val hasManualSensor = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+        applyAntibanding50Hz(req, chars)
 
         if (savedManualExposure && hasManualSensor) {
             req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
@@ -1314,25 +1486,52 @@ class Camera2Streamer(private val context: Context) {
             req.set(CaptureRequest.SENSOR_FRAME_DURATION, (1_000_000_000L / savedFps.coerceIn(15, 60).toLong()))
         } else {
             req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-            if (abs(savedExposureEv) > 0.01f) {
-                val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
-                val step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.333f
-                if (range != null && step > 0f) {
-                    req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, (savedExposureEv / step).roundToInt().coerceIn(range.lower, range.upper))
-                }
+            val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            val step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.333f
+            if (range != null && step > 0f) {
+                val idx = if (abs(savedExposureEv) > 0.005f) {
+                    (savedExposureEv / step).roundToInt().coerceIn(range.lower, range.upper)
+                } else 0
+                req.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, idx)
+            }
+            if (chars.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true) {
+                req.set(CaptureRequest.CONTROL_AE_LOCK, savedAeLocked)
             }
         }
 
         if (savedManualWb) {
-            val temp = savedWbKelvin.coerceIn(2500, 10000).toFloat()
-            val norm = (temp - 5600f) / 4400f
-            val rGain = (1.8f + norm * 0.9f).coerceIn(1.0f, 3.0f)
-            val bGain = (1.8f - norm * 0.9f).coerceIn(1.0f, 3.0f)
+            val targetGains = computeManualWbGains(savedWbKelvin, savedWbTint)
+            val prevGains = slewedWbGains ?: lastConvergedAwbGains
+            val appliedGains = if (smoothWbSlew && prevGains != null) {
+                val dr = targetGains.red - prevGains.red
+                val dg = targetGains.greenEven - prevGains.greenEven
+                val db = targetGains.blue - prevGains.blue
+                if (maxOf(abs(dr), abs(dg), abs(db)) > 0.06f) {
+                    needsWbSlewMore = true
+                    RggbChannelVector(
+                        (prevGains.red + dr * 0.45f).coerceIn(1.0f, 3.8f),
+                        (prevGains.greenEven + dg * 0.45f).coerceIn(1.0f, 2.5f),
+                        (prevGains.greenOdd + dg * 0.45f).coerceIn(1.0f, 2.5f),
+                        (prevGains.blue + db * 0.45f).coerceIn(1.0f, 3.8f)
+                    )
+                } else {
+                    targetGains
+                }
+            } else {
+                targetGains
+            }
+            slewedWbGains = appliedGains
+            req.set(CaptureRequest.CONTROL_AWB_LOCK, false)
             req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
             req.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-            req.set(CaptureRequest.COLOR_CORRECTION_GAINS, RggbChannelVector(rGain, 1.0f, 1.0f, bGain))
+            req.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, resolveValidColorTransform(chars, savedWbKelvin))
+            req.set(CaptureRequest.COLOR_CORRECTION_GAINS, appliedGains)
         } else {
+            slewedWbGains = null
             req.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            if (chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) {
+                req.set(CaptureRequest.CONTROL_AWB_LOCK, savedAwbLocked)
+            }
         }
 
         val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
@@ -1342,6 +1541,143 @@ class Camera2Streamer(private val context: Context) {
         } else {
             req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         }
+        return needsWbSlewMore
+    }
+
+    /**
+     * Applies Studio Auto Camera Match physical exposure & white balance commands over LVSP V2,
+     * preserving 50 Hz studio LED anti-banding and sensor COLOR_CORRECTION_TRANSFORM.
+     */
+    fun applyRemoteStudioColorControl(
+        matchRole: Int,
+        aeLock: Int,
+        wbMode: Int,
+        flags: Int,
+        evX100: Int,
+        wbKelvin: Int,
+        wbTint: Int,
+        ctrlSeq: Long
+    ) {
+        if (matchRole in 0..2) {
+            studioMatchRoleVolatile = matchRole
+        }
+        if ((flags and 0x01) != 0) {
+            savedManualExposure = false
+            savedExposureEv = 0f
+            savedAeLocked = false
+            savedManualWb = false
+            savedAwbLocked = false
+            savedWbKelvin = 5600
+            savedWbTint = 0
+            if (matchRole !in 1..2) studioMatchRoleVolatile = 0
+        } else {
+            if (evX100 in -600..600) {
+                savedManualExposure = false
+                savedExposureEv = evX100 / 100f
+            }
+            if (aeLock == 0 || aeLock == 1) {
+                savedAeLocked = (aeLock == 1)
+            }
+            when (wbMode) {
+                0 -> { // Auto AWB
+                    savedManualWb = false
+                    savedAwbLocked = false
+                }
+                1 -> { // AWB Lock
+                    savedManualWb = false
+                    savedAwbLocked = true
+                }
+                2 -> { // Manual Kelvin + Tint
+                    savedManualWb = true
+                    savedAwbLocked = false
+                    if (wbKelvin in 2200..9500) savedWbKelvin = wbKelvin
+                    if (wbTint in -150..150) savedWbTint = wbTint
+                }
+            }
+        }
+        pendingStudioCtrlSeq = ctrlSeq
+        dirtyStudioColor = true
+        scheduleCoalescedRepeatingFlush()
+    }
+
+    private fun reportPhysColorTelemetryFromResult(result: TotalCaptureResult) {
+        val chars = synchronized(cameraLock) { activeChars } ?: return
+        val awbMode = result.get(CaptureResult.CONTROL_AWB_MODE) ?: CameraMetadata.CONTROL_AWB_MODE_AUTO
+        val resGains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+        val resCcm = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+        if (awbMode == CameraMetadata.CONTROL_AWB_MODE_AUTO) {
+            if (isValidCcm(resCcm)) lastConvergedAwbTransform = resCcm
+            if (resGains != null) lastConvergedAwbGains = resGains
+        } else if (lastConvergedAwbTransform == null && isValidCcm(resCcm)) {
+            lastConvergedAwbTransform = resCcm
+        }
+
+        val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        val evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.333f
+        val minEvX100 = if (evRange != null && evStep > 0f) (evRange.lower * evStep * 100f).roundToInt() else 0
+        val maxEvX100 = if (evRange != null && evStep > 0f) (evRange.upper * evStep * 100f).roundToInt() else 0
+        val appliedEvIdx = result.get(CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION) ?: 0
+        val appliedEvX100 = if (evRange != null && evStep > 0f) (appliedEvIdx * evStep * 100f).roundToInt() else 0
+
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+        val hasManualPost = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING)
+        var physCaps = 0x80 // LV_CAM_PHYS_CAP_REPORTED
+        if (evRange != null && evRange.upper > evRange.lower) physCaps = physCaps or 0x01 // EV
+        if (chars.get(CameraCharacteristics.CONTROL_AE_LOCK_AVAILABLE) == true) physCaps = physCaps or 0x02 // AE_LOCK
+        if (hasManualPost && !(sessionIsHighSpeedVolatile && hsManualWbUnsupported)) physCaps = physCaps or 0x04 // WB_KELVIN
+        if (chars.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE) == true) physCaps = physCaps or 0x08 // WB_LOCK
+
+        var limitFlags = 0
+        if (evRange != null && evRange.upper > evRange.lower &&
+            (appliedEvIdx <= evRange.lower || appliedEvIdx >= evRange.upper) && abs(savedExposureEv) > 0.25f) {
+            limitFlags = limitFlags or 0x01
+        }
+        val aeLocked = (result.get(CaptureResult.CONTROL_AE_LOCK) == true)
+        val awbLocked = (result.get(CaptureResult.CONTROL_AWB_LOCK) == true) || (awbMode == CameraMetadata.CONTROL_AWB_MODE_OFF)
+        if (aeLocked) limitFlags = limitFlags or 0x04
+        if (awbLocked) limitFlags = limitFlags or 0x08
+
+        val appliedWbK = if (awbMode == CameraMetadata.CONTROL_AWB_MODE_OFF && savedManualWb) {
+            savedWbKelvin
+        } else {
+            estimateKelvinFromGains(resGains ?: lastConvergedAwbGains)
+        }
+        val appliedTint = if (awbMode == CameraMetadata.CONTROL_AWB_MODE_OFF && savedManualWb) savedWbTint else 0
+        if (savedManualWb && (savedWbKelvin <= 2250 || savedWbKelvin >= 9450)) {
+            limitFlags = limitFlags or 0x02
+        }
+        val abMode = result.get(CaptureResult.CONTROL_AE_ANTIBANDING_MODE)
+        val is50Hz = (abMode == CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_50HZ || abMode == CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+        val role = studioMatchRoleVolatile
+        val seq = confirmedStudioCtrlSeq
+
+        val nowMs = SystemClock.elapsedRealtime()
+        val changed = (appliedEvX100 != lastReportedEvX100) ||
+            (abs(appliedWbK - lastReportedWbK) >= 60) ||
+            (role != lastReportedRole) ||
+            (seq != lastReportedSeq)
+        if (!changed && (nowMs - lastReportedPhysMs) < 450L) return
+
+        lastReportedPhysMs = nowMs
+        lastReportedEvX100 = appliedEvX100
+        lastReportedWbK = appliedWbK
+        lastReportedRole = role
+        lastReportedSeq = seq
+        try {
+            LanVidNative.nativeUllcReportPhysColorState(
+                physCaps = physCaps,
+                limitFlags = limitFlags,
+                appliedEvX100 = appliedEvX100,
+                appliedWbKelvin = appliedWbK,
+                appliedWbTint = appliedTint,
+                minEvX100 = minEvX100,
+                maxEvX100 = maxEvX100,
+                matchRole = role,
+                antibanding50Hz = is50Hz,
+                appliedCtrlSeq = seq,
+                broadcastNow = changed
+            )
+        } catch (_: Throwable) {}
     }
 
     /**
@@ -1408,6 +1744,7 @@ class Camera2Streamer(private val context: Context) {
                     if (it.isNotBlank()) labActivePhysicalId = it
                 }
             }
+            reportPhysColorTelemetryFromResult(result)
 
             if (!labCaptureActive && !ullcLiveTxActive) {
                 result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { lastConvergedFocusDist = it }

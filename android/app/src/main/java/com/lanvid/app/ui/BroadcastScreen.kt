@@ -1155,12 +1155,13 @@ fun BroadcastScreen(
         val syncJob = scope.launch(Dispatchers.IO) {
             var lastHandledRev = -1L
             var lastHandledCamCtrlRev = LanVidNative.ullcLiveState().camCtrlRev
+            var lastHandledColorCtrlRev = LanVidNative.ullcLiveState().colorCtrlRev
             var prevRunning = false
             var lastUiPublishMs = 0L
             while (isActive) {
                 val st = LanVidNative.ullcLiveState()
                 val curUiSt = ullcLiveState
-                val ctrlChanged = (st.camCtrlRev != lastHandledCamCtrlRev)
+                val ctrlChanged = (st.camCtrlRev != lastHandledCamCtrlRev) || (st.colorCtrlRev != lastHandledColorCtrlRev)
                 val startOrRevEdge = st.running && (!prevRunning || st.sessionRev != lastHandledRev)
                 val stopEdge = !st.running && prevRunning
                 val structuralChanged =
@@ -1298,6 +1299,57 @@ fun BroadcastScreen(
                                     }
                                 }
                                 if (toastMsg != null) postTouchToast(toastMsg)
+                            }
+                        }
+
+                        if (st.colorCtrlRev != lastHandledColorCtrlRev) {
+                            lastHandledColorCtrlRev = st.colorCtrlRev
+                            val resetAuto = (st.remColorFlags and 0x01) != 0
+                            val role = if (resetAuto && st.remMatchRole !in 1..2) 0 else st.remMatchRole.coerceIn(0, 2)
+                            cameraStreamer.applyRemoteStudioColorControl(
+                                matchRole = role,
+                                aeLock = st.remColorAeLock,
+                                wbMode = st.remColorWbMode,
+                                flags = st.remColorFlags,
+                                evX100 = st.remColorEvX100,
+                                wbKelvin = st.remColorWbKelvin,
+                                wbTint = st.remColorWbTint,
+                                ctrlSeq = st.remColorCtrlSeq
+                            )
+                            var nextEv = proState.exposureEv
+                            var nextWbK = proState.wbKelvin
+                            var nextWbTint = proState.wbTint
+                            var nextWbLock = proState.wbLocked
+                            if (resetAuto) {
+                                nextEv = 0f
+                                nextWbK = 5600
+                                nextWbTint = 0
+                                nextWbLock = false
+                            } else {
+                                if (st.remColorEvX100 in -400..400) nextEv = st.remColorEvX100 / 100f
+                                if (st.remColorWbMode == 0) {
+                                    nextWbLock = false
+                                } else if (st.remColorWbMode == 1) {
+                                    nextWbLock = true
+                                } else if (st.remColorWbMode == 2) {
+                                    nextWbLock = true
+                                    if (st.remColorWbKelvin in 2200..9500) nextWbK = st.remColorWbKelvin
+                                    if (st.remColorWbTint in -150..150) nextWbTint = st.remColorWbTint
+                                }
+                            }
+                            val prevRole = proState.studioMatchRole
+                            proState = proState.copy(
+                                studioMatchRole = role,
+                                exposureEv = nextEv,
+                                wbKelvin = nextWbK,
+                                wbTint = nextWbTint,
+                                wbLocked = nextWbLock
+                            )
+                            if (role != prevRole) {
+                                when (role) {
+                                    1 -> postTouchToast("★ Призначено еталоном кольору")
+                                    2 -> postTouchToast("🎨 Автозведення кольору активне")
+                                }
                             }
                         }
 

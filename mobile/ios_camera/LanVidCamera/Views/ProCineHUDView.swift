@@ -333,6 +333,11 @@ struct ProCineHUDView: View {
                 if engine.directorSpeaking && isLandscape {
                     StudioBadge(text: tr("Режисер", "Director"), tone: .accent)
                 }
+                if engine.studioMatchRole == 1 {
+                    StudioBadge(text: tr("★ Еталон", "★ Master"), tone: .amber)
+                } else if engine.studioMatchRole == 2 {
+                    StudioBadge(text: tr("🎨 Авто", "🎨 Match"), tone: .accent)
+                }
 
                 Spacer(minLength: 2)
 
