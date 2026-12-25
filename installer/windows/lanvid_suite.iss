@@ -8,7 +8,7 @@
 ;   LanVid-Suite-v3.1.0-Windows-x64-Setup.exe /VERYSILENT /COMPONENTS="monitor,intercom,obs,crosslink,crosslink_asio,sysconfig"
 
 #ifndef AppVersion
-  #define AppVersion "3.4.0"
+  #define AppVersion "3.5.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\build-suite-windows\stage"
@@ -52,7 +52,7 @@ Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 [Types]
 Name: "auto";   Description: "Automatic Full Studio Install — All LanVid + CrossLink ULAC-256 + BroadcastDAW Components (Автоматично: усе разом)"
 Name: "video";  Description: "LanVid Video Studio — Monitor + Sender + Intercom + OBS Plugin + Auto-Config"
-Name: "audio";  Description: "CrossLink & BroadcastDAW Audio Studio — CrossLink Studio v1.2 + BroadcastDAW v4.4 + 256ch ASIO + Auto-Config"
+Name: "audio";  Description: "CrossLink & BroadcastDAW Audio Studio — CrossLink Studio v1.3 (LAN Fabric + Auth) + BroadcastDAW v4.4 + 256ch ASIO + Auto-Config"
 Name: "custom"; Description: "Manual Component Selection (Ручний вибір компонентів)"; Flags: iscustom
 
 [Components]
