@@ -113,7 +113,8 @@ if ($InstallDir) {
     @{ Name = "LanVid Monitor";       Path = "$InstallDir\Monitor\LanVidMonitor.exe" },
     @{ Name = "LanVid Sender";        Path = "$InstallDir\Sender\LanVidSender.exe" },
     @{ Name = "LanVid Intercom";      Path = "$InstallDir\Intercom\LanVidIntercom.exe" },
-    @{ Name = "CrossLink Controller"; Path = "$InstallDir\CrossLink\CrossLinkController.exe" },
+    @{ Name = "CrossLink Studio"; Path = "$InstallDir\CrossLink\CrossLinkStudio.exe" },
+    @{ Name = "BroadcastDAW";     Path = "$InstallDir\BroadcastDAW\BroadcastDAW.exe" },
     @{ Name = "OBS Control Center";   Path = "$InstallDir\OBS-LanVid\lanvid_obs_ui_preview.exe" }
   )
   foreach ($item in $appChecks) {
@@ -177,25 +178,25 @@ if ($vcamReg -and (-not $vcamDll -or (Test-Path $vcamDll))) {
   }
 }
 
-# CrossLink Virtual ASIO 64ch driver
-$asioDll = if ($InstallDir) { "$InstallDir\CrossLink\CrossLinkASIO.dll" } else { "" }
-$asioReg = Get-ItemProperty -Path "HKLM:\SOFTWARE\ASIO\CrossLink Virtual ASIO" -ErrorAction SilentlyContinue
+# CrossLink ASIO (ULAC-256) 256x256 driver
+$asioDll = if ($InstallDir) { "$InstallDir\CrossLink\CrossLinkAsioV2.dll" } else { "" }
+$asioReg = Get-ItemProperty -Path "HKLM:\SOFTWARE\ASIO\CrossLink ASIO (ULAC-256)" -ErrorAction SilentlyContinue
 if ($asioReg) {
-  Write-Ok "CrossLink Virtual ASIO (64 In / 64 Out) зареєстровано в ОС і готово для всіх DAW"
+  Write-Ok "CrossLink ASIO (ULAC-256) (256 In / 256 Out + 64ch Legacy Proxy) зареєстровано в ОС і готово для всіх DAW"
 } elseif ($asioDll -and (Test-Path $asioDll)) {
   if ($Fix -and $IsAdmin) {
     & "$env:SystemRoot\System32\regsvr32.exe" /s $asioDll
     Start-Sleep -Milliseconds 500
-    if (Test-Path "HKLM:\SOFTWARE\ASIO\CrossLink Virtual ASIO") {
-      Write-Ok "CrossLink Virtual ASIO успішно зареєстровано"
+    if (Test-Path "HKLM:\SOFTWARE\ASIO\CrossLink ASIO (ULAC-256)") {
+      Write-Ok "CrossLink ASIO (ULAC-256) успішно зареєстровано"
     } else {
       Write-Fail "Не вдалося зареєструвати $asioDll через regsvr32"
     }
   } else {
-    Write-Warn "CrossLinkASIO.dll знайдено, але не зареєстровано в реєстрі ASIO (запустіть від адміністратора: lanvid-doctor -Fix)"
+    Write-Warn "CrossLinkAsioV2.dll знайдено, але не зареєстровано в реєстрі ASIO (запустіть від адміністратора: lanvid-doctor -Fix)"
   }
 } else {
-  Write-Info "CrossLink Virtual ASIO драйвер не встановлено"
+  Write-Info "CrossLink ASIO (ULAC-256) драйвер не встановлено"
 }
 
 # ------------------------------------------------------------------------------

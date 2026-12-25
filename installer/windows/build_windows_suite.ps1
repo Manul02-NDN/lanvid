@@ -15,8 +15,10 @@ param(
   [string]$IntercomDir = "",
   [string]$ObsDir = "",
   [string]$CrossLinkDir = "",
+  [string]$BroadcastDawDir = "",
   [string]$UllcDir = "",
   [string]$AndroidApk = "",
+  [string]$PrebuiltAppsDir = "",
   [string]$OutDir = "",
   [string]$Version = "",
   [switch]$SkipObsPluginDll
@@ -33,9 +35,10 @@ if (-not $OutDir)       { $OutDir = Join-Path $Root "dist\suite" }
 if (-not $MonitorDir)   { $MonitorDir = Join-Path (Split-Path -Parent $Root) "LanVid-Monitor" }
 if (-not $SenderDir)    { $SenderDir = Join-Path (Split-Path -Parent $Root) "LanVid-Sender" }
 if (-not $IntercomDir)  { $IntercomDir = Join-Path (Split-Path -Parent $Root) "LanVid-Intercom" }
-if (-not $ObsDir)       { $ObsDir = Join-Path (Split-Path -Parent $Root) "obs-lanvid" }
-if (-not $CrossLinkDir) { $CrossLinkDir = Join-Path (Split-Path -Parent $Root) "CrossLink" }
-if (-not $UllcDir)      { $UllcDir = Join-Path (Split-Path -Parent $Root) "ullc-codec" }
+if (-not $ObsDir)          { $ObsDir = Join-Path (Split-Path -Parent $Root) "obs-lanvid" }
+if (-not $CrossLinkDir)    { $CrossLinkDir = Join-Path (Split-Path -Parent $Root) "CrossLink" }
+if (-not $BroadcastDawDir) { $BroadcastDawDir = Join-Path (Split-Path -Parent $Root) "BroadcastDAW" }
+if (-not $UllcDir)         { $UllcDir = Join-Path (Split-Path -Parent $Root) "ullc-codec" }
 
 foreach ($d in @($MonitorDir, $IntercomDir, $ObsDir, $CrossLinkDir)) {
   if (-not (Test-Path $d)) { throw "Required repository directory not found: $d" }
@@ -50,7 +53,7 @@ New-Item -ItemType Directory -Force -Path `
   "$Stage\Monitor", "$Stage\Sender", "$Stage\Intercom", `
   "$Stage\OBS", "$Stage\OBS\platforms", "$Stage\OBS\styles", `
   "$Stage\OBSPlugin\bin\64bit", "$Stage\OBSPlugin\data", `
-  "$Stage\CrossLink", `
+  "$Stage\CrossLink", "$Stage\BroadcastDAW", `
   "$Stage\SDK\LanVidSDK", "$Stage\SDK\CrossLinkSDK", `
   "$Stage\Mobile", "$Stage\Bin", "$Stage\Redist" | Out-Null
 
@@ -84,6 +87,36 @@ function New-ImportLibFromDll([string]$DllPath, [string]$LibPath, [string]$DefPa
   Write-Host "[OK] Generated $LibPath ($($exports.Count) symbols)"
 }
 
+$HasSenderStage = $false
+$HasBroadcastDawStage = $false
+
+if ($PrebuiltAppsDir -and (Test-Path $PrebuiltAppsDir)) {
+  Write-Host "=== [Fast Stage] Staging Certified Release Binaries from $PrebuiltAppsDir ==="
+  Copy-Item -Recurse -Force "$PrebuiltAppsDir\Monitor\*" "$Stage\Monitor\"
+  if (Test-Path "$PrebuiltAppsDir\Sender\LanVidSender.exe") {
+    Copy-Item -Recurse -Force "$PrebuiltAppsDir\Sender\*" "$Stage\Sender\"
+    $HasSenderStage = $true
+  }
+  Copy-Item -Recurse -Force "$PrebuiltAppsDir\Intercom\*" "$Stage\Intercom\"
+  foreach ($f in @("CrossLinkStudio.exe","crosslink_node.exe","CrossLinkAsioV2.dll")) {
+    Copy-Item -Force "$PrebuiltAppsDir\CrossLink\$f" "$Stage\CrossLink\$f"
+  }
+  if (Test-Path "$CrossLinkDir\README.md") { Copy-Item "$CrossLinkDir\README.md" "$Stage\CrossLink\" }
+  if (Test-Path "$PrebuiltAppsDir\BroadcastDAW\BroadcastDAW.exe") {
+    Copy-Item -Recurse -Force "$PrebuiltAppsDir\BroadcastDAW\*" "$Stage\BroadcastDAW\"
+    $HasBroadcastDawStage = $true
+  }
+  Copy-Item -Recurse -Force "$PrebuiltAppsDir\OBS-LanVid\*" "$Stage\OBS\" -Exclude "obs-lanvid.dll"
+  if (Test-Path "$PrebuiltAppsDir\OBS-LanVid\obs-lanvid.dll") {
+    Copy-Item -Force "$PrebuiltAppsDir\OBS-LanVid\obs-lanvid.dll" "$Stage\OBSPlugin\bin\64bit\obs-lanvid.dll"
+    Copy-Item -Force "$PrebuiltAppsDir\OBS-LanVid\lanvid_core.dll" "$Stage\OBSPlugin\bin\64bit\lanvid_core.dll"
+    if (Test-Path "$ObsDir\data") { Copy-Item -Recurse -Force "$ObsDir\data\*" "$Stage\OBSPlugin\data\" }
+  }
+  if (Test-Path "$Root\sdk\python\lanvid_sdk.py") { Copy-Item "$Root\sdk\python\lanvid_sdk.py" "$Stage\SDK\LanVidSDK\" }
+  if (Test-Path "$Root\sdk\cpp\lanvid.hpp")       { Copy-Item "$Root\sdk\cpp\lanvid.hpp" "$Stage\SDK\LanVidSDK\" }
+  if (Test-Path "$Root\sdk\README.md")            { Copy-Item "$Root\sdk\README.md" "$Stage\SDK\LanVidSDK\" }
+  if (Test-Path "$CrossLinkDir\include")          { Copy-Item -Recurse -Force "$CrossLinkDir\include" "$Stage\SDK\CrossLinkSDK\" }
+} else {
 # 1. Build & Install LanVid Video SDK + CrossLink Audio SDK
 Write-Host "=== [1/7] Building LanVid Video + CrossLink Audio SDKs ==="
 cmake -S $Root -B "$BuildRoot\sdk-build" -G Ninja `
@@ -323,6 +356,7 @@ if ($BuildObsDll -and (Test-Path "$BuildRoot\obs-build\obs-lanvid.dll")) {
   }
   Write-Host "[OK] Staged real Windows OBS Studio plugin: obs-lanvid.dll + lanvid_core.dll + locale data"
 }
+} # end else (-not PrebuiltAppsDir)
 
 # 6. Bundle VC++ 2015-2022 x64 Redistributable + lanvid-doctor + CLI Shims
 Write-Host "=== [6/7] Staging VC++ Redistributable, lanvid-doctor & CLI wrappers ==="
@@ -394,7 +428,8 @@ $IssArgs = @(
 $UkIsl = Join-Path (Split-Path -Parent $Iscc) "Languages\Ukrainian.isl"
 if (Test-Path $UkIsl) { $IssArgs += "/DHasUkrainian=1" }
 if (Test-Path $vcRedistDst) { $IssArgs += "/DHasVCRedist=1" }
-if ($HasSenderStage) { $IssArgs += "/DHasSender=1" }
+if ($HasSenderStage)        { $IssArgs += "/DHasSender=1" }
+if ($HasBroadcastDawStage)  { $IssArgs += "/DHasBroadcastDAW=1" }
 $IssArgs += (Join-Path $PSScriptRoot "lanvid_suite.iss")
 
 & $Iscc @IssArgs

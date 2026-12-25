@@ -21,28 +21,51 @@
 [CmdletBinding()]
 param(
     [switch]$Uninstall,
+    [switch]$CheckOnly,
     [int]$PortStart = 51220,
     [int]$PortEnd = 51235,
     [int]$Dscp = 48
 )
 $ErrorActionPreference = "Stop"
 
+$policies = @(
+    @{ Name = "LanVid Ct CS6 OBS";         App = "obs64.exe";           Dscp = $Dscp; SrcStart = $PortStart; SrcEnd = $PortEnd },
+    @{ Name = "LanVid Ct CS6 Monitor";     App = "LanVidMonitor.exe";   Dscp = $Dscp; SrcStart = $PortStart; SrcEnd = $PortEnd },
+    @{ Name = "LanVid ULLC CS6 Sender";    App = "LanVidSender.exe";    Dscp = $Dscp; SrcStart = 0;          SrcEnd = 0 },
+    @{ Name = "CrossLink Studio EF AoIP";  App = "CrossLinkStudio.exe"; Dscp = 46;    SrcStart = 0;          SrcEnd = 0 },
+    @{ Name = "CrossLink Node EF AoIP";    App = "crosslink_node.exe";  Dscp = 46;    SrcStart = 0;          SrcEnd = 0 },
+    @{ Name = "BroadcastDAW EF AoIP";      App = "BroadcastDAW.exe";    Dscp = 46;    SrcStart = 0;          SrcEnd = 0 },
+    @{ Name = "LanVid Intercom EF Audio";  App = "LanVidIntercom.exe";  Dscp = 46;    SrcStart = 0;          SrcEnd = 0 }
+)
+$fwName      = "LanVid ULLC UDP $PortStart-$PortEnd"
+$fwLvspUdp   = "LanVid LVSP Discovery UDP 5028"
+$fwLvspTcp   = "LanVid LVSP Control TCP 5029-5037"
+$fwUlacUdpIn = "ChronoOS & CrossLink ULAC-256 AoIP/MIDI2/CSPL2 UDP In"
+$fwUlacUdpOut= "ChronoOS & CrossLink ULAC-256 AoIP/MIDI2/CSPL2 UDP Out"
+$changed = 0
+
+function Say([string]$m) { Write-Host "[lanvid-qos] $m" }
+
+if ($CheckOnly) {
+    $missing = 0
+    foreach ($p in $policies) {
+        $cur = Get-NetQosPolicy -Name $p.Name -ErrorAction SilentlyContinue
+        if ($cur) { Say "OK NetQosPolicy '$($p.Name)' (DSCP $($cur.DSCPAction))" }
+        else      { Say "MISSING NetQosPolicy '$($p.Name)'"; $missing++ }
+    }
+    foreach ($rn in @($fwName, $fwLvspUdp, $fwLvspTcp, $fwUlacUdpIn, $fwUlacUdpOut)) {
+        if (Get-NetFirewallRule -DisplayName $rn -ErrorAction SilentlyContinue) { Say "OK Firewall '$rn'" }
+        else { Say "MISSING Firewall '$rn'"; $missing++ }
+    }
+    Say ("CheckOnly complete (missing={0})" -f $missing)
+    exit 0
+}
+
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Error "setup_windows_qos_firewall.ps1 must run elevated (Administrator)."
     exit 2
 }
-
-$policies = @(
-    @{ Name = "LanVid Ct CS6 OBS";     App = "obs64.exe" },
-    @{ Name = "LanVid Ct CS6 Monitor"; App = "LanVidMonitor.exe" }
-)
-$fwName     = "LanVid ULLC UDP $PortStart-$PortEnd"
-$fwLvspUdp  = "LanVid LVSP Discovery UDP 5028"
-$fwLvspTcp  = "LanVid LVSP Control TCP 5029"
-$changed = 0
-
-function Say([string]$m) { Write-Host "[lanvid-qos] $m" }
 
 if ($Uninstall) {
     foreach ($p in $policies) {
@@ -51,7 +74,7 @@ if ($Uninstall) {
             Say "removed NetQosPolicy '$($p.Name)'"
         }
     }
-    foreach ($rn in @($fwName, $fwLvspUdp, $fwLvspTcp)) {
+    foreach ($rn in @($fwName, $fwLvspUdp, $fwLvspTcp, "LanVid LVSP Control TCP 5029", $fwUlacUdpIn, $fwUlacUdpOut)) {
         if (Get-NetFirewallRule -DisplayName $rn -ErrorAction SilentlyContinue) {
             Remove-NetFirewallRule -DisplayName $rn
             Say "removed firewall rule '$rn'"
@@ -60,18 +83,34 @@ if ($Uninstall) {
     exit 0
 }
 
-# 1. DSCP 48 for C(t) from the receive pool. A policy that differs in any field is replaced as a whole.
+# 0. Remove legacy November LanVidGridDSP scheduled task if present
+$legacyTask = Get-ScheduledTask -TaskName "LanVidGridDSP" -ErrorAction SilentlyContinue
+if ($legacyTask) {
+    Stop-ScheduledTask -TaskName "LanVidGridDSP" -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName "LanVidGridDSP" -Confirm:$false -ErrorAction SilentlyContinue
+    Say "removed obsolete scheduled task 'LanVidGridDSP'"
+    $changed++
+}
+
+# 1. Policy-based QoS: DSCP 48 (CS6) for ULLC Video + DSCP 46 (EF) for ULAC-256 AoIP / CrossLink / BroadcastDAW / Intercom
 foreach ($p in $policies) {
     $cur = Get-NetQosPolicy -Name $p.Name -ErrorAction SilentlyContinue
+    $hasPorts = ($p.SrcStart -gt 0 -and $p.SrcEnd -ge $p.SrcStart)
     $ok = $cur -and ($cur.AppPathName -eq $p.App) -and ("$($cur.IPProtocol)" -eq "UDP") -and
-          ($cur.IPSrcPortStart -eq $PortStart) -and ($cur.IPSrcPortEnd -eq $PortEnd) -and
-          ($cur.DSCPAction -eq $Dscp) -and ("$($cur.NetworkProfile)" -eq "All")
+          ($cur.DSCPAction -eq $p.Dscp) -and ("$($cur.NetworkProfile)" -eq "All") -and
+          ((-not $hasPorts) -or ($cur.IPSrcPortStart -eq $p.SrcStart -and $cur.IPSrcPortEnd -eq $p.SrcEnd))
     if ($ok) { Say "NetQosPolicy '$($p.Name)' already set"; continue }
     if ($cur) { Remove-NetQosPolicy -Name $p.Name -Confirm:$false }
-    New-NetQosPolicy -Name $p.Name -AppPathNameMatchCondition $p.App -IPProtocolMatchCondition UDP `
-        -IPSrcPortStartMatchCondition $PortStart -IPSrcPortEndMatchCondition $PortEnd `
-        -DSCPAction $Dscp -NetworkProfile All | Out-Null
-    Say "NetQosPolicy '$($p.Name)': $($p.App) UDP src $PortStart-$PortEnd -> DSCP $Dscp"
+    if ($hasPorts) {
+        New-NetQosPolicy -Name $p.Name -AppPathNameMatchCondition $p.App -IPProtocolMatchCondition UDP `
+            -IPSrcPortStartMatchCondition $p.SrcStart -IPSrcPortEndMatchCondition $p.SrcEnd `
+            -DSCPAction $p.Dscp -NetworkProfile All | Out-Null
+        Say "NetQosPolicy '$($p.Name)': $($p.App) UDP src $($p.SrcStart)-$($p.SrcEnd) -> DSCP $($p.Dscp)"
+    } else {
+        New-NetQosPolicy -Name $p.Name -AppPathNameMatchCondition $p.App -IPProtocolMatchCondition UDP `
+            -DSCPAction $p.Dscp -NetworkProfile All | Out-Null
+        Say "NetQosPolicy '$($p.Name)': $($p.App) UDP -> DSCP $($p.Dscp)"
+    }
     $changed++
 }
 
@@ -105,8 +144,10 @@ if ($ruleOk) {
 }
 
 $lvspRules = @(
-    @{ Name = $fwLvspUdp; Dir = "Inbound";  Proto = "UDP"; Local = "5028"; Remote = "Any";  Desc = "LanVid LVSP camera discovery probe UDP 5028" },
-    @{ Name = $fwLvspTcp; Dir = "Outbound"; Proto = "TCP"; Local = "Any";  Remote = "5029"; Desc = "LanVid LVSP camera control & remote settings TCP 5029" }
+    @{ Name = $fwLvspUdp;    Dir = "Inbound";  Proto = "UDP"; Local = @("5028");                           Remote = "Any";                            Desc = "LanVid LVSP camera discovery probe UDP 5028" },
+    @{ Name = $fwLvspTcp;    Dir = "Outbound"; Proto = "TCP"; Local = "Any";                               Remote = @("5029-5037");                    Desc = "LanVid LVSP camera control & remote settings TCP 5029-5037" },
+    @{ Name = $fwUlacUdpIn;  Dir = "Inbound";  Proto = "UDP"; Local = @("50209-50218","50300","50305");    Remote = "Any";                            Desc = "ChronoOS & CrossLink ULAC-256 AoIP, CSPL2, CIEM2, LAN MIDI2, CLNK v2 Discovery" },
+    @{ Name = $fwUlacUdpOut; Dir = "Outbound"; Proto = "UDP"; Local = "Any";                               Remote = @("50209-50218","50300","50305"); Desc = "ChronoOS & CrossLink ULAC-256 AoIP, CSPL2, CIEM2, LAN MIDI2, CLNK v2 Outbound" }
 )
 foreach ($lr in $lvspRules) {
     $r = Get-NetFirewallRule -DisplayName $lr.Name -ErrorAction SilentlyContinue
