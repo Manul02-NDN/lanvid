@@ -101,9 +101,6 @@ cmake --build "$STAGE/sdk-build" \
 cmake --install "$STAGE/sdk-build" --prefix "$STAGE/sdk-install"
 SDK_INSTALL="$STAGE/sdk-install"
 
-install_name_tool -id "/usr/local/lib/liblanvid_core.dylib" "$SDK_INSTALL/lib/liblanvid_core.dylib" || true
-codesign --force --sign - "$SDK_INSTALL/lib/liblanvid_core.dylib"
-
 # --- [2/7] Build & Test LanVid Monitor ---
 echo "=== [2/7] Building & Testing LanVid Monitor ==="
 cmake -S "$MONITOR_DIR" -B "$STAGE/monitor-build" -G "$GEN" \
@@ -310,6 +307,7 @@ bundle_macos_app \
   "<key>NSMicrophoneUsageDescription</key><string>LanVid Intercom requires microphone access for full-duplex studio intercom.</string><key>NSBonjourServices</key><array><string>_lanvid._udp</string></array>"
 
 cp "$SDK_INSTALL/lib/liblanvid_core.dylib" "$ROOT_CORE/usr/local/lib/liblanvid_core.dylib"
+install_name_tool -id "/usr/local/lib/liblanvid_core.dylib" "$ROOT_CORE/usr/local/lib/liblanvid_core.dylib" || true
 codesign --force --sign - "$ROOT_CORE/usr/local/lib/liblanvid_core.dylib"
 cp "$COMMON_DIR/lanvid-doctor.sh" "$ROOT_CORE/usr/local/bin/lanvid-doctor"
 chmod 0755 "$ROOT_CORE/usr/local/bin/lanvid-doctor"
