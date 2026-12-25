@@ -8,7 +8,7 @@
 ;   LanVid-Suite-v3.1.0-Windows-x64-Setup.exe /VERYSILENT /COMPONENTS="monitor,intercom,obs,crosslink,crosslink_asio,sysconfig"
 
 #ifndef AppVersion
-  #define AppVersion "3.6.0"
+  #define AppVersion "3.7.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\build-suite-windows\stage"
