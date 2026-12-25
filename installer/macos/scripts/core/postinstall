@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# LanVid Studio Core v3.4.0 — macOS postinstall (Monitor, Intercom, Core Lib, Firewall, Sysctl, Legacy Cleanup)
+set -euo pipefail
+
+# 1. Legacy migration: unload & remove obsolete com.lanvid.dspserver LaunchDaemon
+LEGACY_PLIST="/Library/LaunchDaemons/com.lanvid.dspserver.plist"
+if [ -f "$LEGACY_PLIST" ]; then
+  launchctl bootout system "$LEGACY_PLIST" >/dev/null 2>&1 || launchctl unload -w "$LEGACY_PLIST" >/dev/null 2>&1 || true
+  rm -f "$LEGACY_PLIST"
+fi
+rm -f /usr/local/bin/lanvid_dsp_server /usr/local/bin/lanvid-dsp-server 2>/dev/null || true
+
+# 2. Ensure /usr/local/bin is in system PATH and link CLI tools
+mkdir -p /etc/paths.d /usr/local/bin
+printf '/usr/local/bin\n' > /etc/paths.d/lanvid-suite
+chmod 0644 /etc/paths.d/lanvid-suite
+
+if [ -x "/Applications/LanVid Monitor.app/Contents/MacOS/lanvid_monitor_cli" ]; then
+  ln -sfn "/Applications/LanVid Monitor.app/Contents/MacOS/lanvid_monitor_cli" /usr/local/bin/lanvid-monitor-cli
+fi
+if [ -x "/Applications/LanVid Intercom.app/Contents/MacOS/lanvid_intercom_cli" ]; then
+  ln -sfn "/Applications/LanVid Intercom.app/Contents/MacOS/lanvid_intercom_cli" /usr/local/bin/lanvid-intercom-cli
+fi
+
+# 3. Tune macOS kernel UDP socket buffers (16 MB) & persist via LaunchDaemon
+sysctl -w kern.ipc.maxsockbuf=16777216 >/dev/null 2>&1 || sysctl -w kern.ipc.maxsockbuf=8388608 >/dev/null 2>&1 || true
+sysctl -w net.inet.udp.recvspace=4194304 >/dev/null 2>&1 || sysctl -w net.inet.udp.recvspace=2097152 >/dev/null 2>&1 || true
+
+PLIST="/Library/LaunchDaemons/com.lanvid.sysctl.plist"
+cat > "$PLIST" <<'PEOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.lanvid.sysctl</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>/usr/sbin/sysctl -w kern.ipc.maxsockbuf=16777216 || /usr/sbin/sysctl -w kern.ipc.maxsockbuf=8388608; /usr/sbin/sysctl -w net.inet.udp.recvspace=4194304 || /usr/sbin/sysctl -w net.inet.udp.recvspace=2097152</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+PEOF
+chown root:wheel "$PLIST"
+chmod 0644 "$PLIST"
+launchctl bootout system "$PLIST" >/dev/null 2>&1 || true
+launchctl bootstrap system "$PLIST" >/dev/null 2>&1 || launchctl load -w "$PLIST" >/dev/null 2>&1 || true
+
+# 4. Allow apps & libraries through macOS Application Firewall (socketfilterfw)
+FW="/usr/libexec/ApplicationFirewall/socketfilterfw"
+if [ -x "$FW" ]; then
+  for target in \
+    "/Applications/LanVid Monitor.app" \
+    "/Applications/LanVid Intercom.app" \
+    "/usr/local/bin/lanvid-monitor-cli" \
+    "/usr/local/bin/lanvid-intercom-cli" \
+    "/usr/local/lib/liblanvid_core.dylib"; do
+    if [ -e "$target" ]; then
+      "$FW" --add "$target" >/dev/null 2>&1 || true
+      "$FW" --unblockapp "$target" >/dev/null 2>&1 || true
+    fi
+  done
+fi
+
+# 5. Clear quarantine attributes
+for p in \
+  "/Applications/LanVid Monitor.app" \
+  "/Applications/LanVid Intercom.app" \
+  "/usr/local/lib/liblanvid_core.dylib" \
+  "/usr/local/bin/lanvid-doctor" \
+  "/usr/local/bin/lanvid-suite-uninstall"; do
+  [ -e "$p" ] && xattr -dr com.apple.quarantine "$p" 2>/dev/null || true
+done
+
+exit 0

@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>LanVid &amp; CrossLink Studio Suite v3.1.0</title>
+    <title>LanVid &amp; CrossLink Studio Suite v3.4.0</title>
     <organization>com.lanvid</organization>
     <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false" />
-    <!-- customize="allow": Standard Install = Automatic (all 8 components + zero-config OS setup in 1 click);
-         Customize button = Manual component selection (individual checkboxes). -->
+    <!-- customize="allow": Standard Install installs all 5 components; Customize lets users pick individually. -->
     <options customize="allow" require-scripts="true" rootVolumeOnly="true" hostArchitectures="arm64" />
 
     <volume-check>
@@ -17,86 +16,56 @@
     <conclusion file="conclusion.html" mime-type="text/html" />
 
     <choices-outline>
-        <line choice="choice_monitor" />
-        <line choice="choice_intercom" />
-        <line choice="choice_obs" />
+        <line choice="choice_core" />
         <line choice="choice_crosslink" />
-        <line choice="choice_crosslink_driver" />
-        <line choice="choice_sdk" />
-        <line choice="choice_android_apk" />
-        <line choice="choice_system" />
+        <line choice="choice_broadcastdaw" />
+        <line choice="choice_haldriver" />
+        <line choice="choice_obsplugin" />
     </choices-outline>
 
-    <choice id="choice_monitor"
-            title="LanVid Monitor v3.1.0 (Відеомонітор + CLI)"
-            description="Нативний студійний відеомонітор (LanVid Monitor.app у /Applications) та консольна утиліта lanvid-monitor-cli для перегляду потоків LanVid із мінімальною затримкою."
+    <choice id="choice_core"
+            title="LanVid Studio Core v3.4.0 (Monitor, Intercom, Core Lib &amp; OS Tuning)"
+            description="LanVid Monitor.app, LanVid Intercom.app, /usr/local/lib/liblanvid_core.dylib, CLI tools, lanvid-doctor, 16 MB UDP sysctl LaunchDaemon, macOS Firewall rules and legacy dspserver cleanup."
             start_selected="true"
             enabled="true">
-        <pkg-ref id="com.lanvid.suite.monitor" />
-    </choice>
-
-    <choice id="choice_intercom"
-            title="LanVid Intercom v3.1.0 (Двосторонній інтерком + CLI)"
-            description="Повнодуплексний студійний інтерком (LanVid Intercom.app у /Applications) зі спектральним шумозаглушенням, Tally-маршрутизацією та утилітою lanvid-intercom-cli."
-            start_selected="true"
-            enabled="true">
-        <pkg-ref id="com.lanvid.suite.intercom" />
-    </choice>
-
-    <choice id="choice_obs"
-            title="OBS Studio Plugin — obs-lanvid v3.1.0"
-            description="Плагін obs-lanvid.plugin для OBS Studio (Multi-Cam Source, Control Center, Live Dock, Dedicated Output Filter та Tally/Intercom). Встановлюється у /Library/Application Support/obs-studio/plugins з автоматичним очищенням дублікатів."
-            start_selected="true"
-            enabled="true">
-        <pkg-ref id="com.lanvid.suite.obs" />
+        <pkg-ref id="com.lanvid.pkg.core" />
     </choice>
 
     <choice id="choice_crosslink"
-            title="CrossLink Controller v3.1.1 (64ch AoIP + MIDI 2.0 + Grid L2)"
-            description="Кросплатформений контролер мережевої аудіо- та MIDI-комутації (CrossLink Controller.app у /Applications): 64-канальний CLAP v1 AoIP, Personal Monitor Bus, MIDI 2.0 та Grid L2 256ch."
+            title="CrossLink Studio v1.2.0-unified (256x256 ULAC-256 AoIP + LAN MIDI2)"
+            description="CrossLink Studio.app and /usr/local/bin/crosslink_node (256x256 ULAC-256 v1.9.0, 3-slot POSIX SHM v2.1, CoreMIDI LAN MIDI2 bridge, CSPL2 HMAC Stagebox Tandem, CIEM2 monitor)."
             start_selected="true"
             enabled="true">
-        <pkg-ref id="com.lanvid.suite.crosslink" />
+        <pkg-ref id="com.lanvid.pkg.crosslink" />
     </choice>
 
-    <choice id="choice_crosslink_driver"
-            title="CrossLink Virtual 64ch Audio Driver (CoreAudio HAL для DAW)"
-            description="Універсальний (arm64+x86_64) віртуальний 64-канальний аудіодрайвер (/Library/Audio/Plug-Ins/HAL/CrossLinkAudio.driver) для Ableton, Logic Pro, Reaper, Cubase, Pro Tools. Автоматично перезапускає CoreAudio для миттєвої роботи."
+    <choice id="choice_broadcastdaw"
+            title="BroadcastDAW v4.4.0-unified (Native Cocoa Broadcast DAW + CLI)"
+            description="BroadcastDAW.app and /usr/local/bin/broadcastdaw_cli (256-ch CrossLink Direct SHM, CSPL2 Auto-Gain Compensation, ITU-R BS.1770-4 / EBU R128 Finalizer, BroadcastDAW_ChronoAV_v1 Lip-Sync)."
             start_selected="true"
             enabled="true">
-        <pkg-ref id="com.lanvid.suite.crosslink-driver" />
+        <pkg-ref id="com.lanvid.pkg.broadcastdaw" />
     </choice>
 
-    <choice id="choice_sdk"
-            title="LanVid Video SDK + CrossLink Audio SDK (C/C++20, CMake, Python, XCFrameworks)"
-            description="Універсальні SDK (/usr/local/LanVidSDK та /usr/local/CrossLinkSDK): liblanvid_core + libcrosslink_core (arm64+x86_64), CMake, pkg-config, Python lanvid_sdk + crosslink_sdk, Apple XCFrameworks, SwiftPM і утиліти перевірки."
+    <choice id="choice_haldriver"
+            title="CrossLink Virtual 256x256 Audio Driver (CoreAudio HAL)"
+            description="/Library/Audio/Plug-Ins/HAL/CrossLinkAudio.driver (256x256 virtual audio device + 2-ch System loopback for Logic Pro, REAPER, Ableton, Cubase, Pro Tools). Restarts coreaudiod automatically."
             start_selected="true"
             enabled="true">
-        <pkg-ref id="com.lanvid.suite.sdk" />
+        <pkg-ref id="com.lanvid.pkg.haldriver" />
     </choice>
 
-    <choice id="choice_android_apk"
-            title="LanVid Camera — Android APK v3.1.0 (опційно)"
-            description="Копіює підписаний LanVid-Camera-v3.1.0-android.apk у ~/Downloads/LanVid-Camera та /usr/local/share/lanvid для швидкого встановлення на Android-смартфон."
+    <choice id="choice_obsplugin"
+            title="OBS Studio Plugin — obs-lanvid v3.4.0 (256-ch Tap + ChronoAV)"
+            description="/Library/Application Support/obs-studio/plugins/obs-lanvid.plugin (Multi-Cam ULLC-HE Video Source, 256-ch CrossLink_Broadcast_Tap, BroadcastDAW_ChronoAV_v1 Auto Lip-Sync, uk-UA/en-US locales)."
             start_selected="true"
             enabled="true">
-        <pkg-ref id="com.lanvid.suite.android-apk" />
+        <pkg-ref id="com.lanvid.pkg.obsplugin" />
     </choice>
 
-    <choice id="choice_system"
-            title="Zero-Config автоналаштування ОС + lanvid-doctor"
-            description="Автоматично налаштовує UDP-буфери ядра (16 МБ + LaunchDaemon), додає правила macOS Firewall для всіх програм і OBS, знімає карантин, додає CLI до PATH та встановлює утиліту перевірки lanvid-doctor."
-            start_selected="true"
-            enabled="true">
-        <pkg-ref id="com.lanvid.suite.system" />
-    </choice>
-
-    <pkg-ref id="com.lanvid.suite.monitor" version="3.1.0" onConclusion="none">lanvid-monitor.pkg</pkg-ref>
-    <pkg-ref id="com.lanvid.suite.intercom" version="3.1.0" onConclusion="none">lanvid-intercom.pkg</pkg-ref>
-    <pkg-ref id="com.lanvid.suite.obs" version="3.1.0" onConclusion="none">obs-lanvid.pkg</pkg-ref>
-    <pkg-ref id="com.lanvid.suite.crosslink" version="3.1.0" onConclusion="none">crosslink-controller.pkg</pkg-ref>
-    <pkg-ref id="com.lanvid.suite.crosslink-driver" version="3.1.0" onConclusion="none">crosslink-driver.pkg</pkg-ref>
-    <pkg-ref id="com.lanvid.suite.sdk" version="3.1.0" onConclusion="none">lanvid-sdk.pkg</pkg-ref>
-    <pkg-ref id="com.lanvid.suite.android-apk" version="3.1.0" onConclusion="none">lanvid-android-apk.pkg</pkg-ref>
-    <pkg-ref id="com.lanvid.suite.system" version="3.1.0" onConclusion="none">lanvid-system.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.pkg.core" version="3.4.0" onConclusion="none">lanvid-core.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.pkg.crosslink" version="1.2.0" onConclusion="none">lanvid-crosslink.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.pkg.broadcastdaw" version="4.4.0" onConclusion="none">lanvid-broadcastdaw.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.pkg.haldriver" version="1.2.0" onConclusion="none">lanvid-haldriver.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.pkg.obsplugin" version="3.4.0" onConclusion="none">lanvid-obsplugin.pkg</pkg-ref>
 </installer-gui-script>

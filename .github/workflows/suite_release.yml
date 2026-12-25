@@ -1,0 +1,270 @@
+name: Build & Attach macOS + Linux Suite v3.4.0 Installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing GitHub Release tag to attach macOS + Linux installers to'
+        type: string
+        default: 'suite-v3.4.0'
+      version:
+        description: 'Suite version string'
+        type: string
+        default: '3.4.0'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: suite-release-mac-linux-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos-suite:
+    name: Build & Verify macOS Suite v3.4.0 (.pkg + .dmg)
+    runs-on: macos-15
+    env:
+      V: ${{ inputs.version || '3.4.0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/CrossLink
+          path: .suite-repos/CrossLink
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ulac256
+          path: .suite-repos/ulac256
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/BroadcastDAW
+          path: .suite-repos/BroadcastDAW
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/obs-lanvid
+          path: .suite-repos/obs-lanvid
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Monitor
+          path: .suite-repos/LanVid-Monitor
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Intercom
+          path: .suite-repos/LanVid-Intercom
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ullc-codec
+          path: .suite-repos/ullc-codec
+
+      - name: Install Homebrew tools & OBS 31.1.1 + Qt6 SDK
+        run: |
+          brew install cmake ninja sdl3
+          OBS_DIR="$PWD/.suite-repos/obs-lanvid"
+          mkdir -p "$OBS_DIR/.deps/qt6" "$OBS_DIR/.deps/obs-studio-src"
+          curl -fsSL https://github.com/obsproject/obs-deps/releases/download/2025-07-11/macos-deps-qt6-2025-07-11-universal.tar.xz | tar -xJ -C "$OBS_DIR/.deps/qt6"
+          curl -fsSL https://github.com/obsproject/obs-studio/archive/refs/tags/31.1.1.tar.gz | tar -xz --strip-components=1 -C "$OBS_DIR/.deps/obs-studio-src" obs-studio-31.1.1/libobs obs-studio-31.1.1/frontend/api
+          curl -fsSL https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-macOS-Apple.dmg -o /tmp/obs.dmg
+          hdiutil attach /tmp/obs.dmg -nobrowse -mountpoint /tmp/obs-mnt
+
+      - name: Build, Test & Package macOS Suite v3.4.0 (.pkg + .dmg)
+        run: |
+          sudo sysctl -w kern.ipc.maxsockbuf=16777216 net.inet.udp.recvspace=4194304 || true
+          chmod +x installer/macos/build_macos_suite.sh installer/common/lanvid-doctor.sh
+          ./installer/macos/build_macos_suite.sh \
+            --monitor-dir "$PWD/.suite-repos/LanVid-Monitor" \
+            --intercom-dir "$PWD/.suite-repos/LanVid-Intercom" \
+            --obs-dir "$PWD/.suite-repos/obs-lanvid" \
+            --crosslink-dir "$PWD/.suite-repos/CrossLink" \
+            --ulac-dir "$PWD/.suite-repos/ulac256" \
+            --daw-dir "$PWD/.suite-repos/BroadcastDAW" \
+            --ullc-dir "$PWD/.suite-repos/ullc-codec" \
+            --obs-app /tmp/obs-mnt/OBS.app \
+            --version "$V"
+
+      - name: Verify macOS .pkg payload structure (pkgutil)
+        run: |
+          PKG="dist/suite/LanVid-Suite-v${V}-macOS.pkg"
+          rm -rf /tmp/pkg-verify
+          pkgutil --expand "$PKG" /tmp/pkg-verify
+          ls -la /tmp/pkg-verify
+          for sub in lanvid-core.pkg lanvid-crosslink.pkg lanvid-broadcastdaw.pkg lanvid-haldriver.pkg lanvid-obsplugin.pkg; do
+            echo "=== Payload: $sub ==="
+            lsbom -s "/tmp/pkg-verify/${sub}/Bom" | head -n 30
+          done
+          lsbom -s /tmp/pkg-verify/lanvid-crosslink.pkg/Bom | grep -q "CrossLink Studio.app"
+          lsbom -s /tmp/pkg-verify/lanvid-crosslink.pkg/Bom | grep -q "crosslink_node"
+          lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "BroadcastDAW.app"
+          lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "broadcastdaw_cli"
+          lsbom -s /tmp/pkg-verify/lanvid-haldriver.pkg/Bom | grep -q "CrossLinkAudio.driver"
+          lsbom -s /tmp/pkg-verify/lanvid-obsplugin.pkg/Bom | grep -q "obs-lanvid.plugin"
+          lsbom -s /tmp/pkg-verify/lanvid-core.pkg/Bom | grep -q "liblanvid_core.dylib"
+          echo "[PASS] All 5 macOS component payloads verified!"
+
+      - name: Detach OBS DMG
+        if: always()
+        run: hdiutil detach /tmp/obs-mnt -force || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suite-macos-v34
+          path: |
+            dist/suite/LanVid-Suite-v${{ inputs.version || '3.4.0' }}-macOS.pkg
+            dist/suite/LanVid-Suite-v${{ inputs.version || '3.4.0' }}-macOS.dmg
+          if-no-files-found: error
+
+  build-linux-suite:
+    name: Build & Live-Test Linux Suite v3.4.0 (.deb + .run)
+    runs-on: ubuntu-24.04
+    env:
+      V: ${{ inputs.version || '3.4.0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/CrossLink
+          path: .suite-repos/CrossLink
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ulac256
+          path: .suite-repos/ulac256
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/BroadcastDAW
+          path: .suite-repos/BroadcastDAW
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/obs-lanvid
+          path: .suite-repos/obs-lanvid
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Monitor
+          path: .suite-repos/LanVid-Monitor
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Intercom
+          path: .suite-repos/LanVid-Intercom
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ullc-codec
+          path: .suite-repos/ullc-codec
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config patchelf libcap2-bin \
+            qt6-base-dev libobs-dev libavcodec-dev libavutil-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev \
+            libgl1-mesa-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev \
+            libdbus-1-dev libudev-dev libvulkan-dev
+
+      - name: Build, Test & Package Linux Suite v3.4.0 (.deb + .run)
+        run: |
+          sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 || true
+          chmod +x installer/linux/build_linux_packages.sh installer/linux/install_lanvid.sh installer/common/lanvid-doctor.sh
+          ./installer/linux/build_linux_packages.sh \
+            --monitor-dir "$PWD/.suite-repos/LanVid-Monitor" \
+            --intercom-dir "$PWD/.suite-repos/LanVid-Intercom" \
+            --obs-dir "$PWD/.suite-repos/obs-lanvid" \
+            --crosslink-dir "$PWD/.suite-repos/CrossLink" \
+            --ulac-dir "$PWD/.suite-repos/ulac256" \
+            --daw-dir "$PWD/.suite-repos/BroadcastDAW" \
+            --ullc-dir "$PWD/.suite-repos/ullc-codec" \
+            --version "$V"
+
+      - name: Live Install / Verify / Uninstall Test (.deb and .run)
+        run: |
+          DEB="dist/suite/lanvid-suite_${V}_amd64.deb"
+          RUN="dist/suite/LanVid-Suite-v${V}-Linux-x86_64.run"
+
+          echo "=== Test 1: dpkg -i / verify / dpkg -r ==="
+          sudo dpkg -i "$DEB"
+          test -x /usr/local/bin/crosslink_node
+          test -x /usr/local/bin/crosslink-virtual-sink
+          test -x /usr/local/bin/broadcastdaw_cli
+          test -x /usr/local/bin/LanVidMonitor
+          test -x /usr/local/bin/LanVidIntercom
+          test -f /usr/local/lib/liblanvid_core.so
+          test -f /usr/lib/x86_64-linux-gnu/obs-plugins/obs-lanvid.so
+          test -f /etc/systemd/system/crosslink-node@.service
+          test -f /etc/security/limits.d/99-crosslink-rt.conf
+          sudo dpkg -r lanvid-suite
+          test ! -e /usr/local/bin/crosslink_node
+          echo "[PASS] .deb install + verify + remove succeeded!"
+
+          echo "=== Test 2: .run --auto / --check-only / --uninstall ==="
+          sudo "$RUN" --auto
+          "$RUN" --check-only
+          sudo "$RUN" --uninstall
+          test ! -e /usr/local/bin/crosslink_node
+          echo "[PASS] .run install + check-only + uninstall succeeded!"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suite-linux-v34
+          path: |
+            dist/suite/lanvid-suite_${{ inputs.version || '3.4.0' }}_amd64.deb
+            dist/suite/LanVid-Suite-v${{ inputs.version || '3.4.0' }}-Linux-x86_64.run
+          if-no-files-found: error
+
+  attach-to-suite-release:
+    name: Attach macOS + Linux Installers to Release suite-v3.4.0
+    needs: [build-macos-suite, build-linux-suite]
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.release_tag || 'suite-v3.4.0' }}
+      V: ${{ inputs.version || '3.4.0' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: suite-macos-v34
+          path: new-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: suite-linux-v34
+          path: new-assets
+
+      - name: Preserve existing Windows & Android assets & regenerate unified SHA256SUMS.txt
+        run: |
+          mkdir -p all-assets
+          cp new-assets/* all-assets/
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" \
+            -p "LanVid-Suite-v${V}-Windows-x64-Setup.exe" \
+            -p "LanVid-Camera-*.apk" \
+            -D all-assets || true
+          (cd all-assets && sha256sum * > ../new-assets/SHA256SUMS.txt)
+          echo "=== Unified SHA256SUMS.txt ==="
+          cat new-assets/SHA256SUMS.txt
+
+      - name: Upload 4 new macOS/Linux installers + updated SHA256SUMS.txt (preserving Windows & Android)
+        run: |
+          gh release upload "$TAG" \
+            "new-assets/LanVid-Suite-v${V}-macOS.pkg" \
+            "new-assets/LanVid-Suite-v${V}-macOS.dmg" \
+            "new-assets/lanvid-suite_${V}_amd64.deb" \
+            "new-assets/LanVid-Suite-v${V}-Linux-x86_64.run" \
+            "new-assets/SHA256SUMS.txt" \
+            -R "$GITHUB_REPOSITORY" --clobber
+
+      - name: Update Release Notes with 3-OS Table
+        run: |
+          cat > /tmp/release_notes.md <<'EOF'
+          ## LanVid & CrossLink Studio Suite v3.4.0 — Unified 256-ch Audio & Video Ecosystem
+
+          Unified cross-platform installers for **Windows**, **macOS (Apple Silicon)**, and **Linux (x86_64)** shipping the certified **`ULAC-256 v1.9.0-unified`** audio engine, **`CrossLink v1.2.0-unified`**, **`BroadcastDAW v4.4.0-unified`**, **`obs-lanvid` (256-ch Tap + BroadcastDAW_ChronoAV_v1 Auto Lip-Sync)**, and **`LanVid Monitor / Intercom / ULLC-HE`**.
+
+          ### Downloads by Operating System
+
+          | Platform | Installer | Contents |
+          | :--- | :--- | :--- |
+          | **Windows (x64)** | `LanVid-Suite-v3.4.0-Windows-x64-Setup.exe` | CrossLink Studio v1.2.0 + `CrossLinkAsioV2.dll` (256×256 ASIO), BroadcastDAW v4.4.0, `obs-lanvid.dll`, LanVid Monitor 3×3 + VirtualCam 1..9, Sender, Intercom, Doctor |
+          | **macOS (arm64)** | `LanVid-Suite-v3.4.0-macOS.pkg` / `.dmg` | Modular `.pkg` (Standard + Customize): CrossLink Studio v1.2.0 + `crosslink_node`, `CrossLinkAudio.driver` (256×256 CoreAudio HAL), BroadcastDAW v4.4.0, `obs-lanvid.plugin`, LanVid Monitor & Intercom |
+          | **Linux (x86_64)** | `lanvid-suite_3.4.0_amd64.deb` / `LanVid-Suite-v3.4.0-Linux-x86_64.run` | `crosslink_node` v1.2.0 + `crosslink-virtual-sink` + `crosslink-node@.service`, `broadcastdaw_cli` v4.4.0, `obs-lanvid.so` (256-ch Tap + ChronoAV), LanVid Monitor & Intercom, RT limits & firewall rules |
+          | **Android** | `LanVid-Camera-v3.3.0-android.apk` | LanVid Mobile Camera Sender |
+          | **Checksums** | `SHA256SUMS.txt` | Unified SHA-256 verification across all 6 release artifacts |
+
+          ### Verification
+          All installers were built and tested in CI with `ctest` (`0 FP` in `libulac256`, `10/10 SHA-256`, `0 RT-alloc`, POSIX `shm_open` parity `<= 30` chars on macOS XNU & Linux, `pkgutil` payload checks on macOS, and live `dpkg -i`/`dpkg -r` + `.run --auto`/`--check-only`/`--uninstall` on `ubuntu-24.04`).
+          EOF
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file /tmp/release_notes.md

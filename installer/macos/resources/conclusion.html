@@ -17,20 +17,16 @@
 </style>
 </head>
 <body>
-  <h1>LanVid &amp; CrossLink Studio Suite готовий до роботи!</h1>
+  <h1>LanVid &amp; CrossLink Studio Suite v3.4.0 готовий до роботи!</h1>
   <ul>
-    <li><b>Програми:</b> <b>LanVid Monitor</b>, <b>LanVid Intercom</b> та <b>CrossLink Controller</b> доступні у <code>/Applications</code> та Spotlight.</li>
-    <li><b>OBS Studio (<code>obs-lanvid</code>):</b> якщо OBS був відкритий — перезапустіть його, щоб з'явились <b>Tools → LanVid Control Center</b> та джерело <b>LanVid Video Source</b>.</li>
-    <li><b>DAW 64ch драйвер:</b> пристрій <b>CrossLink Virtual 64ch</b> (64 In / 64 Out) уже активовано в CoreAudio (перезавантаження не потрібне).</li>
-    <li><b>Мережа і 4K:</b> UDP-буфери ядра підвищено, карантин знято, правила macOS Firewall налаштовано автоматично.</li>
-    <li><b>Мобільні камери:</b> Android APK скопійовано у <code>~/Downloads/LanVid-Camera</code>; iOS: App Store (<code>id6839672027</code>).</li>
+    <li><b>Програми:</b> <b>CrossLink Studio</b>, <b>BroadcastDAW</b>, <b>LanVid Monitor</b> та <b>LanVid Intercom</b> доступні у <code>/Applications</code> та Spotlight.</li>
+    <li><b>CLI утиліти:</b> <code>crosslink_node</code>, <code>broadcastdaw_cli</code>, <code>lanvid-monitor-cli</code>, <code>lanvid-intercom-cli</code>, <code>lanvid-doctor</code> доступні у <code>/usr/local/bin</code>.</li>
+    <li><b>CoreAudio HAL (256×256):</b> <code>CrossLinkAudio.driver</code> активовано через <code>coreaudiod</code> (перезавантаження не потрібне).</li>
+    <li><b>OBS Studio (<code>obs-lanvid</code>):</b> перезапустіть OBS Studio, щоб активувати 256-ch <code>CrossLink_Broadcast_Tap</code> і <code>BroadcastDAW_ChronoAV_v1</code> Auto Lip-Sync.</li>
   </ul>
 
-  <h2>Миттєва перевірка всієї системи (Doctor)</h2>
-  <pre>lanvid-doctor            # повна перевірка додатків, OBS, HAL-драйвера, UDP, loopback
-sudo lanvid-doctor --fix # автоматично полагодити будь-яке попередження</pre>
-
-  <h2>Видалення (Uninstall)</h2>
-  <pre>sudo lanvid-suite-uninstall</pre>
+  <h2>Діагностика та видалення</h2>
+  <pre>lanvid-doctor
+sudo lanvid-suite-uninstall</pre>
 </body>
 </html>

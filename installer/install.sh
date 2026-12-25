@@ -47,7 +47,7 @@ case "$OS" in
       echo "[ERROR] macOS інсталятор наразі підтримує Apple Silicon (arm64); поточна архітектура: $ARCH." >&2
       exit 1
     fi
-    ASSET="LanVid-Suite-v${VER}-macOS-arm64.pkg"
+    ASSET="LanVid-Suite-v${VER}-macOS.pkg"
     ;;
   Linux)
     if [ "$ARCH" != "x86_64" ]; then

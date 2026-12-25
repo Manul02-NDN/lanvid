@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# BroadcastDAW v4.4.0-unified — macOS postinstall
+set -euo pipefail
+
+APP="/Applications/BroadcastDAW.app"
+CLI="/usr/local/bin/broadcastdaw_cli"
+FW="/usr/libexec/ApplicationFirewall/socketfilterfw"
+
+if [ -x "$FW" ]; then
+  for target in "$APP" "$CLI"; do
+    if [ -e "$target" ]; then
+      "$FW" --add "$target" >/dev/null 2>&1 || true
+      "$FW" --unblockapp "$target" >/dev/null 2>&1 || true
+    fi
+  done
+fi
+
+[ -e "$APP" ] && xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+[ -e "$CLI" ] && xattr -dr com.apple.quarantine "$CLI" 2>/dev/null || true
+
+exit 0

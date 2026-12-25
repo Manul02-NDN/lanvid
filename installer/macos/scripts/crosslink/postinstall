@@ -1,20 +1,32 @@
 #!/usr/bin/env bash
-# CrossLink Controller — macOS Suite component postinstall
+# CrossLink Studio v1.2.0-unified — macOS postinstall
 set -euo pipefail
 
-APP="/Applications/CrossLink Controller.app"
-FW="/usr/libexec/ApplicationFirewall/socketfilterfw"
-if [ -x "$FW" ] && [ -d "$APP" ]; then
-  "$FW" --add "$APP" >/dev/null 2>&1 || true
-  "$FW" --unblockapp "$APP" >/dev/null 2>&1 || true
+# Clean up legacy 64-ch CrossLink Controller.app if present
+if [ -d "/Applications/CrossLink Controller.app" ]; then
+  rm -rf "/Applications/CrossLink Controller.app" 2>/dev/null || true
 fi
 
-xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+APP="/Applications/CrossLink Studio.app"
+NODE="/usr/local/bin/crosslink_node"
+FW="/usr/libexec/ApplicationFirewall/socketfilterfw"
+
+if [ -x "$FW" ]; then
+  for target in "$APP" "$NODE"; do
+    if [ -e "$target" ]; then
+      "$FW" --add "$target" >/dev/null 2>&1 || true
+      "$FW" --unblockapp "$target" >/dev/null 2>&1 || true
+    fi
+  done
+fi
+
+[ -e "$APP" ]  && xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+[ -e "$NODE" ] && xattr -dr com.apple.quarantine "$NODE" 2>/dev/null || true
 
 CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || true)"
 if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
   USER_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || echo "/Users/$CONSOLE_USER")"
-  CFG_DIR="$USER_HOME/Library/Application Support/CrossLinkController"
+  CFG_DIR="$USER_HOME/Library/Application Support/CrossLinkStudio"
   mkdir -p "$CFG_DIR" 2>/dev/null || true
   chown -R "$CONSOLE_USER":staff "$CFG_DIR" 2>/dev/null || true
 fi
