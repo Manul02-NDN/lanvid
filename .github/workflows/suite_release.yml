@@ -216,6 +216,9 @@ jobs:
       TAG: ${{ inputs.release_tag || 'suite-v3.4.0' }}
       V: ${{ inputs.version || '3.4.0' }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
       - uses: actions/download-artifact@v4
         with:
           name: suite-macos-v34
@@ -225,7 +228,9 @@ jobs:
           name: suite-linux-v34
           path: new-assets
 
-      - name: Preserve existing Windows & Android assets & regenerate unified SHA256SUMS.txt
+      - name: Preserve existing Windows & Android assets, sign suite_release.manifest (Ed25519) & regenerate SHA256SUMS.txt
+        env:
+          SUITE_SIGNING_KEY: ${{ secrets.SUITE_SIGNING_KEY }}
         run: |
           mkdir -p all-assets
           cp new-assets/* all-assets/
@@ -233,19 +238,38 @@ jobs:
             -p "LanVid-Suite-v${V}-Windows-x64-Setup.exe" \
             -p "LanVid-Camera-*.apk" \
             -D all-assets || true
+          # Create stable CDN aliases for SuiteAutoUpdater
+          [ -f "all-assets/LanVid-Suite-v${V}-Windows-x64-Setup.exe" ] && cp "all-assets/LanVid-Suite-v${V}-Windows-x64-Setup.exe" "all-assets/LanVid-Suite-Windows-x64-Setup.exe"
+          [ -f "all-assets/LanVid-Suite-v${V}-macOS.pkg" ] && cp "all-assets/LanVid-Suite-v${V}-macOS.pkg" "all-assets/LanVid-Suite-macOS.pkg"
+          [ -f "all-assets/LanVid-Suite-v${V}-Linux-x86_64.run" ] && cp "all-assets/LanVid-Suite-v${V}-Linux-x86_64.run" "all-assets/LanVid-Suite-Linux-x86_64.run"
+          [ -f "all-assets/lanvid-suite_${V}_amd64.deb" ] && cp "all-assets/lanvid-suite_${V}_amd64.deb" "all-assets/lanvid-suite_amd64.deb"
+          APK_SRC=$(ls all-assets/LanVid-Camera-*.apk 2>/dev/null | head -n 1 || true)
+          [ -n "$APK_SRC" ] && cp "$APK_SRC" "all-assets/LanVid-Camera-android.apk"
+          python3 scripts/pack_suite_manifest.py --version "$V" --dir all-assets --out all-assets/suite_release.manifest
           (cd all-assets && sha256sum * > ../new-assets/SHA256SUMS.txt)
+          cp all-assets/suite_release.manifest new-assets/suite_release.manifest
+          for f in LanVid-Suite-Windows-x64-Setup.exe LanVid-Suite-macOS.pkg LanVid-Suite-Linux-x86_64.run lanvid-suite_amd64.deb LanVid-Camera-android.apk; do
+            [ -f "all-assets/$f" ] && cp "all-assets/$f" "new-assets/$f"
+          done
+          echo "=== Signed suite_release.manifest ==="
+          cat new-assets/suite_release.manifest
           echo "=== Unified SHA256SUMS.txt ==="
           cat new-assets/SHA256SUMS.txt
 
-      - name: Upload 4 new macOS/Linux installers + updated SHA256SUMS.txt (preserving Windows & Android)
+      - name: Upload macOS/Linux installers, Ed25519 manifest & stable CDN aliases
         run: |
-          gh release upload "$TAG" \
-            "new-assets/LanVid-Suite-v${V}-macOS.pkg" \
-            "new-assets/LanVid-Suite-v${V}-macOS.dmg" \
-            "new-assets/lanvid-suite_${V}_amd64.deb" \
-            "new-assets/LanVid-Suite-v${V}-Linux-x86_64.run" \
-            "new-assets/SHA256SUMS.txt" \
-            -R "$GITHUB_REPOSITORY" --clobber
+          FILES=(
+            "new-assets/LanVid-Suite-v${V}-macOS.pkg"
+            "new-assets/LanVid-Suite-v${V}-macOS.dmg"
+            "new-assets/lanvid-suite_${V}_amd64.deb"
+            "new-assets/LanVid-Suite-v${V}-Linux-x86_64.run"
+            "new-assets/suite_release.manifest"
+            "new-assets/SHA256SUMS.txt"
+          )
+          for f in LanVid-Suite-Windows-x64-Setup.exe LanVid-Suite-macOS.pkg LanVid-Suite-Linux-x86_64.run lanvid-suite_amd64.deb LanVid-Camera-android.apk; do
+            [ -f "new-assets/$f" ] && FILES+=("new-assets/$f")
+          done
+          gh release upload "$TAG" "${FILES[@]}" -R "$GITHUB_REPOSITORY" --clobber
 
       - name: Update Release Notes with 3-OS Table
         run: |

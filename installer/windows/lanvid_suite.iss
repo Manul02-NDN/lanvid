@@ -8,7 +8,7 @@
 ;   LanVid-Suite-v3.1.0-Windows-x64-Setup.exe /VERYSILENT /COMPONENTS="monitor,intercom,obs,crosslink,crosslink_asio,sysconfig"
 
 #ifndef AppVersion
-  #define AppVersion "3.5.0"
+  #define AppVersion "3.6.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\build-suite-windows\stage"
@@ -286,10 +286,27 @@ begin
   end;
 end;
 
+procedure LaunchRequestedApp();
+var
+  RelApp, FullPath: String;
+  ResultCode: Integer;
+begin
+  RelApp := ExpandConstant('{param:LAUNCH_APP|}');
+  if (RelApp = '') or (Pos('..', RelApp) > 0) or (Pos(':', RelApp) > 0) then
+    Exit;
+  FullPath := ExpandConstant('{app}\') + RelApp;
+  if FileExists(FullPath) then
+    ExecAsOriginalUser(FullPath, '', ExtractFileDir(FullPath), SW_SHOWNORMAL, ewNoWait, ResultCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addpath') then
-    AddToSystemPath(ExpandConstant('{app}\Bin'));
+  if CurStep = ssPostInstall then
+  begin
+    if WizardIsTaskSelected('addpath') then
+      AddToSystemPath(ExpandConstant('{app}\Bin'));
+    LaunchRequestedApp();
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
