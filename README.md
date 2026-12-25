@@ -16,6 +16,17 @@ Both libraries use isolated internal namespaces (`lv_sys` vs `cl_sys`), hidden s
 
 ---
 
+## Unified Studio Suite Installers (`suite-v3.4.0`)
+
+| Platform | Direct Download | Included Stack |
+|---|---|---|
+| **Windows (x64)** | **[`LanVid-Suite-v3.4.0-Windows-x64-Setup.exe`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v3.4.0/LanVid-Suite-v3.4.0-Windows-x64-Setup.exe)** | `CrossLink Studio v1.2.0` + `CrossLinkAsioV2.dll` (256×256), `BroadcastDAW v4.4.0`, `obs-lanvid.dll`, Monitor 3×3 + VirtualCam 1..9, Sender, Intercom |
+| **macOS (arm64)** | **[`LanVid-Suite-v3.4.0-macOS.pkg`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v3.4.0/LanVid-Suite-v3.4.0-macOS.pkg)** / **[`.dmg`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v3.4.0/LanVid-Suite-v3.4.0-macOS.dmg)** | Modular `.pkg` (`Standard` / `Customize`): `CrossLink Studio v1.2.0` + `crosslink_node`, `CrossLinkAudio.driver` (256×256 HAL), `BroadcastDAW v4.4.0`, `obs-lanvid.plugin`, Monitor & Intercom |
+| **Linux (x86_64)** | **[`lanvid-suite_3.4.0_amd64.deb`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v3.4.0/lanvid-suite_3.4.0_amd64.deb)** / **[`.run`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v3.4.0/LanVid-Suite-v3.4.0-Linux-x86_64.run)** | `crosslink_node v1.2.0` + `crosslink-virtual-sink` + `crosslink-node@.service`, `broadcastdaw_cli v4.4.0`, `obs-lanvid.so`, Monitor & Intercom, RT limits & firewall |
+| **Android & Checksums** | **[`LanVid-Camera-v3.3.0-android.apk`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v3.4.0/LanVid-Camera-v3.3.0-android.apk)** · **[`SHA256SUMS.txt`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v3.4.0/SHA256SUMS.txt)** | Mobile Camera Sender + unified SHA-256 verification |
+
+---
+
 ## Selectable SDK Installation (All / Video Only / Audio Only)
 
 ### Interactive Installer (macOS / Linux / Windows)
