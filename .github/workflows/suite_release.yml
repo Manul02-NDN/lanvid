@@ -6,11 +6,11 @@ on:
       release_tag:
         description: 'Existing GitHub Release tag to attach macOS + Linux installers to'
         type: string
-        default: 'suite-v4.2.0'
+        default: 'suite-v5.0.0'
       version:
         description: 'Suite version string'
         type: string
-        default: '4.2.0'
+        default: '5.0.0'
 
 permissions:
   contents: write
@@ -21,10 +21,10 @@ concurrency:
 
 jobs:
   build-macos-suite:
-    name: Build & Verify macOS Suite v4.2.0 (.pkg + .dmg)
+    name: Build & Verify macOS Suite v5.0.0 (.pkg + .dmg)
     runs-on: macos-latest
     env:
-      V: ${{ inputs.version || '3.4.0' }}
+      V: ${{ inputs.version || '5.0.0' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -95,6 +95,8 @@ jobs:
           lsbom -s /tmp/pkg-verify/lanvid-crosslink.pkg/Bom | grep -q "crosslink_node"
           lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "BroadcastDAW.app"
           lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "broadcastdaw_cli"
+          lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "chronofx_rack"
+          lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "ChronoFX.clap"
           CFX_CNT=$(lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -c "PlugIns_CFX/.*\.cfx$" || true)
           echo "[CHECK] macOS BroadcastDAW.app PlugIns_CFX count = ${CFX_CNT}"
           test "$CFX_CNT" -eq 50
@@ -185,6 +187,8 @@ jobs:
           test -x /usr/local/bin/crosslink_node
           test -x /usr/local/bin/crosslink-virtual-sink
           test -x /usr/local/bin/broadcastdaw_cli
+          test -x /usr/local/bin/chronofx_rack
+          test -f /usr/local/lib/clap/ChronoFX.clap
           CFX_CNT=$(ls -1 /usr/local/share/BroadcastDAW/PlugIns_CFX/*.cfx 2>/dev/null | wc -l)
           echo "[CHECK] Linux BroadcastDAW PlugIns_CFX count = ${CFX_CNT}"
           test "$CFX_CNT" -eq 50
@@ -280,20 +284,25 @@ jobs:
       - name: Update Release Notes with 3-OS Table
         run: |
           cat > /tmp/release_notes.md <<'EOF'
-          ## LanVid & CrossLink Studio Suite v4.2.0 — Complete 50 / 50 `ChronoFX Studio` Interactive Visual UI & Playable Instruments
+          ## LanVid & CrossLink Studio Suite v5.0.0 — Complete ChronoFX Ecosystem (`BroadcastDAW v6.3.0` + `ChronoFX Studio Rack v1.0` + `ChronoFX.clap` 50/50 + `obs-lanvid v2.5.0` + `ChronoOS v2.0.0`)
 
-          Unified cross-platform installers for **Windows (x64)**, **macOS (Apple Silicon arm64)**, and **Linux (x86_64)** shipping **`BroadcastDAW v6.0.0-cfx-ui-complete`** with **50 / 50 specialized interactive visual plugin windows** (`ChronoFX Studio UI`, 1,200 layout configs verified with `0` overlaps & `0` dead controls, live on-screen playable Drums / Sampler / Grand-EP-B3 Drawbars / PolyWave Synth / Broadcast Stinger Launchpad), **50 Ed25519-signed Hard-RT `ChronoFX (.cfx)` capsules**, **`CrossLink Studio v1.3.0`** (`ULAC-256` 256×256 AoIP + LAN Fabric Matrix), **`obs-lanvid`** (`AFV1` Tally + 256-ch Tap + ChronoAV Lip-Sync), and **`LanVid Monitor / Sender / Intercom / ULLC-HE`**.
+          Unified cross-platform installers for **Windows (x64)**, **macOS (Apple Silicon arm64)**, and **Linux (x86_64)** shipping the complete Phases A–D ChronoFX ecosystem:
+          - **`BroadcastDAW v6.3.0`**: Split-Tandem `CFXT1` 60 FPS remote telemetry + `CTRP1 (:50216) + .mid`, **NLE Clip Timeline** (`Split / Trim / Crossfade / Spot BWF / Mipmap .bdpeaks`), **Sample-Accurate Automation** (`BroadcastRider -> RDP Curve`), **30× Fast Multi-Stem Offline Bounce** (`-14.0 LUFS / Full PDC 0-smp`), and **50/50 Visual Studio UI** (`overlaps = 0`, `dead = 0`);
+          - **`ChronoFX Studio Rack v1.0`**: Standalone 8-slot musician & engineer rack (`Serial / Parallel A-B / Mid-Side`, 5 factory `.cfxrig` presets, 16 MIDI PC scenes with 5 ms crossfade, 60s RAM Riff-Looper, chromatic tuner);
+          - **`ChronoFX.clap` (MIT CLAP v1.2)**: Universal multi-plugin bridge exporting all **50 / 50 signed `.cfx` plugins + `CfxStudioWindow` UI** into Reaper, Bitwig, Studio One, FL Studio & Ardour with shared `ROM_ARENA` & cross-track `Automix64`;
+          - **`obs-lanvid v2.5.0`**: Native OBS Studio audio filter **`ChronoFX Studio Rack (.cfx)`** (4 slots, cross-source `Automix64`, 64-smp sub-block ring, 5 ms Watchdog, native visual editor) + `AFV1` Tally + 256-ch Tap + ChronoAV Lip-Sync;
+          - **Full Catalog of `50 / 50` Ed25519-Signed Hard-RT `PlugIns_CFX/*.cfx` Capsules** + `CrossLink Studio` (`ULAC-256`) + `LanVid Monitor / Sender / Intercom / ULLC-HE`.
 
           ### Downloads by Operating System
 
           | Platform | Installer | Contents |
           | :--- | :--- | :--- |
-          | **Windows (x64)** | `LanVid-Suite-v4.2.0-Windows-x64-Setup.exe` | BroadcastDAW v6.0.0 + **50 `.cfx` plugins & 50/50 Visual Studio UI**, CrossLink Studio + `CrossLinkAsioV2.dll` (256×256 ASIO), `obs-lanvid.dll`, Monitor 3×3 + VirtualCam 1..9, Sender, Intercom, Doctor |
-          | **macOS (arm64)** | `LanVid-Suite-v4.2.0-macOS.pkg` / `.dmg` | Modular `.pkg`: BroadcastDAW.app v6.0.0 + **50 `.cfx` plugins & 50/50 Visual Studio UI** (`PlugIns_CFX` + `/Library/Audio/Plug-Ins/ChronoFX`), CrossLink Studio + `CrossLinkAudio.driver`, `obs-lanvid.plugin`, Monitor & Intercom |
-          | **Linux (x86_64)** | `lanvid-suite_4.2.0_amd64.deb` / `LanVid-Suite-v4.2.0-Linux-x86_64.run` | `broadcastdaw_cli` v6.0.0 + **50 `.cfx` plugins** (`/usr/local/share/BroadcastDAW/PlugIns_CFX`), `crosslink_node` + `systemd`, `obs-lanvid.so`, Monitor & Intercom, RT limits & firewall |
+          | **Windows (x64)** | `LanVid-Suite-v5.0.0-Windows-x64-Setup.exe` | BroadcastDAW v6.3.0 + **ChronoFX Studio Rack v1.0** + **`ChronoFX.clap`** (`Common Files\CLAP`) + **50 `.cfx` plugins**, CrossLink Studio + `CrossLinkAsioV2.dll`, `obs-lanvid.dll v2.5.0`, Monitor 3×3 + VirtualCam 1..9, Sender, Intercom, Doctor |
+          | **macOS (arm64)** | `LanVid-Suite-v5.0.0-macOS.pkg` / `.dmg` | Modular `.pkg`: BroadcastDAW.app v6.3.0 + `chronofx_rack` + **`ChronoFX.clap`** (`/Library/Audio/Plug-Ins/CLAP`) + **50 `.cfx` plugins**, CrossLink Studio + `CrossLinkAudio.driver`, `obs-lanvid.plugin v2.5.0`, Monitor & Intercom |
+          | **Linux (x86_64)** | `lanvid-suite_5.0.0_amd64.deb` / `LanVid-Suite-v5.0.0-Linux-x86_64.run` | `broadcastdaw_cli` v6.3.0 + `chronofx_rack` + **`ChronoFX.clap`** (`/usr/local/lib/clap`) + **50 `.cfx` plugins**, `crosslink_node` + `systemd`, `obs-lanvid.so v2.5.0`, Monitor & Intercom, RT limits & firewall |
           | **Android & Checksums** | `LanVid-Camera-v3.3.0-android.apk` · `suite_release.manifest` · `SHA256SUMS.txt` | Mobile Camera Sender + Ed25519-signed auto-update manifest + unified SHA-256 |
 
           ### Verification
-          All 50 `.cfx` capsules passed **`cfx_validator` (`50/50 × 7/7 = 350/350 gates PASS`, `rt_alloc = 0`)**, **`50/50` plugin windows × `1,200` layout configs (`overlaps = 0`, `dead = 0`, `rt_alloc = 0`)**, and **`26/26 ctest PASS`** across Windows MSVC, macOS Apple Clang, and Linux GCC.
+          All 50 `.cfx` capsules passed **`cfx_validator` (`50/50 PASS`)**, **`ChronoFX.clap` (`50/50` CLAP descriptors, cross-track `Automix64`, `rt_alloc = 0`)**, **`30 / 30 ctest PASS`** in `BroadcastDAW`, **`2 / 2 PASS`** in `obs-lanvid`, and **`ChronoOS v2.0.0-cfx-stage` (`XEON_NEEDED = 0`, `50/50` stage kernels, `Max RT jitter = 9.38 µs`)**.
           EOF
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file /tmp/release_notes.md

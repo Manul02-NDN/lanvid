@@ -134,6 +134,8 @@ cmake --build "$BUILD_ROOT/daw-build" --parallel "$NCPU"
 ctest --test-dir "$BUILD_ROOT/daw-build" --output-on-failure --repeat until-pass:2 \
   -E "^test_daw_crosslink_256ch_bitexact$"
 cp "$BUILD_ROOT/daw-build/broadcastdaw_cli" "$BUILD_ROOT/daw-build/daw_av_probe" "$STAGE/broadcastdaw/bin/"
+[ -f "$BUILD_ROOT/daw-build/chronofx_rack" ] && cp "$BUILD_ROOT/daw-build/chronofx_rack" "$STAGE/broadcastdaw/bin/"
+[ -f "$BUILD_ROOT/daw-build/ChronoFX.clap" ] && cp "$BUILD_ROOT/daw-build/ChronoFX.clap" "$STAGE/broadcastdaw/ChronoFX.clap"
 [ -f "$BUILD_ROOT/daw-build/cfx_pack" ] && cp "$BUILD_ROOT/daw-build/cfx_pack" "$STAGE/broadcastdaw/bin/"
 [ -f "$BUILD_ROOT/daw-build/cfx_validator" ] && cp "$BUILD_ROOT/daw-build/cfx_validator" "$STAGE/broadcastdaw/bin/"
 mkdir -p "$STAGE/broadcastdaw/PlugIns_CFX"
@@ -242,6 +244,10 @@ cp "$STAGE/broadcastdaw/bin/"* "$DEB_ROOT/usr/local/bin/"
 if [ -d "$STAGE/broadcastdaw/PlugIns_CFX" ]; then
   mkdir -p "$DEB_ROOT/usr/local/share/BroadcastDAW/PlugIns_CFX"
   cp "$STAGE/broadcastdaw/PlugIns_CFX/"*.cfx "$DEB_ROOT/usr/local/share/BroadcastDAW/PlugIns_CFX/"
+fi
+if [ -f "$STAGE/broadcastdaw/ChronoFX.clap" ]; then
+  mkdir -p "$DEB_ROOT/usr/local/lib/clap"
+  cp "$STAGE/broadcastdaw/ChronoFX.clap" "$DEB_ROOT/usr/local/lib/clap/ChronoFX.clap"
 fi
 cp "$STAGE/tools/lanvid-doctor" "$DEB_ROOT/usr/local/bin/lanvid-doctor"
 cp -P "$STAGE/core/lib/"* "$DEB_ROOT/usr/local/lib/"

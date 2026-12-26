@@ -324,9 +324,9 @@ chmod 0755 "$ROOT_CL/usr/local/bin/crosslink_node"
 codesign --force --deep --sign - "$ROOT_CL/Applications/CrossLink Studio.app"
 codesign --force --sign - "$ROOT_CL/usr/local/bin/crosslink_node"
 
-# 7.3 com.lanvid.pkg.broadcastdaw (BroadcastDAW v6.0.0 + 50 Signed ChronoFX .cfx Plugins & Visual Studio UI)
+# 7.3 com.lanvid.pkg.broadcastdaw (BroadcastDAW v6.3.0 + ChronoFX Studio Rack + ChronoFX.clap + 50 Signed .cfx Plugins)
 ROOT_DAW="$STAGE/pkgroot-broadcastdaw"
-mkdir -p "$ROOT_DAW/Applications" "$ROOT_DAW/usr/local/bin" "$ROOT_DAW/Library/Audio/Plug-Ins/ChronoFX"
+mkdir -p "$ROOT_DAW/Applications" "$ROOT_DAW/usr/local/bin" "$ROOT_DAW/Library/Audio/Plug-Ins/ChronoFX" "$ROOT_DAW/Library/Audio/Plug-Ins/CLAP"
 cp -R "$STAGE/daw-build/BroadcastDAW.app" "$ROOT_DAW/Applications/BroadcastDAW.app"
 mkdir -p "$ROOT_DAW/Applications/BroadcastDAW.app/Contents/Resources/PlugIns_CFX"
 if [ -d "$STAGE/daw-build/PlugIns_CFX" ]; then
@@ -334,11 +334,15 @@ if [ -d "$STAGE/daw-build/PlugIns_CFX" ]; then
   cp "$STAGE/daw-build/PlugIns_CFX/"*.cfx "$ROOT_DAW/Library/Audio/Plug-Ins/ChronoFX/"
 fi
 cp "$STAGE/daw-build/broadcastdaw_cli" "$ROOT_DAW/usr/local/bin/broadcastdaw_cli"
+[ -f "$STAGE/daw-build/chronofx_rack" ] && cp "$STAGE/daw-build/chronofx_rack" "$ROOT_DAW/usr/local/bin/chronofx_rack"
+[ -f "$STAGE/daw-build/ChronoFX.clap" ] && cp "$STAGE/daw-build/ChronoFX.clap" "$ROOT_DAW/Library/Audio/Plug-Ins/CLAP/ChronoFX.clap"
 [ -f "$STAGE/daw-build/cfx_pack" ] && cp "$STAGE/daw-build/cfx_pack" "$ROOT_DAW/usr/local/bin/cfx_pack"
 [ -f "$STAGE/daw-build/cfx_validator" ] && cp "$STAGE/daw-build/cfx_validator" "$ROOT_DAW/usr/local/bin/cfx_validator"
-chmod 0755 "$ROOT_DAW/usr/local/bin/broadcastdaw_cli" "$ROOT_DAW/usr/local/bin/cfx_pack" "$ROOT_DAW/usr/local/bin/cfx_validator" 2>/dev/null || true
+chmod 0755 "$ROOT_DAW/usr/local/bin/broadcastdaw_cli" "$ROOT_DAW/usr/local/bin/chronofx_rack" "$ROOT_DAW/usr/local/bin/cfx_pack" "$ROOT_DAW/usr/local/bin/cfx_validator" 2>/dev/null || true
 codesign --force --deep --sign - "$ROOT_DAW/Applications/BroadcastDAW.app"
 codesign --force --sign - "$ROOT_DAW/usr/local/bin/broadcastdaw_cli"
+[ -f "$ROOT_DAW/usr/local/bin/chronofx_rack" ] && codesign --force --sign - "$ROOT_DAW/usr/local/bin/chronofx_rack"
+[ -f "$ROOT_DAW/Library/Audio/Plug-Ins/CLAP/ChronoFX.clap" ] && codesign --force --sign - "$ROOT_DAW/Library/Audio/Plug-Ins/CLAP/ChronoFX.clap"
 [ -f "$ROOT_DAW/usr/local/bin/cfx_pack" ] && codesign --force --sign - "$ROOT_DAW/usr/local/bin/cfx_pack"
 [ -f "$ROOT_DAW/usr/local/bin/cfx_validator" ] && codesign --force --sign - "$ROOT_DAW/usr/local/bin/cfx_validator"
 

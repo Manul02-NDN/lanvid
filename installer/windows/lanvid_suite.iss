@@ -8,7 +8,7 @@
 ;   LanVid-Suite-v3.1.0-Windows-x64-Setup.exe /VERYSILENT /COMPONENTS="monitor,intercom,obs,crosslink,crosslink_asio,sysconfig"
 
 #ifndef AppVersion
-  #define AppVersion "4.2.0"
+  #define AppVersion "5.0.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\build-suite-windows\stage"
@@ -64,7 +64,7 @@ Name: "intercom";       Description: "LanVid Intercom v{#AppVersion} — Full-Du
 Name: "obs";            Description: "obs-lanvid v{#AppVersion} — OBS Studio Plugin (obs-lanvid.dll 256-ch Tap + ChronoAV Lip-Sync) & Control Center"; Types: auto video custom
 Name: "crosslink";      Description: "CrossLink Studio v1.2.0 + crosslink_node — 256x256 ULAC-256 AoIP, LAN MIDI2 Hub & 0.50ms Stage IEM"; Types: auto audio custom
 #ifdef HasBroadcastDAW
-Name: "broadcast_daw";  Description: "BroadcastDAW v5.6.0 — 256-Track Broadcast Console + 50 Signed ChronoFX (.cfx) Plugins & Instruments"; Types: auto audio custom
+Name: "broadcast_daw";  Description: "BroadcastDAW v6.3.0 + ChronoFX Studio Rack v1.0 + ChronoFX.clap (50/50 CLAP) + 50 Signed .cfx Plugins"; Types: auto audio custom
 #endif
 Name: "crosslink_asio"; Description: "CrossLink ASIO (ULAC-256) Driver — CrossLinkAsioV2.dll (256x256 + 64ch Legacy CLSID Proxy for REAPER/Cubase/Ableton)"; Types: auto audio custom
 Name: "sdk";            Description: "LanVid Video SDK + CrossLink Audio SDK (C/C++20, CMake, Python)"; Types: auto custom
@@ -106,8 +106,9 @@ Source: "{#StageDir}\OBSPlugin\*"; DestDir: "{commonappdata}\obs-studio\plugins\
 Source: "{#StageDir}\CrossLink\*"; Excludes: "CrossLinkAsioV2.dll,CrossLinkASIO.dll,CrossLinkController.exe"; DestDir: "{app}\CrossLink"; Components: crosslink; Flags: ignoreversion recursesubdirs createallsubdirs
 
 #ifdef HasBroadcastDAW
-; 4b. BroadcastDAW v4.4.0 (256-Track Broadcast Mixing Console + CLI)
+; 4b. BroadcastDAW v6.3.0 + ChronoFX Studio Rack v1.0 + ChronoFX.clap (50/50) + 50 .cfx Capsules
 Source: "{#StageDir}\BroadcastDAW\*"; DestDir: "{app}\BroadcastDAW"; Components: broadcast_daw; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\BroadcastDAW\ChronoFX.clap"; DestDir: "{commoncf64}\CLAP"; Components: broadcast_daw; Flags: ignoreversion skipifsourcedoesntexist
 #endif
 
 ; 5. CrossLink ASIO (ULAC-256) 256x256 + 64ch Legacy CLSID Proxy DAW Driver (auto COM-registered)
@@ -138,6 +139,7 @@ Name: "{group}\LanVid Intercom"; Filename: "{app}\Intercom\LanVidIntercom.exe"; 
 Name: "{group}\CrossLink Studio"; Filename: "{app}\CrossLink\CrossLinkStudio.exe"; Components: crosslink
 #ifdef HasBroadcastDAW
 Name: "{group}\BroadcastDAW"; Filename: "{app}\BroadcastDAW\BroadcastDAW.exe"; Components: broadcast_daw
+Name: "{group}\ChronoFX Studio Rack"; Filename: "{app}\BroadcastDAW\ChronoFX_Rack.exe"; Components: broadcast_daw
 #endif
 Name: "{group}\LanVid OBS Control Center"; Filename: "{app}\OBS-LanVid\lanvid_obs_ui_preview.exe"; Components: obs
 Name: "{group}\LanVid Doctor (Перевірка системи)"; Filename: "powershell.exe"; Parameters: "-NoExit -NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\lanvid-doctor.ps1"""; IconFilename: "{app}\Bin\lanvid_doctor.ico"; Components: sysconfig
