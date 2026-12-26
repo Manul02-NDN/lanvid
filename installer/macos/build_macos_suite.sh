@@ -324,7 +324,7 @@ chmod 0755 "$ROOT_CL/usr/local/bin/crosslink_node"
 codesign --force --deep --sign - "$ROOT_CL/Applications/CrossLink Studio.app"
 codesign --force --sign - "$ROOT_CL/usr/local/bin/crosslink_node"
 
-# 7.3 com.lanvid.pkg.broadcastdaw (BroadcastDAW v5.6.0 + 50 Signed ChronoFX .cfx Plugins)
+# 7.3 com.lanvid.pkg.broadcastdaw (BroadcastDAW v6.0.0 + 50 Signed ChronoFX .cfx Plugins & Visual Studio UI)
 ROOT_DAW="$STAGE/pkgroot-broadcastdaw"
 mkdir -p "$ROOT_DAW/Applications" "$ROOT_DAW/usr/local/bin" "$ROOT_DAW/Library/Audio/Plug-Ins/ChronoFX"
 cp -R "$STAGE/daw-build/BroadcastDAW.app" "$ROOT_DAW/Applications/BroadcastDAW.app"
@@ -381,7 +381,7 @@ build_comp_pkg() {
 
 build_comp_pkg "lanvid-core"         "$ROOT_CORE" "com.lanvid.pkg.core"         "core"             "$VERSION"
 build_comp_pkg "lanvid-crosslink"    "$ROOT_CL"   "com.lanvid.pkg.crosslink"    "crosslink"        "1.2.0"
-build_comp_pkg "lanvid-broadcastdaw" "$ROOT_DAW"  "com.lanvid.pkg.broadcastdaw" "broadcastdaw"     "5.6.0"
+build_comp_pkg "lanvid-broadcastdaw" "$ROOT_DAW"  "com.lanvid.pkg.broadcastdaw" "broadcastdaw"     "6.0.0"
 build_comp_pkg "lanvid-haldriver"    "$ROOT_DRV"  "com.lanvid.pkg.haldriver"    "crosslink_driver" "1.2.0"
 build_comp_pkg "lanvid-obsplugin"    "$ROOT_OBS"  "com.lanvid.pkg.obsplugin"    "obs"              "$VERSION"
 

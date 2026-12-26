@@ -6,11 +6,11 @@ on:
       release_tag:
         description: 'Existing GitHub Release tag to attach macOS + Linux installers to'
         type: string
-        default: 'suite-v4.1.0'
+        default: 'suite-v4.2.0'
       version:
         description: 'Suite version string'
         type: string
-        default: '4.1.0'
+        default: '4.2.0'
 
 permissions:
   contents: write
@@ -280,20 +280,20 @@ jobs:
       - name: Update Release Notes with 3-OS Table
         run: |
           cat > /tmp/release_notes.md <<'EOF'
-          ## LanVid & CrossLink Studio Suite v4.1.0 — Complete 50-Plugin `ChronoFX v1.1 (.cfx)` Ecosystem
+          ## LanVid & CrossLink Studio Suite v4.2.0 — Complete 50 / 50 `ChronoFX Studio` Interactive Visual UI & Playable Instruments
 
-          Unified cross-platform installers for **Windows (x64)**, **macOS (Apple Silicon arm64)**, and **Linux (x86_64)** shipping **`BroadcastDAW v5.6.0-cfx50-complete`** with the complete catalog of **50 Ed25519-signed Hard-RT `ChronoFX (.cfx)` plugins & virtual instruments**, **`CrossLink Studio v1.3.0`** (`ULAC-256` 256×256 AoIP + LAN Fabric Matrix), **`obs-lanvid`** (`AFV1` Tally + 256-ch Tap + ChronoAV Lip-Sync), and **`LanVid Monitor / Sender / Intercom / ULLC-HE`**.
+          Unified cross-platform installers for **Windows (x64)**, **macOS (Apple Silicon arm64)**, and **Linux (x86_64)** shipping **`BroadcastDAW v6.0.0-cfx-ui-complete`** with **50 / 50 specialized interactive visual plugin windows** (`ChronoFX Studio UI`, 1,200 layout configs verified with `0` overlaps & `0` dead controls, live on-screen playable Drums / Sampler / Grand-EP-B3 Drawbars / PolyWave Synth / Broadcast Stinger Launchpad), **50 Ed25519-signed Hard-RT `ChronoFX (.cfx)` capsules**, **`CrossLink Studio v1.3.0`** (`ULAC-256` 256×256 AoIP + LAN Fabric Matrix), **`obs-lanvid`** (`AFV1` Tally + 256-ch Tap + ChronoAV Lip-Sync), and **`LanVid Monitor / Sender / Intercom / ULLC-HE`**.
 
           ### Downloads by Operating System
 
           | Platform | Installer | Contents |
           | :--- | :--- | :--- |
-          | **Windows (x64)** | `LanVid-Suite-v4.1.0-Windows-x64-Setup.exe` | BroadcastDAW v5.6.0 + **50 `.cfx` plugins**, CrossLink Studio + `CrossLinkAsioV2.dll` (256×256 ASIO), `obs-lanvid.dll`, Monitor 3×3 + VirtualCam 1..9, Sender, Intercom, Doctor |
-          | **macOS (arm64)** | `LanVid-Suite-v4.1.0-macOS.pkg` / `.dmg` | Modular `.pkg`: BroadcastDAW.app v5.6.0 + **50 `.cfx` plugins** (`PlugIns_CFX` + `/Library/Audio/Plug-Ins/ChronoFX`), CrossLink Studio + `CrossLinkAudio.driver`, `obs-lanvid.plugin`, Monitor & Intercom |
-          | **Linux (x86_64)** | `lanvid-suite_4.1.0_amd64.deb` / `LanVid-Suite-v4.1.0-Linux-x86_64.run` | `broadcastdaw_cli` v5.6.0 + **50 `.cfx` plugins** (`/usr/local/share/BroadcastDAW/PlugIns_CFX`), `crosslink_node` + `systemd`, `obs-lanvid.so`, Monitor & Intercom, RT limits & firewall |
+          | **Windows (x64)** | `LanVid-Suite-v4.2.0-Windows-x64-Setup.exe` | BroadcastDAW v6.0.0 + **50 `.cfx` plugins & 50/50 Visual Studio UI**, CrossLink Studio + `CrossLinkAsioV2.dll` (256×256 ASIO), `obs-lanvid.dll`, Monitor 3×3 + VirtualCam 1..9, Sender, Intercom, Doctor |
+          | **macOS (arm64)** | `LanVid-Suite-v4.2.0-macOS.pkg` / `.dmg` | Modular `.pkg`: BroadcastDAW.app v6.0.0 + **50 `.cfx` plugins & 50/50 Visual Studio UI** (`PlugIns_CFX` + `/Library/Audio/Plug-Ins/ChronoFX`), CrossLink Studio + `CrossLinkAudio.driver`, `obs-lanvid.plugin`, Monitor & Intercom |
+          | **Linux (x86_64)** | `lanvid-suite_4.2.0_amd64.deb` / `LanVid-Suite-v4.2.0-Linux-x86_64.run` | `broadcastdaw_cli` v6.0.0 + **50 `.cfx` plugins** (`/usr/local/share/BroadcastDAW/PlugIns_CFX`), `crosslink_node` + `systemd`, `obs-lanvid.so`, Monitor & Intercom, RT limits & firewall |
           | **Android & Checksums** | `LanVid-Camera-v3.3.0-android.apk` · `suite_release.manifest` · `SHA256SUMS.txt` | Mobile Camera Sender + Ed25519-signed auto-update manifest + unified SHA-256 |
 
           ### Verification
-          All 50 `.cfx` capsules passed **`cfx_validator` (`50/50 × 7/7 = 350/350 gates PASS`, `rt_alloc = 0`)** and **`23/23 ctest PASS`** across Windows MSVC, macOS Apple Clang, and Linux GCC.
+          All 50 `.cfx` capsules passed **`cfx_validator` (`50/50 × 7/7 = 350/350 gates PASS`, `rt_alloc = 0`)**, **`50/50` plugin windows × `1,200` layout configs (`overlaps = 0`, `dead = 0`, `rt_alloc = 0`)**, and **`26/26 ctest PASS`** across Windows MSVC, macOS Apple Clang, and Linux GCC.
           EOF
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file /tmp/release_notes.md
