@@ -22,7 +22,7 @@ concurrency:
 jobs:
   build-macos-suite:
     name: Build & Verify macOS Suite v4.2.0 (.pkg + .dmg)
-    runs-on: macos-14
+    runs-on: macos-latest
     env:
       V: ${{ inputs.version || '3.4.0' }}
     steps:
