@@ -197,11 +197,15 @@ if [ "$SEL_CROSSLINK" -eq 1 ] && [ -d "$HERE/crosslink" ]; then
   run_priv cp "$HERE/crosslink/systemd/crosslink-node@.service" /etc/systemd/system/crosslink-node@.service
 fi
 
-# 3. BroadcastDAW v4.4.0-unified CLI
+# 3. BroadcastDAW v5.6.0 CLI + 50 Signed ChronoFX (.cfx) Plugins
 if [ "$SEL_DAW" -eq 1 ] && [ -d "$HERE/broadcastdaw" ]; then
-  echo "[INSTALL] BroadcastDAW v4.4.0-unified CLI -> $PREFIX/bin"
+  echo "[INSTALL] BroadcastDAW v5.6.0 CLI & 50 ChronoFX (.cfx) Plugins -> $PREFIX"
   run_priv cp "$HERE/broadcastdaw/bin/"* "$PREFIX/bin/"
-  run_priv chmod 0755 "$PREFIX/bin/broadcastdaw_cli" "$PREFIX/bin/daw_av_probe" 2>/dev/null || true
+  run_priv chmod 0755 "$PREFIX/bin/broadcastdaw_cli" "$PREFIX/bin/daw_av_probe" "$PREFIX/bin/cfx_pack" "$PREFIX/bin/cfx_validator" 2>/dev/null || true
+  if [ -d "$HERE/broadcastdaw/PlugIns_CFX" ]; then
+    run_priv mkdir -p "$PREFIX/share/BroadcastDAW/PlugIns_CFX"
+    run_priv cp "$HERE/broadcastdaw/PlugIns_CFX/"*.cfx "$PREFIX/share/BroadcastDAW/PlugIns_CFX/"
+  fi
 fi
 
 # 4. OBS Studio Plugin (system + user)
@@ -295,7 +299,7 @@ rm -f /usr/local/bin/crosslink_node /usr/local/bin/crosslink-virtual-sink \
       /etc/systemd/system/crosslink-node@.service /etc/systemd/system/lanvid-dsp.service \
       /etc/security/limits.d/99-crosslink-rt.conf /etc/sysctl.d/99-lanvid.conf /etc/ld.so.conf.d/lanvid-suite.conf \
       /usr/share/applications/lanvid-monitor.desktop /usr/share/applications/lanvid-intercom.desktop
-rm -rf /usr/share/obs/obs-plugins/obs-lanvid
+rm -rf /usr/share/obs/obs-plugins/obs-lanvid /usr/local/share/BroadcastDAW
 ldconfig 2>/dev/null || true
 echo '[OK] LanVid & CrossLink Studio Suite removed cleanly.'
 UEOF

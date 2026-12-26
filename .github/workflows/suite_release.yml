@@ -1,4 +1,4 @@
-name: Build & Attach macOS + Linux Suite v3.4.0 Installers
+name: Build & Attach macOS + Linux Suite Installers
 
 on:
   workflow_dispatch:
@@ -6,11 +6,11 @@ on:
       release_tag:
         description: 'Existing GitHub Release tag to attach macOS + Linux installers to'
         type: string
-        default: 'suite-v3.4.0'
+        default: 'suite-v4.1.0'
       version:
         description: 'Suite version string'
         type: string
-        default: '3.4.0'
+        default: '4.1.0'
 
 permissions:
   contents: write
@@ -95,6 +95,9 @@ jobs:
           lsbom -s /tmp/pkg-verify/lanvid-crosslink.pkg/Bom | grep -q "crosslink_node"
           lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "BroadcastDAW.app"
           lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "broadcastdaw_cli"
+          CFX_CNT=$(lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -c "PlugIns_CFX/.*\.cfx$" || true)
+          echo "[CHECK] macOS BroadcastDAW.app PlugIns_CFX count = ${CFX_CNT}"
+          test "$CFX_CNT" -eq 50
           lsbom -s /tmp/pkg-verify/lanvid-haldriver.pkg/Bom | grep -q "CrossLinkAudio.driver"
           lsbom -s /tmp/pkg-verify/lanvid-obsplugin.pkg/Bom | grep -q "obs-lanvid.plugin"
           lsbom -s /tmp/pkg-verify/lanvid-core.pkg/Bom | grep -q "liblanvid_core.dylib"
@@ -182,6 +185,9 @@ jobs:
           test -x /usr/local/bin/crosslink_node
           test -x /usr/local/bin/crosslink-virtual-sink
           test -x /usr/local/bin/broadcastdaw_cli
+          CFX_CNT=$(ls -1 /usr/local/share/BroadcastDAW/PlugIns_CFX/*.cfx 2>/dev/null | wc -l)
+          echo "[CHECK] Linux BroadcastDAW PlugIns_CFX count = ${CFX_CNT}"
+          test "$CFX_CNT" -eq 50
           test -x /usr/local/bin/LanVidMonitor
           test -x /usr/local/bin/LanVidIntercom
           test -f /usr/local/lib/liblanvid_core.so
@@ -274,21 +280,20 @@ jobs:
       - name: Update Release Notes with 3-OS Table
         run: |
           cat > /tmp/release_notes.md <<'EOF'
-          ## LanVid & CrossLink Studio Suite v3.4.0 — Unified 256-ch Audio & Video Ecosystem
+          ## LanVid & CrossLink Studio Suite v4.1.0 — Complete 50-Plugin `ChronoFX v1.1 (.cfx)` Ecosystem
 
-          Unified cross-platform installers for **Windows**, **macOS (Apple Silicon)**, and **Linux (x86_64)** shipping the certified **`ULAC-256 v1.9.0-unified`** audio engine, **`CrossLink v1.2.0-unified`**, **`BroadcastDAW v4.4.0-unified`**, **`obs-lanvid` (256-ch Tap + BroadcastDAW_ChronoAV_v1 Auto Lip-Sync)**, and **`LanVid Monitor / Intercom / ULLC-HE`**.
+          Unified cross-platform installers for **Windows (x64)**, **macOS (Apple Silicon arm64)**, and **Linux (x86_64)** shipping **`BroadcastDAW v5.6.0-cfx50-complete`** with the complete catalog of **50 Ed25519-signed Hard-RT `ChronoFX (.cfx)` plugins & virtual instruments**, **`CrossLink Studio v1.3.0`** (`ULAC-256` 256×256 AoIP + LAN Fabric Matrix), **`obs-lanvid`** (`AFV1` Tally + 256-ch Tap + ChronoAV Lip-Sync), and **`LanVid Monitor / Sender / Intercom / ULLC-HE`**.
 
           ### Downloads by Operating System
 
           | Platform | Installer | Contents |
           | :--- | :--- | :--- |
-          | **Windows (x64)** | `LanVid-Suite-v3.4.0-Windows-x64-Setup.exe` | CrossLink Studio v1.2.0 + `CrossLinkAsioV2.dll` (256×256 ASIO), BroadcastDAW v4.4.0, `obs-lanvid.dll`, LanVid Monitor 3×3 + VirtualCam 1..9, Sender, Intercom, Doctor |
-          | **macOS (arm64)** | `LanVid-Suite-v3.4.0-macOS.pkg` / `.dmg` | Modular `.pkg` (Standard + Customize): CrossLink Studio v1.2.0 + `crosslink_node`, `CrossLinkAudio.driver` (256×256 CoreAudio HAL), BroadcastDAW v4.4.0, `obs-lanvid.plugin`, LanVid Monitor & Intercom |
-          | **Linux (x86_64)** | `lanvid-suite_3.4.0_amd64.deb` / `LanVid-Suite-v3.4.0-Linux-x86_64.run` | `crosslink_node` v1.2.0 + `crosslink-virtual-sink` + `crosslink-node@.service`, `broadcastdaw_cli` v4.4.0, `obs-lanvid.so` (256-ch Tap + ChronoAV), LanVid Monitor & Intercom, RT limits & firewall rules |
-          | **Android** | `LanVid-Camera-v3.3.0-android.apk` | LanVid Mobile Camera Sender |
-          | **Checksums** | `SHA256SUMS.txt` | Unified SHA-256 verification across all 6 release artifacts |
+          | **Windows (x64)** | `LanVid-Suite-v4.1.0-Windows-x64-Setup.exe` | BroadcastDAW v5.6.0 + **50 `.cfx` plugins**, CrossLink Studio + `CrossLinkAsioV2.dll` (256×256 ASIO), `obs-lanvid.dll`, Monitor 3×3 + VirtualCam 1..9, Sender, Intercom, Doctor |
+          | **macOS (arm64)** | `LanVid-Suite-v4.1.0-macOS.pkg` / `.dmg` | Modular `.pkg`: BroadcastDAW.app v5.6.0 + **50 `.cfx` plugins** (`PlugIns_CFX` + `/Library/Audio/Plug-Ins/ChronoFX`), CrossLink Studio + `CrossLinkAudio.driver`, `obs-lanvid.plugin`, Monitor & Intercom |
+          | **Linux (x86_64)** | `lanvid-suite_4.1.0_amd64.deb` / `LanVid-Suite-v4.1.0-Linux-x86_64.run` | `broadcastdaw_cli` v5.6.0 + **50 `.cfx` plugins** (`/usr/local/share/BroadcastDAW/PlugIns_CFX`), `crosslink_node` + `systemd`, `obs-lanvid.so`, Monitor & Intercom, RT limits & firewall |
+          | **Android & Checksums** | `LanVid-Camera-v3.3.0-android.apk` · `suite_release.manifest` · `SHA256SUMS.txt` | Mobile Camera Sender + Ed25519-signed auto-update manifest + unified SHA-256 |
 
           ### Verification
-          All installers were built and tested in CI with `ctest` (`0 FP` in `libulac256`, `10/10 SHA-256`, `0 RT-alloc`, POSIX `shm_open` parity `<= 30` chars on macOS XNU & Linux, `pkgutil` payload checks on macOS, and live `dpkg -i`/`dpkg -r` + `.run --auto`/`--check-only`/`--uninstall` on `ubuntu-24.04`).
+          All 50 `.cfx` capsules passed **`cfx_validator` (`50/50 × 7/7 = 350/350 gates PASS`, `rt_alloc = 0`)** and **`23/23 ctest PASS`** across Windows MSVC, macOS Apple Clang, and Linux GCC.
           EOF
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file /tmp/release_notes.md

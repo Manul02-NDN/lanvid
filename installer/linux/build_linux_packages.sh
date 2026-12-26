@@ -134,6 +134,12 @@ cmake --build "$BUILD_ROOT/daw-build" --parallel "$NCPU"
 ctest --test-dir "$BUILD_ROOT/daw-build" --output-on-failure --repeat until-pass:2 \
   -E "^test_daw_crosslink_256ch_bitexact$"
 cp "$BUILD_ROOT/daw-build/broadcastdaw_cli" "$BUILD_ROOT/daw-build/daw_av_probe" "$STAGE/broadcastdaw/bin/"
+[ -f "$BUILD_ROOT/daw-build/cfx_pack" ] && cp "$BUILD_ROOT/daw-build/cfx_pack" "$STAGE/broadcastdaw/bin/"
+[ -f "$BUILD_ROOT/daw-build/cfx_validator" ] && cp "$BUILD_ROOT/daw-build/cfx_validator" "$STAGE/broadcastdaw/bin/"
+mkdir -p "$STAGE/broadcastdaw/PlugIns_CFX"
+if [ -d "$BUILD_ROOT/daw-build/PlugIns_CFX" ]; then
+  cp "$BUILD_ROOT/daw-build/PlugIns_CFX/"*.cfx "$STAGE/broadcastdaw/PlugIns_CFX/"
+fi
 
 # Helper script: crosslink-virtual-sink (PipeWire / PulseAudio / JACK helper)
 cat > "$STAGE/crosslink/bin/crosslink-virtual-sink" <<'VSEOF'
@@ -233,6 +239,10 @@ mkdir -p "$DEB_ROOT/DEBIAN" \
 cp "$STAGE/core/bin/"* "$DEB_ROOT/usr/local/bin/"
 cp "$STAGE/crosslink/bin/"* "$DEB_ROOT/usr/local/bin/"
 cp "$STAGE/broadcastdaw/bin/"* "$DEB_ROOT/usr/local/bin/"
+if [ -d "$STAGE/broadcastdaw/PlugIns_CFX" ]; then
+  mkdir -p "$DEB_ROOT/usr/local/share/BroadcastDAW/PlugIns_CFX"
+  cp "$STAGE/broadcastdaw/PlugIns_CFX/"*.cfx "$DEB_ROOT/usr/local/share/BroadcastDAW/PlugIns_CFX/"
+fi
 cp "$STAGE/tools/lanvid-doctor" "$DEB_ROOT/usr/local/bin/lanvid-doctor"
 cp -P "$STAGE/core/lib/"* "$DEB_ROOT/usr/local/lib/"
 cp "$STAGE/obs/obs-lanvid.so" "$DEB_ROOT/usr/lib/x86_64-linux-gnu/obs-plugins/obs-lanvid.so"
