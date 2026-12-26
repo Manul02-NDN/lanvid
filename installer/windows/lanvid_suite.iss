@@ -8,7 +8,7 @@
 ;   LanVid-Suite-v3.1.0-Windows-x64-Setup.exe /VERYSILENT /COMPONENTS="monitor,intercom,obs,crosslink,crosslink_asio,sysconfig"
 
 #ifndef AppVersion
-  #define AppVersion "5.0.0"
+  #define AppVersion "5.1.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\build-suite-windows\stage"
@@ -64,7 +64,7 @@ Name: "intercom";       Description: "LanVid Intercom v{#AppVersion} — Full-Du
 Name: "obs";            Description: "obs-lanvid v{#AppVersion} — OBS Studio Plugin (obs-lanvid.dll 256-ch Tap + ChronoAV Lip-Sync) & Control Center"; Types: auto video custom
 Name: "crosslink";      Description: "CrossLink Studio v1.2.0 + crosslink_node — 256x256 ULAC-256 AoIP, LAN MIDI2 Hub & 0.50ms Stage IEM"; Types: auto audio custom
 #ifdef HasBroadcastDAW
-Name: "broadcast_daw";  Description: "BroadcastDAW v6.3.0 + ChronoFX Studio Rack v1.0 + ChronoFX.clap (50/50 CLAP) + 50 Signed .cfx Plugins"; Types: auto audio custom
+Name: "broadcast_daw";  Description: "BroadcastDAW v6.4.0 (Mobile IEM Tab) + ChronoIEM Hub v2.3.0 + Android APK + ChronoFX Rack v1.0 + ChronoFX.clap (50/50)"; Types: auto audio custom
 #endif
 Name: "crosslink_asio"; Description: "CrossLink ASIO (ULAC-256) Driver — CrossLinkAsioV2.dll (256x256 + 64ch Legacy CLSID Proxy for REAPER/Cubase/Ableton)"; Types: auto audio custom
 Name: "sdk";            Description: "LanVid Video SDK + CrossLink Audio SDK (C/C++20, CMake, Python)"; Types: auto custom
