@@ -29,6 +29,7 @@ struct ReceiverConfig {
     bool enable_feedback = true;
     uint64_t feedback_interval_us = 100000;  // 100 ms
     double audio_target_ms = 12.0;           // 5-40 ms stereo audio jitter buffer target
+    uint8_t pipeline_profile = 0;            // 0 = STAGE_ULL (<=20 ms), 1 = BROADCAST_HQ (<=100 ms)
 };
 
 struct ClockSyncInfo {
@@ -98,6 +99,9 @@ public:
     ConcealMode conceal_mode() const { return assembler_.conceal_mode(); }
     void set_frame_timeout_us(uint64_t timeout_us) { assembler_.set_frame_timeout_us(timeout_us); }
     uint64_t frame_timeout_us() const { return assembler_.frame_timeout_us(); }
+    void set_pipeline_profile(uint8_t profile);
+    uint8_t pipeline_profile() const { return pipeline_profile_.load(std::memory_order_acquire); }
+    uint64_t nacks_sent() const { return nacks_sent_.load(std::memory_order_relaxed); }
 
     // Symmetric Return 3-State Tally (kTallyState v2, 3x immediate + 250 ms heartbeat on media socket).
     void set_tally_state(uint8_t tally_state, uint32_t lease_epoch = 0, uint8_t flags = 0,
@@ -115,6 +119,7 @@ private:
     void send_tally_packet(const Endpoint& ep, uint8_t state, uint32_t epoch, uint8_t flags,
                            uint16_t stream_id, uint8_t slot_idx, uint64_t now);
     void send_pli_now(uint64_t now);
+    void send_nack_now(const NackPayload& nack, uint8_t round, uint64_t now);
     void handle_pong(const uint8_t* payload, size_t len, uint32_t t4_us);
     void handle_datagram(const uint8_t* dgram, size_t n, const Endpoint& src, uint64_t now);
 
@@ -159,6 +164,8 @@ private:
     uint64_t fb_dec_cnt_ = 0;
     std::atomic<uint64_t> feedbacks_sent_{0};
     std::atomic<uint64_t> plis_sent_{0};
+    std::atomic<uint64_t> nacks_sent_{0};
+    std::atomic<uint8_t> pipeline_profile_{0};
 
     mutable std::mutex tally_mu_;
     bool tally_configured_ = false;

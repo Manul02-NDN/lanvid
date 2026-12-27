@@ -48,6 +48,16 @@ enum class VideoCodecOption(val id: Int, val title: String, val shortLabel: Stri
     DCT(0, "LanVid DCT", "DCT")
 }
 
+enum class PipelineProfileOption(val id: Int, val labelUa: String, val labelEn: String) {
+    STAGE_ULL(0, "Сцена / Ультранизька (<= 20 мс)", "Stage / Ultra-Low (<= 20 ms)"),
+    BROADCAST_HQ(1, "Ефір HQ / Макс. якість (<= 100 мс)", "Broadcast HQ / Max Quality (<= 100 ms)");
+
+    fun displayLabel(): String {
+        val lang = java.util.Locale.getDefault().language
+        return if (lang.equals("uk", ignoreCase = true) || lang.equals("ua", ignoreCase = true)) labelUa else labelEn
+    }
+}
+
 enum class ImageProfileOption(val id: Int, val labelUa: String, val labelEn: String) {
     LOW_LIGHT_CLEAN(0, "Чиста картинка / Слабке світло (Auto 3DNR)", "Low-Light Clean (Auto 3DNR)"),
     STUDIO_SHARP(1, "Студія / Макс. різкість", "Studio / Max Sharpness"),
@@ -107,6 +117,8 @@ data class HudUiState(
     val resolution: ResolutionPreset = ResolutionPreset.FHD_1080,
     val audioSource: AudioSourceOption = AudioSourceOption.MIC,
     val codec: VideoCodecOption = VideoCodecOption.ULLC,
+    val pipelineProfile: PipelineProfileOption = PipelineProfileOption.STAGE_ULL,
+    val gimbalMode: Boolean = false,
     val imageProfile: ImageProfileOption = ImageProfileOption.LOW_LIGHT_CLEAN,
     val ullcProfile: UllcBitrateProfile = UllcBitrateProfile.MBPS_40,
     val bitrateMbps: Double = 40.0,
@@ -539,8 +551,59 @@ fun ToolPanel(
                         } else ui.audioSource
                         onUpdate(ui.copy(codec = chosen, resolution = nextRes, source = nextSrc, audioSource = nextAud))
                     }
+                    val isUa = java.util.Locale.getDefault().language.let {
+                        it.equals("uk", ignoreCase = true) || it.equals("ua", ignoreCase = true)
+                    }
+                    SectionHeader(if (isUa) "Режим конвеєра (ARCH-03)" else "Pipeline Profile (ARCH-03)")
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PipelineProfileOption.entries.forEach { pp ->
+                            val sel = ui.pipelineProfile == pp
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .background(if (sel) Studio.accentSoft else Studio.surface2, RoundedCornerShape(11.dp))
+                                    .border(0.75.dp, if (sel) Studio.accent else Studio.border, RoundedCornerShape(11.dp))
+                                    .clickableNoRipple {
+                                        onUpdate(ui.copy(pipelineProfile = pp))
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    pp.displayLabel(),
+                                    style = Bm.sans(11.5.sp),
+                                    color = if (sel) Studio.text else Studio.text2
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .background(if (ui.gimbalMode) Studio.accentSoft else Studio.surface2, RoundedCornerShape(11.dp))
+                            .border(0.75.dp, if (ui.gimbalMode) Studio.accent else Studio.border, RoundedCornerShape(11.dp))
+                            .clickableNoRipple {
+                                onUpdate(ui.copy(gimbalMode = !ui.gimbalMode))
+                            }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (isUa) "На стабілізаторі / штативі (без EIS-кропу)"
+                            else "Gimbal / Tripod (No EIS Crop)",
+                            style = Bm.sans(11.5.sp),
+                            color = if (ui.gimbalMode) Studio.text else Studio.text2
+                        )
+                        Text(
+                            if (ui.gimbalMode) (if (isUa) "УВІМК" else "ON") else (if (isUa) "ВИМК" else "OFF"),
+                            style = Bm.sans(10.5.sp),
+                            color = if (ui.gimbalMode) Studio.accent else Studio.text2
+                        )
+                    }
                     SectionHeader(
-                        if (java.util.Locale.getDefault().language.equals("uk", ignoreCase = true)) {
+                        if (isUa) {
                             "Профіль зображення / ISP 3DNR"
                         } else {
                             "Image Profile / ISP 3DNR"

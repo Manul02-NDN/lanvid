@@ -46,8 +46,14 @@ public:
         height_ = cfg.height & ~1;
         if (width_ < 64 || height_ < 64) return false;
         fps_ = std::clamp(cfg.fps, 1.0, 240.0);
-        bitrate_kbps_ = std::clamp<uint32_t>(cfg.bitrate_kbps, 250u, 100000u);
+        pipeline_profile_ = cfg.pipeline_profile;
+        const uint32_t eff_br = (codec_ == VideoCodecId::kH265 && pipeline_profile_ == 1u)
+                                    ? compute_proportional_hevc_bitrate_kbps(
+                                          width_, height_, fps_, cfg.bitrate_kbps, pipeline_profile_)
+                                    : cfg.bitrate_kbps;
+        bitrate_kbps_ = std::clamp<uint32_t>(eff_br, 250u, 100000u);
         keyint_ = std::clamp<uint32_t>(cfg.keyframe_interval, 1u, 600u);
+        hevc_main10_active_ = false;
 
         CFMutableDictionaryRef enc_spec = CFDictionaryCreateMutable(
             kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -130,13 +136,29 @@ public:
         if (codec_ == VideoCodecId::kH264) {
             VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel,
                                  kVTProfileLevel_H264_High_AutoLevel);
+        } else if (pipeline_profile_ == 1u) {
+            // ARCH-03 Broadcast HQ: attempt HEVC Main10 with automatic zero-crash fallback to 8-bit Main.
+            OSStatus p_st = VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel,
+                                                 kVTProfileLevel_HEVC_Main10_AutoLevel);
+            if (p_st == noErr) {
+                hevc_main10_active_ = true;
+            } else {
+                VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel,
+                                     kVTProfileLevel_HEVC_Main_AutoLevel);
+            }
         } else {
             VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel,
                                  kVTProfileLevel_HEVC_Main_AutoLevel);
         }
 
         apply_bitrate(bitrate_kbps_);
-        VTCompressionSessionPrepareToEncodeFrames(session_);
+        OSStatus prep_st = VTCompressionSessionPrepareToEncodeFrames(session_);
+        if (prep_st != noErr && hevc_main10_active_) {
+            hevc_main10_active_ = false;
+            VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel,
+                                 kVTProfileLevel_HEVC_Main_AutoLevel);
+            VTCompressionSessionPrepareToEncodeFrames(session_);
+        }
 
         is_hardware_ = true;
 #if !TARGET_OS_IPHONE
@@ -147,7 +169,10 @@ public:
             CFRelease(using_hw);
         }
 #endif
-        backend_name_ = std::string("VideoToolbox ") + (codec_ == VideoCodecId::kH265 ? "HEVC" : "H264") +
+        backend_name_ = std::string("VideoToolbox ") +
+                        (codec_ == VideoCodecId::kH265
+                             ? (hevc_main10_active_ ? "HEVC Main10" : "HEVC")
+                             : "H264") +
                         (is_hardware_ ? " (HW)" : " (SW)");
         frame_index_ = 0;
         start_time_us_ = 0;
@@ -168,6 +193,9 @@ public:
         const int ys = int(CVPixelBufferGetBytesPerRowOfPlane(pb, 0));
         const int uvs = int(CVPixelBufferGetBytesPerRowOfPlane(pb, 1));
         packed_rgb_to_nv12(img, dst_y, ys, dst_uv, uvs);
+        if (pipeline_profile_ == 1u) {
+            apply_dark_block_micro_dither_y(dst_y, width_, height_, ys, frame_index_);
+        }
         CVPixelBufferUnlockBaseAddress(pb, 0);
 
         const bool ok = encode_pixel_buffer(pb, out);
@@ -188,6 +216,9 @@ public:
         const int ys = int(CVPixelBufferGetBytesPerRowOfPlane(pb, 0));
         const int uvs = int(CVPixelBufferGetBytesPerRowOfPlane(pb, 1));
         yuv420_to_nv12(yuv, width_, height_, dst_y, ys, dst_uv, uvs);
+        if (pipeline_profile_ == 1u) {
+            apply_dark_block_micro_dither_y(dst_y, width_, height_, ys, frame_index_);
+        }
         CVPixelBufferUnlockBaseAddress(pb, 0);
 
         const bool ok = encode_pixel_buffer(pb, out);
@@ -418,6 +449,8 @@ private:
     int64_t last_pts_us_ = -1;
     std::atomic<bool> force_idr_{true};
     bool is_hardware_ = true;
+    bool hevc_main10_active_ = false;
+    uint8_t pipeline_profile_ = 0;
     std::string backend_name_;
     std::mutex out_mu_;
     EncodedVideoPacket* current_out_ = nullptr;

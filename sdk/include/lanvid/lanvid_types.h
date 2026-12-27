@@ -469,6 +469,10 @@ static inline void lv_ullc_phys_color_telemetry_init(LV_UllcPhysColorTelemetry* 
 #define LV_COLOR_RANGE_FULL    0u /* Full 0..255 (420f / BT.709 Full) */
 #define LV_COLOR_RANGE_LIMITED 1u /* Limited/Narrow 16..235 (420v / Video Range) */
 
+/* ---- ARCH-03 Pipeline Profiles ---- */
+#define LV_PROFILE_STAGE_ULL    0u /* Stage / Ultra-Low Latency (<= 20 ms) */
+#define LV_PROFILE_BROADCAST_HQ 1u /* Broadcast HQ / Max Quality (<= 100 ms, Paced LVSP + Micro-ARQ + HEVC Main10) */
+
 typedef struct LV_UllcTallyUpdateCmd {
     uint16_t stream_id;
     uint8_t  slot_idx;

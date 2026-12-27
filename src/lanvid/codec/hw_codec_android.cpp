@@ -110,13 +110,16 @@ public:
         height_ = cfg.height & ~1;
         if (width_ < 64 || height_ < 64) return false;
         fps_ = std::clamp(int(cfg.fps + 0.5), 1, 120);
-        bitrate_kbps_ = std::clamp<uint32_t>(cfg.bitrate_kbps, 250u, 100000u);
+        pipeline_profile_ = cfg.pipeline_profile;
+        const uint32_t eff_br = (codec_ == VideoCodecId::kH265 && pipeline_profile_ == 1u)
+                                    ? compute_proportional_hevc_bitrate_kbps(
+                                          width_, height_, cfg.fps, cfg.bitrate_kbps, pipeline_profile_)
+                                    : cfg.bitrate_kbps;
+        bitrate_kbps_ = std::clamp<uint32_t>(eff_br, 250u, 100000u);
         keyint_ = cfg.keyframe_interval > 0 ? cfg.keyframe_interval : uint32_t(fps_ * 2);
+        hevc_main10_active_ = false;
 
-        codec_obj_ = AMediaCodec_createEncoderByType(android_mime(codec_));
-        if (!codec_obj_) return false;
-
-        auto make_fmt = [&](bool use_cbr) -> AMediaFormat* {
+        auto make_fmt = [&](bool use_cbr, bool try_main10) -> AMediaFormat* {
             AMediaFormat* f = AMediaFormat_new();
             AMediaFormat_setString(f, AMEDIAFORMAT_KEY_MIME, android_mime(codec_));
             AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_WIDTH, width_);
@@ -128,6 +131,9 @@ public:
             AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, i_sec);
             // CBR bounds Wi-Fi IDR burst spikes (fallback if OEM rejects bitrate-mode=2).
             if (use_cbr) AMediaFormat_setInt32(f, "bitrate-mode", 2);  // BITRATE_MODE_CBR
+            if (codec_ == VideoCodecId::kH265 && try_main10) {
+                AMediaFormat_setInt32(f, "profile", 2);  // MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+            }
             AMediaFormat_setInt32(f, "operating-rate", fps_);
             // Camera2 YUV_420_888 outputs full-range BT.709; tag VUI so OBS/VideoToolbox do not
             // crush shadows/highlights by assuming limited range!
@@ -140,25 +146,40 @@ public:
             return f;
         };
 
-        AMediaFormat* fmt = make_fmt(true);
-        media_status_t st = AMediaCodec_configure(codec_obj_, fmt, nullptr, nullptr,
-                                                  AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
-        AMediaFormat_delete(fmt);
-        if (st != AMEDIA_OK) {
-            AMediaFormat* fallback = make_fmt(false);
-            st = AMediaCodec_configure(codec_obj_, fallback, nullptr, nullptr,
-                                       AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
-            AMediaFormat_delete(fallback);
+        auto try_configure_start = [&](bool use_cbr, bool try_main10) -> bool {
+            if (codec_obj_) {
+                if (started_) AMediaCodec_stop(codec_obj_);
+                AMediaCodec_delete(codec_obj_);
+                codec_obj_ = nullptr;
+                started_ = false;
+            }
+            codec_obj_ = AMediaCodec_createEncoderByType(android_mime(codec_));
+            if (!codec_obj_) return false;
+            AMediaFormat* f = make_fmt(use_cbr, try_main10);
+            const media_status_t st = AMediaCodec_configure(codec_obj_, f, nullptr, nullptr,
+                                                            AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
+            AMediaFormat_delete(f);
+            if (st != AMEDIA_OK) return false;
+            if (AMediaCodec_start(codec_obj_) != AMEDIA_OK) return false;
+            started_ = true;
+            return true;
+        };
+
+        bool configured = false;
+        const bool want_main10 = (codec_ == VideoCodecId::kH265 && pipeline_profile_ == 1u);
+        if (want_main10) {
+            if (try_configure_start(true, true) || try_configure_start(false, true)) {
+                configured = true;
+                hevc_main10_active_ = true;
+            }
         }
-        if (st != AMEDIA_OK) {
+        if (!configured) {
+            configured = try_configure_start(true, false) || try_configure_start(false, false);
+        }
+        if (!configured) {
             shutdown();
             return false;
         }
-        if (AMediaCodec_start(codec_obj_) != AMEDIA_OK) {
-            shutdown();
-            return false;
-        }
-        started_ = true;
 
         // Query hardware encoder's aligned input stride, slice-height, and color format at runtime
         // (critical on Pixel/Exynos/Qualcomm where 1920x1080 uses slice-height=1088 and 1080x1920
@@ -186,7 +207,10 @@ public:
                             android_mime(codec_), width_, height_, in_stride_, in_slice_h_,
                             in_color_format_);
         backend_name_ = std::string("Android MediaCodec ") +
-                        (codec_ == VideoCodecId::kH265 ? "HEVC" : "H264") + " (HW)";
+                        (codec_ == VideoCodecId::kH265
+                             ? (hevc_main10_active_ ? "HEVC Main10" : "HEVC")
+                             : "H264") +
+                        " (HW)";
         frame_index_ = 0;
         start_time_us_ = 0;
         last_pts_us_ = -1;
@@ -207,6 +231,9 @@ public:
         const size_t nv12_full_sz = y_plane_sz + size_t(in_stride_) * size_t(uv_rows_full);
         if (nv12_.size() != nv12_full_sz) nv12_.assign(nv12_full_sz, 128);
         packed_rgb_to_nv12(img, nv12_.data(), in_stride_, nv12_.data() + y_plane_sz, in_stride_);
+        if (pipeline_profile_ == 1u) {
+            apply_dark_block_micro_dither_y(nv12_.data(), width_, height_, in_stride_, frame_index_);
+        }
         pad_nv12_edges(nv12_.data(), nv12_.data() + y_plane_sz, width_, height_, in_stride_,
                        in_slice_h_, uv_rows_full);
         if (in_color_format_ == 19) {
@@ -230,6 +257,9 @@ public:
         if (nv12_.size() != nv12_full_sz) nv12_.assign(nv12_full_sz, 128);
         yuv420_to_nv12(yuv, width_, height_, nv12_.data(), in_stride_, nv12_.data() + y_plane_sz,
                        in_stride_);
+        if (pipeline_profile_ == 1u) {
+            apply_dark_block_micro_dither_y(nv12_.data(), width_, height_, in_stride_, frame_index_);
+        }
         pad_nv12_edges(nv12_.data(), nv12_.data() + y_plane_sz, width_, height_, in_stride_,
                        in_slice_h_, uv_rows_full);
         if (in_color_format_ == 19) {
@@ -372,6 +402,8 @@ private:
     AMediaCodec* codec_obj_ = nullptr;
     bool started_ = false;
     bool warned_small_input_ = false;
+    bool hevc_main10_active_ = false;
+    uint8_t pipeline_profile_ = 0;
     int width_ = 0;
     int height_ = 0;
     int in_stride_ = 0;
@@ -419,7 +451,10 @@ public:
         started_ = true;
         color_format_ = 21;  // assume semi-planar NV12 until output format reports otherwise
         backend_name_ = std::string("Android MediaCodec ") +
-                        (codec_ == VideoCodecId::kH265 ? "HEVC" : "H264") + " (HW)";
+                        (codec_ == VideoCodecId::kH265
+                             ? (hevc_main10_active_ ? "HEVC Main10" : "HEVC")
+                             : "H264") +
+                        " (HW)";
         return true;
     }
 

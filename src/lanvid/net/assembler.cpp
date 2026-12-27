@@ -184,6 +184,9 @@ void FrameAssembler::init_slot(FrameSlot& slot, const PacketHeader& h, uint64_t 
     slot.frame_id = h.frame_id;
     slot.sender_ts_us = h.timestamp_us;
     slot.first_arrival_us = now_us;
+    slot.last_pkt_arrival_us = now_us;
+    slot.last_nack_us = 0;
+    slot.nack_rounds_sent = 0;
     slot.total_slices = h.total_slices;
     slot.codec = packet_codec_id(h.flags);
     slot.is_keyframe = (h.flags & kFlagKeyFrame) != 0;
@@ -215,6 +218,7 @@ void FrameAssembler::ensure_slice_initialized(SliceSlot& ss, uint16_t frag_count
     ss.last_frag_size = 0;
     ss.has_deferred_last = false;
     ss.frag_bitmap.assign((size_t(frag_count) + 7) / 8, 0);
+    ss.frag_nack_rounds.assign(frag_count, 0);
     ss.frag_lens.assign(frag_count, 0);
 }
 
@@ -1089,6 +1093,7 @@ void FrameAssembler::ingest_video_packet(const PacketHeader& h, const uint8_t* p
     }
     if (h.flags & kFlagKeyFrame) slot.is_keyframe = true;
     if (h.flags & kFlagCodecConfig) slot.has_codec_config = true;
+    slot.last_pkt_arrival_us = now_us;
 
     SliceSlot& ss = slot.slices[h.slice_id];
     const auto cur_state = SliceState(ss.state.load(std::memory_order_acquire));
@@ -1137,13 +1142,90 @@ void FrameAssembler::ingest_video_packet(const PacketHeader& h, const uint8_t* p
         ss.fec_parities.push_back(std::move(entry));
         try_fec_recover(slot, ss, h.slice_id, now_us);
     } else {
+        if (h.frag_index > ss.highest_frag_seen) ss.highest_frag_seen = h.frag_index;
         insert_data_fragment(slot, ss, h.slice_id, h.frag_index, payload, h.payload_size, now_us);
     }
 
+    poll_micro_arq(now_us);
     try_finalize_ready(now_us);
 }
 
+void FrameAssembler::poll_micro_arq(uint64_t now_us) {
+    if (pipeline_profile_.load(std::memory_order_acquire) != 1u || !on_nack_) return;
+    const auto ordered = active_slots_sorted();
+    if (ordered.empty()) return;
+
+    const uint32_t newest_fid = slots_[ordered.back()].frame_id;
+    for (size_t pos = 0; pos < ordered.size(); ++pos) {
+        FrameSlot& s = slots_[ordered[pos]];
+        if (!s.active) continue;
+
+        const bool newer_frame_arrived = frame_newer(newest_fid, s.frame_id);
+        const uint64_t age_us = (now_us >= s.first_arrival_us) ? (now_us - s.first_arrival_us) : 0ull;
+        const uint64_t idle_us = (now_us >= s.last_pkt_arrival_us) ? (now_us - s.last_pkt_arrival_us) : 0ull;
+        // Stay within the 22 ms playout buffer budget for Micro-ARQ rounds.
+        if (age_us > 22000ull) continue;
+        // Allow retry of previously NACKed fragments only after RTT cooldown (2.5 ms).
+        const bool can_retry_round2 =
+            (s.last_nack_us == 0ull || (now_us >= s.last_nack_us && (now_us - s.last_nack_us) >= 2500ull));
+
+        const bool check_tail = newer_frame_arrived || idle_us >= 2500ull;
+        bool sent_any = false;
+        uint8_t max_round_sent = 1u;
+
+        for (uint16_t sid = 0; sid < s.total_slices; ++sid) {
+            SliceSlot& ss = s.slices[sid];
+            if (SliceState(ss.state.load(std::memory_order_acquire)) != SliceState::kPartial) continue;
+            if (ss.frag_count == 0u || ss.frags_received >= ss.frag_count) continue;
+            if (ss.frag_nack_rounds.size() < ss.frag_count) continue;
+
+            // Only scan up to highest_frag_seen while frame is actively streaming; scan full
+            // frag_count once the tail has gone idle or a newer frame has arrived.
+            const uint16_t scan_limit =
+                check_tail ? ss.frag_count
+                           : uint16_t(std::min<uint32_t>(ss.frag_count, uint32_t(ss.highest_frag_seen)));
+            if (scan_limit == 0u) continue;
+            if (!check_tail && age_us < 1500ull && ss.highest_frag_seen < 3u) continue;
+
+            for (uint16_t base = 0; base < scan_limit; base = uint16_t(base + 64u)) {
+                uint64_t mask = 0ull;
+                uint8_t win_round = 1u;
+                const uint16_t end = uint16_t(std::min<uint32_t>(scan_limit, uint32_t(base) + 64u));
+                for (uint16_t fi = base; fi < end; ++fi) {
+                    if ((ss.frag_bitmap[fi >> 3] & uint8_t(1u << (fi & 7u))) != 0u) continue;
+                    // Small 2-packet reorder guard for interior gaps when frame is still streaming.
+                    if (!check_tail && (ss.highest_frag_seen - fi) < 2u && idle_us < 1500ull) {
+                        continue;
+                    }
+                    const uint8_t prev_r = ss.frag_nack_rounds[fi];
+                    if (prev_r >= 2u) continue;  // max 2 retransmit rounds per missing fragment
+                    if (prev_r == 1u && !can_retry_round2) continue;
+                    ss.frag_nack_rounds[fi] = uint8_t(prev_r + 1u);
+                    if (uint8_t(prev_r + 1u) > win_round) win_round = uint8_t(prev_r + 1u);
+                    mask |= (1ull << (fi - base));
+                }
+                if (mask != 0ull) {
+                    NackPayload nack{};
+                    nack.frame_id = s.frame_id;
+                    nack.slice_id = sid;
+                    nack.base_frag_index = base;
+                    nack.missing_mask = mask;
+                    on_nack_(nack, win_round);
+                    sent_any = true;
+                    if (win_round > max_round_sent) max_round_sent = win_round;
+                }
+            }
+        }
+
+        if (sent_any) {
+            if (max_round_sent > s.nack_rounds_sent) s.nack_rounds_sent = max_round_sent;
+            s.last_nack_us = now_us;
+        }
+    }
+}
+
 void FrameAssembler::poll(uint64_t now_us) {
+    poll_micro_arq(now_us);
     try_finalize_ready(now_us);
     fold_vdec_feedback(now_us);
 }

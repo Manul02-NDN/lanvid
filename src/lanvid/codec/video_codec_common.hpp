@@ -55,6 +55,17 @@ void annexb_normalize_access_unit(VideoCodecId codec, std::vector<uint8_t>& bits
                                   std::vector<uint8_t>& cached_params, bool& is_keyframe,
                                   bool& has_codec_config);
 
+// ---- ARCH-03 Broadcast HQ Proportional Bitrate Scaling & Dark-Block Micro-Dither ----
+// Scales HEVC target bitrate proportionally by resolution area and FPS in Broadcast HQ mode:
+//   1080p30 -> ~18 Mbps (16..20 Mbps), 1080p60 -> ~27 Mbps (24..30 Mbps), 720p30 -> ~10 Mbps (9..12 Mbps).
+uint32_t compute_proportional_hevc_bitrate_kbps(int width, int height, double fps,
+                                                uint32_t requested_kbps, uint8_t pipeline_profile);
+
+// Temporally-animated +-0.5 LSB blue-noise micro-dither on dark luma pixels (17 <= Y < 52)
+// to prevent frozen dark HEVC skip-blocks in Broadcast HQ mode (integer-only, rt_alloc == 0).
+void apply_dark_block_micro_dither_y(uint8_t* y_plane, int width, int height, int y_stride,
+                                     uint64_t frame_index) noexcept;
+
 // ---- Platform Backend Hooks (implemented per OS) ----
 std::unique_ptr<IVideoEncoder> create_platform_video_encoder(VideoCodecId codec,
                                                              const VideoEncoderConfig& cfg);

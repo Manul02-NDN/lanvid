@@ -31,6 +31,22 @@ enum ProTallyState: Int, CaseIterable, Codable {
     }
 }
 
+enum PipelineProfileMode: Int, CaseIterable, Identifiable, Codable {
+    case stageUll = 0
+    case broadcastHq = 1
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .stageUll:
+            return tr("Сцена / Ультранизька (<= 20 мс)", "Stage / Ultra-Low (<= 20 ms)")
+        case .broadcastHq:
+            return tr("Ефір HQ / Макс. якість (<= 100 мс)", "Broadcast HQ / Max Quality (<= 100 ms)")
+        }
+    }
+}
+
 enum ImageProfileMode: Int, CaseIterable, Identifiable, Codable {
     case lowLightClean = 0
     case studioSharp = 1

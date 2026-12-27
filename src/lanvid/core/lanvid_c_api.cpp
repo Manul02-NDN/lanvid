@@ -120,6 +120,7 @@ struct LvSenderHandle {
     std::atomic<int> override_quality{0};
     std::atomic<uint8_t> image_profile{LV_IMAGE_PROFILE_LOW_LIGHT_CLEAN};
     std::atomic<uint8_t> color_range{LV_COLOR_RANGE_FULL};
+    std::atomic<uint8_t> pipeline_profile{LV_PROFILE_STAGE_ULL};
     std::atomic<uint32_t> sensor_iso{0};
     std::atomic<double> capture_actual_fps{0.0};
     std::atomic<bool> adaptive_enabled{false};
@@ -208,6 +209,7 @@ struct LvReceiverHandle {
     std::atomic<int> state{LV_STATE_STOPPED};
     std::atomic<float> volume{1.0f};
     std::atomic<bool> audio_started{false};
+    std::atomic<uint8_t> pipeline_profile{LV_PROFILE_STAGE_ULL};
     bool connected_notified = false;
 
     std::mutex cb_mu;
@@ -645,6 +647,7 @@ int lv_sdk_sender_start(LvSenderHandle* handle, const LV_SenderConfig* cfg) {
     handle->override_quality.store(0, std::memory_order_relaxed);
     handle->adaptive_enabled.store(cfg->adaptive_quality != 0, std::memory_order_relaxed);
 
+    scfg.pipeline_profile = handle->pipeline_profile.load(std::memory_order_acquire);
     auto s = std::make_unique<lv::UdpSender>(scfg);
     if (!s->init()) {
         handle->state.store(LV_STATE_ERROR, std::memory_order_release);
@@ -974,6 +977,17 @@ int lv_sender_set_stream_id(LvSenderHandle* handle, uint16_t stream_id) {
     return LV_OK;
 }
 
+int lv_sender_set_pipeline_profile(LvSenderHandle* handle, uint8_t profile) {
+    if (!handle) return LV_ERR_INVALID_ARG;
+    const uint8_t p = (profile != 0u) ? LV_PROFILE_BROADCAST_HQ : LV_PROFILE_STAGE_ULL;
+    handle->pipeline_profile.store(p, std::memory_order_release);
+    LV_LIVE_LOCK(handle);
+    if (handle->sender) {
+        handle->sender->set_pipeline_profile(p);
+    }
+    return LV_OK;
+}
+
 int lv_sender_get_stream_stats(LvSenderHandle* handle, LV_StreamStats* out) {
     if (!handle || !out) return LV_ERR_INVALID_ARG;
     std::memset(out, 0, sizeof(*out));
@@ -1094,6 +1108,7 @@ int lv_sdk_receiver_start(LvReceiverHandle* handle, const LV_ReceiverConfig* cfg
                                       ? lv::PixelOrder::kRGBA
                                       : lv::PixelOrder::kBGRA;
     rcfg.audio_target_ms = cfg->audio_target_ms > 0.0 ? cfg->audio_target_ms : 12.0;
+    rcfg.pipeline_profile = handle->pipeline_profile.load(std::memory_order_acquire);
 
     return handle->start_common(rcfg, cfg->enable_os_audio != 0, cfg->enable_discovery != 0,
                                 cfg->discovery_port, cfg->device_name);
@@ -2003,6 +2018,17 @@ int lv_receiver_set_tally_state(LvReceiverHandle* handle, uint8_t tally_state,
     LV_LIVE_LOCK(handle);
     if (!handle->receiver) return LV_ERR_NOT_RUNNING;
     handle->receiver->set_tally_state(tally_state, lease_epoch, flags);
+    return LV_OK;
+}
+
+int lv_receiver_set_pipeline_profile(LvReceiverHandle* handle, uint8_t profile) {
+    if (!handle) return LV_ERR_INVALID_ARG;
+    const uint8_t p = (profile != 0u) ? LV_PROFILE_BROADCAST_HQ : LV_PROFILE_STAGE_ULL;
+    handle->pipeline_profile.store(p, std::memory_order_release);
+    LV_LIVE_LOCK(handle);
+    if (handle->receiver) {
+        handle->receiver->set_pipeline_profile(p);
+    }
     return LV_OK;
 }
 

@@ -12,6 +12,7 @@
 #include <android/native_window_jni.h>
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 #include <EGL/egl.h>
@@ -49,6 +50,7 @@ namespace {
 std::shared_mutex g_sender_mu;
 LvSenderHandle* g_sender = nullptr;
 std::atomic<bool> g_sender_running{false};
+std::atomic<uint8_t> g_pipeline_profile{LV_PROFILE_STAGE_ULL};
 
 std::mutex g_receiver_mu;
 LvReceiverHandle* g_receiver = nullptr;
@@ -292,6 +294,9 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeStartSender(
     sc.q_max = 85;
     sc.threads = 0;
     const bool ok = lv_sdk_sender_start(g_sender, &sc) == LV_OK;
+    if (ok) {
+        lv_sender_set_pipeline_profile(g_sender, g_pipeline_profile.load(std::memory_order_acquire));
+    }
     g_sender_running.store(ok, std::memory_order_release);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
@@ -314,6 +319,11 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativePushYuv420(
     JNIEnv* env, jclass, jobject y_buf, jobject u_buf, jobject v_buf, jint width, jint height,
     jint y_stride, jint u_stride, jint v_stride, jint uv_pixel_stride, jint rotation_deg,
     jboolean mirror_h, jlong timestamp_us) {
+    thread_local bool tx_prio_elevated = false;
+    if (!tx_prio_elevated) {
+        (void)setpriority(PRIO_PROCESS, 0, -10);
+        tx_prio_elevated = true;
+    }
     if (!g_sender_running.load(std::memory_order_acquire) || !y_buf || !u_buf || !v_buf ||
         width <= 0 || height <= 0 || y_stride < width || u_stride <= 0 || v_stride <= 0)
         return JNI_FALSE;
@@ -744,6 +754,16 @@ JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeSetSenderFps(JNIEn
     std::shared_lock<std::shared_mutex> lk(g_sender_mu);
     if (g_sender && g_sender_running.load(std::memory_order_acquire)) {
         lv_sender_set_fps(g_sender, double(std::clamp(int(fps), 15, 120)));
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeSetPipelineProfile(JNIEnv*, jclass,
+                                                                                 jint profile) {
+    const uint8_t p = (profile != 0) ? LV_PROFILE_BROADCAST_HQ : LV_PROFILE_STAGE_ULL;
+    g_pipeline_profile.store(p, std::memory_order_release);
+    std::shared_lock<std::shared_mutex> lk(g_sender_mu);
+    if (g_sender) {
+        lv_sender_set_pipeline_profile(g_sender, p);
     }
 }
 
@@ -1819,6 +1839,11 @@ void release_aimage_cb(void* ctx) noexcept {
 }
 
 void on_ahb_image_available(void*, AImageReader* reader) {
+    thread_local bool ahb_prio_elevated = false;
+    if (!ahb_prio_elevated) {
+        (void)setpriority(PRIO_PROCESS, 0, -10);
+        ahb_prio_elevated = true;
+    }
     std::unique_lock<std::mutex> cb_lk(g_ahb_cb_mu);
     if (!g_ahb_active.load(std::memory_order_acquire) || !reader || reader != g_ahb_reader) {
         return;

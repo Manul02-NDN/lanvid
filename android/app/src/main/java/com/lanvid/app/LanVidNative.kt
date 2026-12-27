@@ -142,6 +142,8 @@ object LanVidNative {
 
     @JvmStatic external fun nativeSetAudioLatencyMs(latencyMs: Int)
 
+    @JvmStatic external fun nativeSetPipelineProfile(profile: Int)
+
     @JvmStatic external fun nativeStopSender()
 
     @JvmStatic external fun nativePushYuv420(

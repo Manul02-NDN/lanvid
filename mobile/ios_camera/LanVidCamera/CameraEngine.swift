@@ -765,13 +765,34 @@ final class CameraEngine: NSObject, ObservableObject {
                 codec = .hevc
             }
             if let cam = primaryDevice {
-                let wantLowLightShutter = (imageProfile == .lowLightClean)
                 let curFps = fps
                 sessionQueue.async {
                     Self.applyFormatAndFrameRate(to: cam, format: nil, targetFps: curFps, hwZoom: nil,
-                                                 allowLowLight30Shutter: wantLowLightShutter)
+                                                 allowLowLight30Shutter: false)
                 }
             }
+        }
+    }
+    @Published var pipelineProfile: PipelineProfileMode = PipelineProfileMode(
+        rawValue: UserDefaults.standard.integer(forKey: "cam_pipeline_profile_v1")
+    ) ?? .stageUll {
+        didSet {
+            guard oldValue != pipelineProfile else { return }
+            UserDefaults.standard.set(pipelineProfile.rawValue, forKey: "cam_pipeline_profile_v1")
+            let prof = UInt8(pipelineProfile.rawValue)
+            senderLock.lock()
+            if let s = senderHandle {
+                lv_sender_set_pipeline_profile(s, prof)
+            }
+            senderLock.unlock()
+        }
+    }
+    @Published var gimbalMode: Bool = UserDefaults.standard.bool(forKey: "cam_gimbal_mode_v1") {
+        didSet {
+            guard oldValue != gimbalMode else { return }
+            UserDefaults.standard.set(gimbalMode, forKey: "cam_gimbal_mode_v1")
+            let effectiveLevel: StabilizationLevel = gimbalMode ? .off : stabilizationLevel
+            applyStabilizationToActiveSessions(effectiveLevel)
         }
     }
     private nonisolated(unsafe) var imageProfileRaw: UInt8 = 0
@@ -1529,18 +1550,19 @@ final class CameraEngine: NSObject, ObservableObject {
     func setStabilizationLevel(_ level: StabilizationLevel) {
         stabilizationLevel = level
         selectionFeedback.selectionChanged()
+        let effectiveLevel: StabilizationLevel = gimbalMode ? .off : level
         if isDemoMode {
-            activeHardwareStabilization = level
-            showTouchToast(tr("Стабілізація: ", "Stabilization: ") + level.title, icon: level.systemIcon)
+            activeHardwareStabilization = effectiveLevel
+            showTouchToast(tr("Стабілізація: ", "Stabilization: ") + effectiveLevel.title, icon: effectiveLevel.systemIcon)
             return
         }
-        applyStabilizationToActiveSessions(level)
-        showTouchToast(tr("Стабілізація: ", "Stabilization: ") + level.title, icon: level.systemIcon)
+        applyStabilizationToActiveSessions(effectiveLevel)
+        showTouchToast(tr("Стабілізація: ", "Stabilization: ") + effectiveLevel.title, icon: effectiveLevel.systemIcon)
     }
 
     /// Synchronizes AVCaptureVideoPreviewLayer connection stabilization on sessionQueue right after UIView attachment.
     func syncPreviewLayerStabilization() {
-        let level = stabilizationLevel
+        let level: StabilizationLevel = gimbalMode ? .off : stabilizationLevel
         sessionQueue.async { [weak self] in
             guard let self else { return }
             let fmt = self.primaryDevice?.activeFormat
@@ -3263,6 +3285,7 @@ final class CameraEngine: NSObject, ObservableObject {
             cfg.adaptive_quality = adaptiveQuality ? 1 : 0
             cfg.keyframe_interval = UInt32(max(48, fps * 2))
 
+            lv_sender_set_pipeline_profile(s, UInt8(pipelineProfile.rawValue))
             let rc = lv_sdk_sender_start(s, &cfg)
             if rc == LV_OK.rawValue {
                 senderLock.lock()
@@ -4331,11 +4354,12 @@ final class CameraEngine: NSObject, ObservableObject {
             if dev.activeFormat.videoSupportedFrameRateRanges.contains(where: {
                 $0.minFrameRate <= desired + 0.01 && desired <= $0.maxFrameRate + 0.01
             }) {
-                let minDur = CMTime(value: 1, timescale: CMTimeScale(targetFps))
-                let maxFpsForShutter = (allowLowLight30Shutter && targetFps > 30) ? 30 : targetFps
-                let maxDur = CMTime(value: 1, timescale: CMTimeScale(maxFpsForShutter))
-                dev.activeVideoMinFrameDuration = minDur
-                dev.activeVideoMaxFrameDuration = maxDur
+                // ARCH-03: Lock activeVideoMinFrameDuration == activeVideoMaxFrameDuration == 1/targetFps
+                // during active stream so AVFoundation never stretches exposure and drops below 30/60 fps.
+                let _ = allowLowLight30Shutter
+                let lockedDur = CMTime(value: 1, timescale: Int32(targetFps))
+                dev.activeVideoMinFrameDuration = lockedDur
+                dev.activeVideoMaxFrameDuration = lockedDur
             }
             if let hwZoom {
                 let clamped = max(dev.minAvailableVideoZoomFactor, min(dev.activeFormat.videoMaxZoomFactor, hwZoom))

@@ -792,8 +792,13 @@ public:
         height_ = cfg.height & ~1;
         if (width_ < 64 || height_ < 64) return false;
         fps_num_ = uint32_t(std::clamp(int(cfg.fps + 0.5), 1, 240));
-        bitrate_kbps_ = std::clamp<uint32_t>(cfg.bitrate_kbps, 250u, 100000u);
+        const uint32_t eff_br = (codec_ == VideoCodecId::kH265 && cfg.pipeline_profile == 1u)
+                                    ? compute_proportional_hevc_bitrate_kbps(
+                                          width_, height_, cfg.fps, cfg.bitrate_kbps, cfg.pipeline_profile)
+                                    : cfg.bitrate_kbps;
+        bitrate_kbps_ = std::clamp<uint32_t>(eff_br, 250u, 100000u);
         keyint_ = std::clamp<uint32_t>(cfg.keyframe_interval, 1u, 600u);
+        hevc_main10_active_ = false;
 
         MFT_REGISTER_TYPE_INFO out_info{MFMediaType_Video, codec_subtype(codec_)};
         const auto candidates =
@@ -843,6 +848,9 @@ public:
         BYTE* dst = nullptr;
         if (FAILED(buf->Lock(&dst, nullptr, nullptr)) || !dst) return false;
         packed_rgb_to_nv12(img, dst, width_, dst + size_t(width_) * size_t(height_), width_);
+        if (cfg_.pipeline_profile == 1u) {
+            apply_dark_block_micro_dither_y(dst, width_, height_, width_, frame_index_);
+        }
         buf->Unlock();
         buf->SetCurrentLength(DWORD(nv12_size));
         sample->AddBuffer(buf.Get());
@@ -862,6 +870,9 @@ public:
         if (FAILED(buf->Lock(&dst, nullptr, nullptr)) || !dst) return false;
         yuv420_to_nv12(yuv, width_, height_, dst, width_, dst + size_t(width_) * size_t(height_),
                        width_);
+        if (cfg_.pipeline_profile == 1u) {
+            apply_dark_block_micro_dither_y(dst, width_, height_, width_, frame_index_);
+        }
         buf->Unlock();
         buf->SetCurrentLength(DWORD(nv12_size));
         sample->AddBuffer(buf.Get());
@@ -952,13 +963,24 @@ private:
         MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, UINT32(width_), UINT32(height_));
         MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps_num_, 1);
         MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        hevc_main10_active_ = false;
         if (codec_ == VideoCodecId::kH264) {
             out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
+            hr = mft->SetOutputType(out_id, out_type.Get(), 0);
+        } else if (cfg_.pipeline_profile == 1u) {
+            // ARCH-03 Broadcast HQ: attempt HEVC Main10 with automatic zero-crash fallback to 8-bit Main.
+            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_10);
+            hr = mft->SetOutputType(out_id, out_type.Get(), 0);
+            if (SUCCEEDED(hr)) {
+                hevc_main10_active_ = true;
+            } else {
+                out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
+                hr = mft->SetOutputType(out_id, out_type.Get(), 0);
+            }
         } else {
             out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
+            hr = mft->SetOutputType(out_id, out_type.Get(), 0);
         }
-
-        hr = mft->SetOutputType(out_id, out_type.Get(), 0);
         if (FAILED(hr)) {
             out_type->DeleteItem(MF_MT_MPEG2_PROFILE);
             hr = mft->SetOutputType(out_id, out_type.Get(), 0);
@@ -1042,6 +1064,7 @@ private:
         frame_index_ = 0;
         force_idr_.store(true, std::memory_order_relaxed);
         backend_name_ = cand.name +
+                        (hevc_main10_active_ ? " Main10" : "") +
                         (use_d3d_surfaces_ ? " (D3D11 HW)" : (is_hardware_ ? " (HW)" : " (SW)"));
         return true;
     }
@@ -1237,6 +1260,7 @@ private:
     MFT_OUTPUT_STREAM_INFO out_stream_info_{};
     bool is_async_ = false;
     bool is_hardware_ = false;
+    bool hevc_main10_active_ = false;
     int pending_need_input_ = 0;
     uint64_t frame_index_ = 0;
     std::atomic<bool> force_idr_{true};
@@ -1719,6 +1743,7 @@ private:
     MFT_OUTPUT_STREAM_INFO out_stream_info_{};
     bool is_async_ = false;
     bool is_hardware_ = false;
+    bool hevc_main10_active_ = false;
     int pending_need_input_ = 0;
     uint64_t frame_index_ = 0;
     std::string backend_name_;

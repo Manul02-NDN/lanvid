@@ -16,6 +16,7 @@ bool is_valid_lanvid_packet_type(PacketType t) {
         case PacketType::kAudio:
         case PacketType::kFeedback:
         case PacketType::kPong:
+        case PacketType::kNack:
         case PacketType::kTallyState:
         case PacketType::kIntercomAudio:
         case PacketType::kIntercomGroupSync:
@@ -188,6 +189,25 @@ bool parse_feedback(const uint8_t* in, size_t len, FeedbackPayload& fb) {
     fb.jitter_us = load_le32(in + 8);
     fb.decode_time_us = load_le32(in + 12);
     return true;
+}
+
+void write_nack(uint8_t* out, const NackPayload& nack) {
+    store_le32(out + 0, nack.frame_id);
+    store_le16(out + 4, nack.slice_id);
+    store_le16(out + 6, nack.base_frag_index);
+    store_le32(out + 8, uint32_t(nack.missing_mask & 0xFFFFFFFFull));
+    store_le32(out + 12, uint32_t((nack.missing_mask >> 32) & 0xFFFFFFFFull));
+}
+
+bool parse_nack(const uint8_t* in, size_t len, NackPayload& nack) {
+    if (len < kNackSize) return false;
+    nack.frame_id = load_le32(in + 0);
+    nack.slice_id = load_le16(in + 4);
+    nack.base_frag_index = load_le16(in + 6);
+    const uint64_t lo = uint64_t(load_le32(in + 8));
+    const uint64_t hi = uint64_t(load_le32(in + 12));
+    nack.missing_mask = lo | (hi << 32);
+    return nack.missing_mask != 0ull;
 }
 
 void write_tally_state(uint8_t* out, const TallyStatePayload& t) {

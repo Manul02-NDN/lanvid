@@ -621,4 +621,50 @@ std::string supported_codecs_json() {
     return os.str();
 }
 
+uint32_t compute_proportional_hevc_bitrate_kbps(int width, int height, double fps,
+                                                uint32_t requested_kbps, uint8_t pipeline_profile) {
+    if (pipeline_profile == 0u) {
+        return requested_kbps > 0u ? std::clamp<uint32_t>(requested_kbps, 250u, 150000u) : 8000u;
+    }
+    const int w = std::max(width, 64);
+    const int h = std::max(height, 64);
+    const double area_ratio = (double(w) * double(h)) / (1920.0 * 1080.0);
+    const double area_factor = std::clamp(0.20 + 0.80 * area_ratio, 0.25, 2.50);
+    const double fps_ratio = std::clamp(fps > 1.0 ? fps : 30.0, 1.0, 240.0) / 30.0;
+    const double fps_factor = std::clamp(0.50 + 0.50 * fps_ratio, 0.60, 2.50);
+    const uint32_t scaled_kbps =
+        std::clamp<uint32_t>(uint32_t(18000.0 * area_factor * fps_factor + 0.5), 1500u, 80000u);
+    if (requested_kbps == 0u || requested_kbps >= scaled_kbps) {
+        return scaled_kbps;
+    }
+    return std::max<uint32_t>(requested_kbps, scaled_kbps / 2u);
+}
+
+void apply_dark_block_micro_dither_y(uint8_t* y_plane, int width, int height, int y_stride,
+                                     uint64_t frame_index) noexcept {
+    if (!y_plane || width <= 0 || height <= 0 || y_stride < width) return;
+    // Zero-mean 4x4 blue-noise / Bayer micro-dither table: half the entries are +1/-1 (0.5 LSB rms),
+    // half are 0, rotated spatially & temporally by frame_index so dark blocks never freeze.
+    static constexpr int8_t kBlueNoise4x4[4][4] = {
+        { 1,  0, -1,  0},
+        { 0, -1,  0,  1},
+        {-1,  0,  1,  0},
+        { 0,  1,  0, -1},
+    };
+    const int tx = int((frame_index * 3u) & 3u);
+    const int ty = int((frame_index * 5u) & 3u);
+    const int sign = ((frame_index & 1u) == 0u) ? 1 : -1;
+    for (int y = 0; y < height; ++y) {
+        uint8_t* row = y_plane + size_t(y) * size_t(y_stride);
+        const int8_t* mrow = kBlueNoise4x4[(y + ty) & 3];
+        for (int x = 0; x < width; ++x) {
+            const uint8_t v = row[x];
+            if (v >= 17u && v < 52u) {
+                const int d = int(mrow[(x + tx) & 3]) * sign;
+                row[x] = uint8_t(int(v) + d);
+            }
+        }
+    }
+}
+
 }  // namespace lv

@@ -11,8 +11,10 @@
 #endif
 
 #include "codec/dct.hpp"
+#include "codec/video_codec_common.hpp"
 #include "common/clock.hpp"
 #include "common/network_interfaces.hpp"
+#include "common/platform.hpp"
 #include "net/packet.hpp"
 
 namespace lv {
@@ -21,6 +23,7 @@ UdpSender::UdpSender(const SenderConfig& cfg)
     : cfg_(cfg),
       pool_(cfg.threads),
       active_codec_(uint8_t(cfg.codec)),
+      pipeline_profile_(cfg.pipeline_profile != 0u ? 1u : 0u),
       target_fps_(cfg.fps > 1.0 ? cfg.fps : 60.0),
       target_bitrate_kbps_(cfg.bitrate_kbps > 0 ? cfg.bitrate_kbps : 8000u),
       user_max_bitrate_kbps_(cfg.bitrate_kbps > 0 ? cfg.bitrate_kbps : 8000u),
@@ -166,10 +169,10 @@ bool UdpSender::should_drop_sim() {
     return u < pct;
 }
 
-void UdpSender::pace_bytes(size_t bytes, std::unique_lock<std::mutex>& lk) {
-    if (cfg_.pace_mbps <= 0.0) return;
-    const double bytes_per_us = cfg_.pace_mbps * (1e6 / 8.0) / 1e6;
-    const double max_burst = std::max(double(cfg_.mtu) * 8.0, 16384.0);
+void UdpSender::pace_bytes(size_t bytes, double eff_pace_mbps, std::unique_lock<std::mutex>& lk) {
+    if (eff_pace_mbps <= 0.0) return;
+    const double bytes_per_us = eff_pace_mbps * (1e6 / 8.0) / 1e6;
+    const double max_burst = std::max(double(cfg_.mtu) * 2.0, 2800.0);
 
     for (;;) {
         const uint64_t now = now_us();
@@ -204,19 +207,25 @@ void UdpSender::send_encoded_slice(uint32_t frame_id, uint32_t capture_ts_us, in
     pcfg.extra_flags = extra_flags;
     pcfg.stream_id = stream_id_.load(std::memory_order_relaxed);
 
+    const uint8_t prof = pipeline_profile_.load(std::memory_order_acquire);
+    const bool broadcast_hq = (prof == 1u);
+    const double target_mbps = double(target_bitrate_kbps_.load(std::memory_order_relaxed)) / 1000.0;
+    // ARCH-03 Broadcast HQ: continuous uniform TX pacing across 45-60% of frame interval for ALL frames.
+    const double eff_pace_mbps =
+        cfg_.pace_mbps > 0.0 ? cfg_.pace_mbps : (broadcast_hq ? std::max(target_mbps * 1.6, 12.0) : 0.0);
+
     const bool is_loopback = (reinterpret_cast<const uint8_t*>(&dst_.ipv4_be)[0] == 127u);
     const size_t est_frags = (size + 1300) / 1300;
     // Auto micro-pacing ONLY for genuinely large bursts (e.g. IDR keyframes / scene cuts >= 48 frags / ~62 KB)
-    // on real LAN/Wi-Fi links — normal P-frames send immediately at zero added latency!
-    // Uses Mach absolute deadlines on Apple so XNU timer coalescing never stalls AVFoundation's capture queue.
-    const bool auto_micro_pace = (cfg_.pace_mbps <= 0.0) && !is_loopback && (est_frags >= 48);
+    // on real LAN/Wi-Fi links in Stage ULL mode — Broadcast HQ uses continuous eff_pace_mbps below!
+    const bool auto_micro_pace = (eff_pace_mbps <= 0.0) && !is_loopback && (est_frags >= 48);
     const int batch_limit = auto_micro_pace ? 10 : 32;
     const uint64_t pace_gap_us = auto_micro_pace
                                      ? std::clamp<uint64_t>(2400ull / std::max<size_t>(1, est_frags / 10), 50ull, 180ull)
                                      : 0ull;
 
     std::unique_lock<std::mutex> send_lk(pace_mu_);
-    if (cfg_.pace_mbps <= 0.0 && cfg_.mtu <= 1500) {
+    if (eff_pace_mbps <= 0.0 && cfg_.mtu <= 1500) {
         constexpr int kMaxBatch = 32;
         uint8_t batch_storage[kMaxBatch][1500];
         DatagramView views[kMaxBatch];
@@ -300,19 +309,31 @@ void UdpSender::send_encoded_slice(uint32_t frame_id, uint32_t capture_ts_us, in
                         });
         flush_batch();
     } else {
+        uint32_t paced_pkts = 0;
         packetize_slice(frame_id, capture_ts_us, uint16_t(slice_id), uint16_t(total_slices), data,
                         size, pcfg, seq_, [&](const uint8_t* dgram, size_t len) {
+                            if (broadcast_hq && len >= kPacketHeaderSize &&
+                                (dgram[3] & kFlagFecParity) == 0u) {
+                                const uint16_t fi = load_le16(dgram + 16);
+                                std::lock_guard<std::mutex> alk(arq_mu_);
+                                arq_ring_.store_packet(frame_id, uint16_t(slice_id), fi, dgram, len);
+                            }
                             if (should_drop_sim()) {
                                 packets_dropped_sim_.fetch_add(1, std::memory_order_relaxed);
                                 return;
                             }
-                            if (cfg_.pace_mbps > 0.0) pace_bytes(len, send_lk);
+                            if (eff_pace_mbps > 0.0) pace_bytes(len, eff_pace_mbps, send_lk);
                             const int sent = send_with_failover(dgram, len, QosTrafficClass::kVideo);
                             if (sent == int(len)) {
                                 packets_sent_.fetch_add(1, std::memory_order_relaxed);
                                 bytes_sent_.fetch_add(uint64_t(len), std::memory_order_relaxed);
                             } else {
                                 send_errors_.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            if (broadcast_hq && ((++paced_pkts & 7u) == 0u)) {
+                                send_lk.unlock();
+                                service_control_try();
+                                send_lk.lock();
                             }
                         });
     }
@@ -327,8 +348,9 @@ bool UdpSender::prepare_encoder(int width, int height) {
 bool UdpSender::ensure_video_encoder(int width, int height) {
     const VideoCodecId want_codec = active_codec();
     const double want_fps = target_fps_.load(std::memory_order_acquire);
+    const uint8_t want_profile = pipeline_profile_.load(std::memory_order_acquire);
     if (video_enc_ && enc_w_ == width && enc_h_ == height && enc_codec_ == want_codec &&
-        std::abs(enc_fps_ - want_fps) < 0.5) {
+        std::abs(enc_fps_ - want_fps) < 0.5 && enc_profile_ == want_profile) {
         return true;
     }
     video_enc_.reset();
@@ -336,11 +358,15 @@ bool UdpSender::ensure_video_encoder(int width, int height) {
     ecfg.width = width;
     ecfg.height = height;
     ecfg.fps = want_fps > 1.0 ? want_fps : 60.0;
-    ecfg.bitrate_kbps = target_bitrate_kbps_.load(std::memory_order_relaxed);
+    const uint32_t raw_br = target_bitrate_kbps_.load(std::memory_order_relaxed);
+    ecfg.bitrate_kbps = (want_codec == VideoCodecId::kH265 && want_profile == 1u)
+                            ? compute_proportional_hevc_bitrate_kbps(width, height, ecfg.fps, raw_br, want_profile)
+                            : raw_br;
     ecfg.keyframe_interval = cfg_.keyframe_interval_frames > 0
                                  ? cfg_.keyframe_interval_frames
                                  : std::max<uint32_t>(48u, uint32_t(ecfg.fps * 2.0 + 0.5));
     ecfg.prefer_hardware = true;
+    ecfg.pipeline_profile = want_profile;
 
     video_enc_ = create_video_encoder(want_codec, ecfg);
     if (!video_enc_) return false;
@@ -348,7 +374,11 @@ bool UdpSender::ensure_video_encoder(int width, int height) {
     enc_h_ = height;
     enc_codec_ = want_codec;
     enc_fps_ = ecfg.fps;
+    enc_profile_ = want_profile;
     applied_bitrate_kbps_ = ecfg.bitrate_kbps;
+    if (want_codec == VideoCodecId::kH265 && want_profile == 1u) {
+        target_bitrate_kbps_.store(ecfg.bitrate_kbps, std::memory_order_relaxed);
+    }
     {
         std::lock_guard<std::mutex> lk(enc_meta_mu_);
         enc_backend_name_ = video_enc_->backend_name();
@@ -649,6 +679,35 @@ void UdpSender::service_control_locked() {
                 }
             }
             feedbacks_received_.fetch_add(1, std::memory_order_relaxed);
+        } else if (h.type == PacketType::kNack) {
+            NackPayload nack{};
+            if (!parse_nack(payload, h.payload_size, nack)) continue;
+            nacks_received_.fetch_add(1, std::memory_order_relaxed);
+            uint8_t rtx_buf[LvMicroArqTxRing::kMaxPacketBytes];
+            uint64_t mask = nack.missing_mask;
+            for (uint16_t bit = 0; bit < 64u && mask != 0ull; ++bit) {
+                if ((mask & (1ull << bit)) == 0ull) continue;
+                mask &= ~(1ull << bit);
+                const uint16_t fi = uint16_t(nack.base_frag_index + bit);
+                size_t pkt_len = 0;
+                {
+                    std::lock_guard<std::mutex> alk(arq_mu_);
+                    const uint8_t* ptr = arq_ring_.lookup_packet(nack.frame_id, nack.slice_id, fi, pkt_len);
+                    if (ptr && pkt_len > 0 && pkt_len <= sizeof(rtx_buf)) {
+                        std::memcpy(rtx_buf, ptr, pkt_len);
+                    } else {
+                        pkt_len = 0;
+                    }
+                }
+                if (pkt_len > 0) {
+                    const int sent = sock_.send_to_qos(rtx_buf, pkt_len, peer, QosTrafficClass::kVideo);
+                    if (sent == int(pkt_len)) {
+                        arq_retransmits_.fetch_add(1, std::memory_order_relaxed);
+                        packets_sent_.fetch_add(1, std::memory_order_relaxed);
+                        bytes_sent_.fetch_add(uint64_t(pkt_len), std::memory_order_relaxed);
+                    }
+                }
+            }
         } else if (h.type == PacketType::kTallyState) {
             TallyStatePayload tp{};
             if (!parse_tally_state(payload, h.payload_size, tp)) continue;
@@ -713,7 +772,9 @@ SenderStats UdpSender::stats() const {
             fb.fec_recovered_permille,
             active_codec(),
             target_bitrate_kbps_.load(std::memory_order_relaxed),
-            pli_received_.load(std::memory_order_relaxed)};
+            pli_received_.load(std::memory_order_relaxed),
+            nacks_received_.load(std::memory_order_relaxed),
+            arq_retransmits_.load(std::memory_order_relaxed)};
 }
 
 }  // namespace lv

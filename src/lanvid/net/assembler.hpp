@@ -117,12 +117,18 @@ class FrameAssembler {
 public:
     using FrameCallback = std::function<void(const CompletedFrame&)>;
     using PliCallback = std::function<void(uint32_t failed_frame_id)>;
+    using NackCallback = std::function<void(const NackPayload& nack, uint8_t round)>;
 
     explicit FrameAssembler(const AssemblerConfig& cfg, FrameCallback on_frame,
                             ThreadPool* decode_pool = nullptr);
     ~FrameAssembler();
 
     void set_pli_callback(PliCallback cb) { on_pli_ = std::move(cb); }
+    void set_nack_callback(NackCallback cb) { on_nack_ = std::move(cb); }
+    void set_pipeline_profile(uint8_t profile) {
+        pipeline_profile_.store(profile != 0u ? 1u : 0u, std::memory_order_release);
+    }
+    uint8_t pipeline_profile() const { return pipeline_profile_.load(std::memory_order_acquire); }
     // Complete H.264 / H.265 access units exactly as received (Annex-B), before decoding - for
     // zero-transcode ISO recording. Called on the ingest thread; the data is valid during the call only.
     using BitstreamCallback = std::function<void(VideoCodecId codec, const uint8_t* annexb, size_t size,
@@ -186,11 +192,13 @@ private:
         std::atomic<uint8_t> state{0};
         uint16_t frag_count = 0;
         uint16_t frags_received = 0;
+        uint16_t highest_frag_seen = 0;
         uint16_t chunk_size = 0;
         uint16_t last_frag_size = 0;
         bool has_deferred_last = false;
         size_t total_size = 0;
         std::vector<uint8_t> frag_bitmap;
+        std::vector<uint8_t> frag_nack_rounds;
         std::vector<uint16_t> frag_lens;
         std::vector<uint8_t> buf;
         std::vector<uint8_t> last_frag_tmp;
@@ -201,11 +209,13 @@ private:
             state.store(uint8_t(SliceState::kEmpty), std::memory_order_relaxed);
             frag_count = 0;
             frags_received = 0;
+            highest_frag_seen = 0;
             chunk_size = 0;
             last_frag_size = 0;
             has_deferred_last = false;
             total_size = 0;
             frag_bitmap.clear();
+            frag_nack_rounds.clear();
             frag_lens.clear();
             last_frag_tmp.clear();
             fec_parities.clear();
@@ -217,6 +227,9 @@ private:
         uint32_t frame_id = 0;
         uint32_t sender_ts_us = 0;
         uint64_t first_arrival_us = 0;
+        uint64_t last_pkt_arrival_us = 0;
+        uint64_t last_nack_us = 0;
+        uint8_t nack_rounds_sent = 0;
         uint16_t total_slices = 0;
         VideoCodecId codec = VideoCodecId::kLanVidDct;
         bool is_keyframe = false;
@@ -272,13 +285,16 @@ private:
     };
 
     void try_finalize_ready(uint64_t now_us);
+    void poll_micro_arq(uint64_t now_us);
     ActiveSlots active_slots_sorted() const;
 
     AssemblerConfig cfg_;
     std::atomic<uint64_t> frame_timeout_us_{25000};
     std::atomic<uint8_t> conceal_mode_{0};
+    std::atomic<uint8_t> pipeline_profile_{0};
     FrameCallback on_frame_;
     PliCallback on_pli_;
+    NackCallback on_nack_;
     BitstreamCallback on_bitstream_;
     ThreadPool* pool_ = nullptr;
 

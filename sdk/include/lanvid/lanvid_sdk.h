@@ -96,6 +96,7 @@ LV_API int lv_sender_set_adaptive_quality(LvSenderHandle* handle, int enabled, i
 LV_API int lv_sender_set_codec(LvSenderHandle* handle, int codec);
 LV_API int lv_sender_set_fps(LvSenderHandle* handle, double fps);
 LV_API int lv_sender_set_stream_id(LvSenderHandle* handle, uint16_t stream_id);
+LV_API int lv_sender_set_pipeline_profile(LvSenderHandle* handle, uint8_t profile);
 
 /* Zero-re-encode Multi-Target UDP Fan-Out (send the same encoded video+audio to 1..8 apps simultaneously). */
 typedef struct LV_Endpoint {
@@ -158,6 +159,7 @@ LV_API int lv_receiver_request_keyframe(LvReceiverHandle* handle);
 /* Symmetric Return 3-State Tally directly from the bound media receive socket back to sender. */
 LV_API int lv_receiver_set_tally_state(LvReceiverHandle* handle, uint8_t tally_state,
                                        uint32_t lease_epoch, uint8_t flags);
+LV_API int lv_receiver_set_pipeline_profile(LvReceiverHandle* handle, uint8_t profile);
 
 /* ---- Tally (Standby / Preview / Program ON AIR) & Full-Duplex Intercom (Director <-> Camera) ---- */
 typedef struct LvTallyIntercomHandle LvTallyIntercomHandle;

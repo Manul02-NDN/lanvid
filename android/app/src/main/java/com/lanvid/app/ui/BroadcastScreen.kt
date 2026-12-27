@@ -186,13 +186,35 @@ private fun configureCameraTextureTransform(
     textureView.setTransform(matrix)
 }
 
+private fun computeScaledHevcBitrateKbps(
+    width: Int,
+    height: Int,
+    fps: Int,
+    requestedKbps: Int,
+    pipelineProfile: Int
+): Int {
+    if (pipelineProfile == 0) return requestedKbps.coerceIn(250, 150_000)
+    val areaRatio = (width.coerceAtLeast(64).toDouble() * height.coerceAtLeast(64).toDouble()) / (1920.0 * 1080.0)
+    val areaFactor = (0.20 + 0.80 * areaRatio).coerceIn(0.25, 2.50)
+    val fpsRatio = fps.coerceIn(15, 120).toDouble() / 30.0
+    val fpsFactor = (0.50 + 0.50 * fpsRatio).coerceIn(0.60, 2.50)
+    val scaledKbps = (18_000.0 * areaFactor * fpsFactor + 0.5).toInt().coerceIn(1500, 80_000)
+    return if (requestedKbps <= 0 || requestedKbps >= scaledKbps) {
+        scaledKbps
+    } else {
+        requestedKbps.coerceAtLeast(scaledKbps / 2)
+    }
+}
+
 @Composable
 fun BroadcastScreen(
     cameraStreamer: Camera2Streamer,
     micStreamer: AudioInputStreamer,
     hasCameraPermission: Boolean,
     pairingUri: Uri? = null,
-    onConsumePairingUri: () -> Unit = {}
+    onConsumePairingUri: () -> Unit = {},
+    intentGimbalMode: Boolean? = null,
+    intentPipelineProfile: Int? = null
 ) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
@@ -225,19 +247,75 @@ fun BroadcastScreen(
     var ullcLiveState by remember { mutableStateOf(UllcLiveState()) }
     var ullcControlledByUi by remember { mutableStateOf(false) }
 
+    // ARCH-03 3-Tier Thermal Ladder (L0 -> L1 -> L2):
+    // Combines PowerManager.OnThermalStatusChangedListener + real battery temp (BatteryManager.EXTRA_TEMPERATURE / 10f).
+    //   L0 (< 41.0 C & < SEVERE): allow 4K/1440p -> 1080p supersampling in Broadcast HQ (thermal_tier = 0)
+    //   L1 (41.0..45.5 C or SEVERE < 46.0 C): disable 4K supersampling ONLY, keep native 1920x1080 (thermal_tier = 1)
+    //   L2 (>= 46.0 C sustained >= 10 s or CRITICAL): emergency step-down to 1280x720 (thermal_tier = 2)
+    var rawPowerThermalStatus by remember { mutableIntStateOf(0) }
+    var batteryTempC by remember { mutableStateOf(34.0f) }
+    var hot46SinceMs by remember { mutableLongStateOf(0L) }
+    var thermalTier by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            val batIntent = runCatching {
+                context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            }.getOrNull()
+            val tenthsC = batIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 340) ?: 340
+            val tempC = tenthsC / 10.0f
+            batteryTempC = tempC
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            if (tempC >= 46.0f) {
+                if (hot46SinceMs == 0L) hot46SinceMs = nowMs
+            } else {
+                hot46SinceMs = 0L
+            }
+            val sustained46 = (hot46SinceMs != 0L) && (nowMs - hot46SinceMs >= 10_000L)
+            val nextTier = when {
+                sustained46 || rawPowerThermalStatus >= 4 -> 2
+                tempC >= 41.0f || rawPowerThermalStatus >= 3 -> 1
+                else -> 0
+            }
+            if (nextTier != thermalTier) {
+                thermalTier = nextTier
+                withContext(Dispatchers.IO) {
+                    LanVidNative.nativeUllcTxSetThermalStatus(nextTier)
+                }
+            }
+            delay(2000L)
+        }
+    }
+
     // Gate M5.2 Section 1.1 & 4.1: Standby LVSP Server + Android NSD `_lanvid._tcp` (offloaded to IO!) + Thermal Listener
     DisposableEffect(Unit) {
         val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val thermalListener = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && pm != null) {
             PowerManager.OnThermalStatusChangedListener { status ->
+                rawPowerThermalStatus = status
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                val sustained46 = (hot46SinceMs != 0L) && (nowMs - hot46SinceMs >= 10_000L)
+                val tier = when {
+                    sustained46 || status >= PowerManager.THERMAL_STATUS_CRITICAL -> 2
+                    batteryTempC >= 41.0f || status >= PowerManager.THERMAL_STATUS_SEVERE -> 1
+                    else -> 0
+                }
+                thermalTier = tier
                 scope.launch(Dispatchers.IO) {
-                    LanVidNative.nativeUllcTxSetThermalStatus(status)
+                    LanVidNative.nativeUllcTxSetThermalStatus(tier)
                 }
             }.also { l ->
                 runCatching {
                     val curStatus = pm.currentThermalStatus
+                    rawPowerThermalStatus = curStatus
+                    val tier = when {
+                        curStatus >= PowerManager.THERMAL_STATUS_CRITICAL -> 2
+                        batteryTempC >= 41.0f || curStatus >= PowerManager.THERMAL_STATUS_SEVERE -> 1
+                        else -> 0
+                    }
+                    thermalTier = tier
                     scope.launch(Dispatchers.IO) {
-                        LanVidNative.nativeUllcTxSetThermalStatus(curStatus)
+                        LanVidNative.nativeUllcTxSetThermalStatus(tier)
                     }
                     pm.addThermalStatusListener(context.mainExecutor, l)
                 }
@@ -1439,14 +1517,29 @@ fun BroadcastScreen(
         }
     }
 
-    // Hysteresis-guarded Camera2 thermal HighSpeed protection:
-    // Under SEVERE/CRITICAL thermal status (>= 3), step Camera2 down out of 120 Hz ConstrainedHighSpeed to 30 fps
-    // so Exynos/Tensor ISP power drops by 4x and Mali GPU recovers clock; restore full FPS once status <= LIGHT (1).
+    // ARCH-03: Sync ADB Intent / persisted gimbalMode & pipelineProfile into UI + Camera2 + Native TX.
+    LaunchedEffect(intentGimbalMode, intentPipelineProfile) {
+        val archPrefs = context.getSharedPreferences("lanvid_arch03", Context.MODE_PRIVATE)
+        val gm = intentGimbalMode ?: archPrefs.getBoolean("gimbal_mode", ui.gimbalMode)
+        val ppId = intentPipelineProfile ?: archPrefs.getInt("pipeline_profile", ui.pipelineProfile.id)
+        val pp = if (ppId != 0) PipelineProfileOption.BROADCAST_HQ else PipelineProfileOption.STAGE_ULL
+        if (gm != ui.gimbalMode || pp != ui.pipelineProfile) {
+            ui = ui.copy(gimbalMode = gm, pipelineProfile = pp)
+        }
+        cameraStreamer.setGimbalMode(gm)
+        cameraStreamer.setPipelineProfile(pp.id)
+        withContext(Dispatchers.IO) {
+            LanVidNative.nativeSetPipelineProfile(pp.id)
+        }
+    }
+
+    // Hysteresis-guarded Camera2 thermal protection (ARCH-03 3-Tier Thermal Ladder):
+    // L1 keeps native 1920x1080 (only disables 4K supersampling); L2 emergency steps down to 1280x720 + 30 fps.
     var thermalCamCap30 by remember { mutableStateOf(false) }
-    LaunchedEffect(ullcLiveState.thermalStatus) {
-        if (ullcLiveState.thermalStatus >= 3) {
+    LaunchedEffect(thermalTier) {
+        if (thermalTier >= 2) {
             thermalCamCap30 = true
-        } else if (ullcLiveState.thermalStatus <= 1) {
+        } else if (thermalTier == 0) {
             thermalCamCap30 = false
         }
     }
@@ -1509,6 +1602,7 @@ fun BroadcastScreen(
         ui.mode,
         ui.source,
         ui.resolution,
+        thermalTier,
         effectiveCamFps,
         wantUllcCamMode,
         camSessionRotationKey,
@@ -1522,8 +1616,17 @@ fun BroadcastScreen(
             surface != null &&
             surface.isValid
         ) {
-            val reqW = if (wantUllcCamMode) (if (ui.resolution == ResolutionPreset.HD_720) 1280 else 1920) else ui.resolution.width
-            val reqH = if (wantUllcCamMode) (if (ui.resolution == ResolutionPreset.HD_720) 720 else 1080) else ui.resolution.height
+            // ARCH-03 3-Tier Thermal Ladder resolution guard:
+            // L0: allow requested resolution (including 4K supersampling);
+            // L1: disable 4K supersampling ONLY and keep native 1920x1080;
+            // L2: emergency step-down to 1280x720.
+            val thermalRes = when {
+                thermalTier >= 2 -> ResolutionPreset.HD_720
+                thermalTier == 1 && ui.resolution == ResolutionPreset.UHD_4K -> ResolutionPreset.FHD_1080
+                else -> ui.resolution
+            }
+            val reqW = if (wantUllcCamMode) (if (thermalRes == ResolutionPreset.HD_720) 1280 else 1920) else thermalRes.width
+            val reqH = if (wantUllcCamMode) (if (thermalRes == ResolutionPreset.HD_720) 720 else 1080) else thermalRes.height
             val reqFps = effectiveCamFps
             val pushLegacyYuv = ui.senderActive && !wantUllcCamMode
             cameraStreamer.start(
@@ -1901,17 +2004,23 @@ fun BroadcastScreen(
                             isTogglingLive = false
                         } else {
                             val ok = withContext(Dispatchers.IO) {
+                                val launchFps = proState.fps.toIntOrNull() ?: 60
+                                val rawKbps = (snap.bitrateMbps * 1000).toInt()
+                                val effKbps = if (snap.codec == VideoCodecOption.H265) {
+                                    computeScaledHevcBitrateKbps(encW, encH, launchFps, rawKbps, snap.pipelineProfile.id)
+                                } else rawKbps
+                                LanVidNative.nativeSetPipelineProfile(snap.pipelineProfile.id)
                                 val started = LanVidNative.nativeStartSender(
                                     targetIp,
                                     targetPort,
                                     encW,
                                     encH,
-                                    proState.fps.toIntOrNull() ?: 60,
+                                    launchFps,
                                     snap.quality,
                                     snap.fecGroup,
                                     snap.adaptive,
                                     snap.codec.id,
-                                    (snap.bitrateMbps * 1000).toInt()
+                                    effKbps
                                 )
                                 if (started) {
                                     applyExtraDestinationsToNative(snap.extraVideoDestinations, targetIp, targetPort)
@@ -3007,6 +3116,19 @@ fun BroadcastScreen(
                                 ui = next
                                 if (next.imageProfile != prevUi.imageProfile) {
                                     cameraStreamer.setImageProfile(next.imageProfile.id)
+                                }
+                                if (next.gimbalMode != prevUi.gimbalMode) {
+                                    cameraStreamer.setGimbalMode(next.gimbalMode)
+                                    context.getSharedPreferences("lanvid_arch03", Context.MODE_PRIVATE)
+                                        .edit().putBoolean("gimbal_mode", next.gimbalMode).apply()
+                                }
+                                if (next.pipelineProfile != prevUi.pipelineProfile) {
+                                    cameraStreamer.setPipelineProfile(next.pipelineProfile.id)
+                                    context.getSharedPreferences("lanvid_arch03", Context.MODE_PRIVATE)
+                                        .edit().putInt("pipeline_profile", next.pipelineProfile.id).apply()
+                                    scope.launch(Dispatchers.IO) {
+                                        LanVidNative.nativeSetPipelineProfile(next.pipelineProfile.id)
+                                    }
                                 }
                                 if (next.resolution != prevUi.resolution || next.codec != prevUi.codec || next.bitrateMbps != prevUi.bitrateMbps) {
                                     val syncedPro = proState.copy(

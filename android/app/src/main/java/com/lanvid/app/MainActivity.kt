@@ -26,6 +26,26 @@ class MainActivity : ComponentActivity() {
     private lateinit var cameraStreamer: Camera2Streamer
     private val micStreamer = AudioInputStreamer()
     private val pendingPairingUri = mutableStateOf<Uri?>(null)
+    private val intentGimbalMode = mutableStateOf<Boolean?>(null)
+    private val intentPipelineProfile = mutableStateOf<Int?>(null)
+
+    private fun applyArch03IntentExtras(srcIntent: Intent?) {
+        val extras = srcIntent?.extras ?: return
+        val prefs = getSharedPreferences("lanvid_arch03", MODE_PRIVATE)
+        if (extras.containsKey("gimbal_mode")) {
+            val gm = extras.getBoolean("gimbal_mode", false)
+            intentGimbalMode.value = gm
+            prefs.edit().putBoolean("gimbal_mode", gm).apply()
+            if (::cameraStreamer.isInitialized) cameraStreamer.setGimbalMode(gm)
+        }
+        if (extras.containsKey("pipeline_profile")) {
+            val pp = if (extras.getInt("pipeline_profile", 0) != 0) 1 else 0
+            intentPipelineProfile.value = pp
+            prefs.edit().putInt("pipeline_profile", pp).apply()
+            if (::cameraStreamer.isInitialized) cameraStreamer.setPipelineProfile(pp)
+            LanVidNative.nativeSetPipelineProfile(pp)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -51,6 +71,7 @@ class MainActivity : ComponentActivity() {
 
         LanVidNative.nativeInit()
         cameraStreamer = Camera2Streamer(this)
+        applyArch03IntentExtras(intent)
 
         setContent {
             LanVidBroadcastTheme {
@@ -75,6 +96,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 val pairingUri by pendingPairingUri
+                val extGimbal by intentGimbalMode
+                val extProfile by intentPipelineProfile
 
                 Box(Modifier.fillMaxSize()) {
                     BroadcastScreen(
@@ -82,7 +105,9 @@ class MainActivity : ComponentActivity() {
                         micStreamer = micStreamer,
                         hasCameraPermission = hasCamPerm,
                         pairingUri = pairingUri,
-                        onConsumePairingUri = { pendingPairingUri.value = null }
+                        onConsumePairingUri = { pendingPairingUri.value = null },
+                        intentGimbalMode = extGimbal,
+                        intentPipelineProfile = extProfile
                     )
                 }
             }
@@ -94,6 +119,7 @@ class MainActivity : ComponentActivity() {
         if (intent.data?.scheme.equals("lanvid", ignoreCase = true)) {
             pendingPairingUri.value = intent.data
         }
+        applyArch03IntentExtras(intent)
     }
 
     override fun onDestroy() {

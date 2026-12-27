@@ -281,6 +281,7 @@ bool MultiCamManager::ensure_receiver(uint32_t i) {
     rc.assembler.conceal = ConcealMode(s->conceal_mode.load(std::memory_order_relaxed));
     rc.audio_target_ms = s->audio_target_ms.load(std::memory_order_relaxed);
     rc.decode_threads = 2;
+    rc.pipeline_profile = pipeline_profile_.load(std::memory_order_acquire);
     auto rx = std::make_shared<UdpReceiver>(rc, [this, i](const CompletedFrame& cf) { on_frame(i, cf); });
     rx->audio_buffer().set_volume(s->audio_volume.load(std::memory_order_relaxed));
     rx->set_video_bitstream_callback([this, i](VideoCodecId c, const uint8_t* d, size_t n, bool key, uint32_t,
@@ -1356,6 +1357,18 @@ bool MultiCamManager::set_slot_tally(uint32_t slot, uint8_t tally_state, uint32_
         return true;
     }
     return false;
+}
+
+void MultiCamManager::set_pipeline_profile(uint8_t profile) {
+    const uint8_t p = (profile != 0u) ? 1u : 0u;
+    pipeline_profile_.store(p, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(slots_mu_);
+    for (const auto& s : slots_) {
+        if (!s) continue;
+        if (auto rx = slot_rx_snapshot(s.get())) {
+            rx->set_pipeline_profile(p);
+        }
+    }
 }
 
 bool MultiCamManager::set_stream_tally(uint16_t stream_id, uint8_t tally_state, uint32_t lease_epoch,

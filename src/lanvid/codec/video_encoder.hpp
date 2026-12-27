@@ -23,6 +23,7 @@ struct VideoEncoderConfig {
     ChromaFormat chroma = ChromaFormat::k420;
     int slice_height = 16;
     bool prefer_hardware = true;
+    uint8_t pipeline_profile = 0;          // 0 = STAGE_ULL (<=20 ms), 1 = BROADCAST_HQ (<=100 ms)
 };
 
 struct EncodedVideoPacket {

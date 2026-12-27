@@ -52,6 +52,7 @@ struct MultiCamConfig {
     uint32_t audio_latency_ms = 40;
     uint32_t video_delay_ms = 33;      // VideoPlayoutBuffer target delay (5..250 ms)
     bool video_fixed_delay = true;     // true = Fixed Delay, false = Adaptive Wi-Fi
+    uint8_t pipeline_profile = 0;      // 0 = STAGE_ULL (<=20 ms), 1 = BROADCAST_HQ (<=100 ms)
 };
 
 struct MultiCamSlotInfo {
@@ -149,6 +150,10 @@ public:
     // Symmetric Return 3-State Tally directly over bound media receive socket (:5006 / sequential).
     bool set_stream_tally(uint16_t stream_id, uint8_t tally_state, uint32_t lease_epoch, uint8_t flags = 0);
     bool set_slot_tally(uint32_t slot, uint8_t tally_state, uint32_t lease_epoch, uint8_t flags = 0);
+
+    // ARCH-03 Pipeline Profile (0 = STAGE_ULL, 1 = BROADCAST_HQ with Selective Micro-ARQ NACKs).
+    void set_pipeline_profile(uint8_t profile);
+    uint8_t pipeline_profile() const { return pipeline_profile_.load(std::memory_order_acquire); }
 
     // ---- ISO recording ----
     bool rec_start_all(const IsoSessionConfig& session);
@@ -268,6 +273,7 @@ private:
     mutable std::vector<uint8_t> nv12_scratch_;
     mutable std::mutex bus_mu_;
     LvChronoSyncHandle csync_shm_{};
+    std::atomic<uint8_t> pipeline_profile_{0};
 };
 
 }  // namespace lv

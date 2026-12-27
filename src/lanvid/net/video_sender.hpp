@@ -16,6 +16,7 @@
 #include "common/image.hpp"
 #include "common/udp_socket.hpp"
 #include "net/adaptive_quality.hpp"
+#include "net/micro_arq_ring.hpp"
 #include "net/packetizer.hpp"
 #include "parallel/thread_pool.hpp"
 
@@ -39,6 +40,7 @@ struct SenderConfig {
     uint32_t keyframe_interval_frames = 120; // IDR interval for H.264 / H.265
     double fps = 60.0;
     uint16_t stream_id = 0;                  // 0 = legacy LVSP v1; 1..127 = multi-stream demux ID
+    uint8_t pipeline_profile = 0;            // 0 = STAGE_ULL (<=20 ms), 1 = BROADCAST_HQ (<=100 ms)
     AdaptiveQualityConfig adaptive{};
 };
 
@@ -59,6 +61,8 @@ struct SenderStats {
     VideoCodecId active_codec = VideoCodecId::kLanVidDct;
     uint32_t active_bitrate_kbps = 0;
     uint64_t pli_received = 0;
+    uint64_t nacks_received = 0;
+    uint64_t arq_retransmits = 0;
 };
 
 class UdpSender {
@@ -134,6 +138,12 @@ public:
         stream_id_.store(stream_id <= 127u ? stream_id : 0u, std::memory_order_relaxed);
     }
     uint16_t stream_id() const { return stream_id_.load(std::memory_order_relaxed); }
+    void set_pipeline_profile(uint8_t profile) {
+        const uint8_t p = profile != 0u ? 1u : 0u;
+        const uint8_t prev = pipeline_profile_.exchange(p, std::memory_order_acq_rel);
+        if (prev != p) force_idr_.store(true, std::memory_order_release);
+    }
+    uint8_t pipeline_profile() const { return pipeline_profile_.load(std::memory_order_acquire); }
     void force_keyframe() { force_idr_.store(true, std::memory_order_release); }
 
     int active_quality() const {
@@ -158,7 +168,7 @@ private:
     int send_with_failover(const uint8_t* dgram, size_t len, QosTrafficClass qos);
     bool should_drop_sim();
     bool ensure_video_encoder(int width, int height);
-    void pace_bytes(size_t bytes, std::unique_lock<std::mutex>& lk);
+    void pace_bytes(size_t bytes, double eff_pace_mbps, std::unique_lock<std::mutex>& lk);
     void send_encoded_slice(uint32_t frame_id, uint32_t capture_ts_us, int slice_id, int total_slices,
                             const uint8_t* data, size_t size, uint8_t extra_flags = 0);
 
@@ -185,7 +195,9 @@ private:
     int enc_h_ = 0;
     VideoCodecId enc_codec_ = VideoCodecId::kLanVidDct;
     double enc_fps_ = 0.0;
+    uint8_t enc_profile_ = 0;
     std::atomic<uint8_t> active_codec_{uint8_t(VideoCodecId::kLanVidDct)};
+    std::atomic<uint8_t> pipeline_profile_{0};
     std::atomic<double> target_fps_{60.0};
     uint32_t applied_bitrate_kbps_ = 0;
     std::atomic<uint32_t> target_bitrate_kbps_{8000};
@@ -219,6 +231,12 @@ private:
     std::atomic<uint64_t> pongs_sent_{0};
     std::atomic<uint64_t> feedbacks_received_{0};
     std::atomic<uint64_t> pli_received_{0};
+    std::atomic<uint64_t> nacks_received_{0};
+    std::atomic<uint64_t> arq_retransmits_{0};
+
+    // Preallocated 4-frame Selective Micro-ARQ TX packet ring (rt_alloc == 0 on hot path).
+    std::mutex arq_mu_;
+    LvMicroArqTxRing arq_ring_;
 
     // Symmetric Return 3-State Tally state received on media TX socket
     mutable std::mutex rx_tally_mu_;

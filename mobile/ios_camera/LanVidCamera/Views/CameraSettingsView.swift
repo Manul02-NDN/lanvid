@@ -94,6 +94,42 @@ struct CameraSettingsView: View {
                                     tone: engine.activeHardwareStabilization == .off ? .neutral : .green
                                 )
                             }
+                            Toggle(isOn: $engine.gimbalMode) {
+                                Text(tr("На стабілізаторі / штативі (без EIS-кропу)", "Gimbal / Tripod (No EIS Crop)"))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundColor(s.text)
+                            }
+                            .tint(CineTheme.accent)
+                        }
+                    }
+
+                    // Section 2b: Pipeline Profile (ARCH-03)
+                    sectionBlock(title: tr("Режим конвеєра (ARCH-03)", "Pipeline Profile (ARCH-03)")) {
+                        VStack(spacing: 8) {
+                            ForEach(PipelineProfileMode.allCases) { prof in
+                                let selected = (engine.pipelineProfile == prof)
+                                Button {
+                                    engine.pipelineProfile = prof
+                                } label: {
+                                    HStack {
+                                        Text(prof.title)
+                                            .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                                            .foregroundColor(selected ? s.text : s.text2)
+                                        Spacer()
+                                        if selected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundColor(CineTheme.accent)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .fill(selected ? CineTheme.accent.opacity(0.16) : s.surface2)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
 

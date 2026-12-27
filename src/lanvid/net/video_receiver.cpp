@@ -19,8 +19,15 @@ UdpReceiver::UdpReceiver(const ReceiverConfig& cfg, FrameCallback on_frame)
               return a;
           }(cfg.assembler),
           [this](const CompletedFrame& cf) { on_frame_internal(cf); }, &pool_),
-      audio_buf_(AudioJitterBuffer::kDefaultSampleRate, cfg.audio_target_ms) {
+      audio_buf_(AudioJitterBuffer::kDefaultSampleRate, cfg.audio_target_ms),
+      pipeline_profile_(cfg.pipeline_profile != 0u ? 1u : 0u) {
     assembler_.set_pli_callback([this](uint32_t) { send_pli_now(now_us()); });
+    assembler_.set_nack_callback([this](const NackPayload& nack, uint8_t round) {
+        send_nack_now(nack, round, now_us());
+    });
+    if (cfg.pipeline_profile != 0u) {
+        set_pipeline_profile(cfg.pipeline_profile);
+    }
 }
 
 bool UdpReceiver::init() {
@@ -172,6 +179,37 @@ void UdpReceiver::send_pli_now(uint64_t now) {
     if (n && tx().send_to(dgram, n, ep) == int(n)) {
         feedbacks_sent_.fetch_add(1, std::memory_order_relaxed);
         plis_sent_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void UdpReceiver::send_nack_now(const NackPayload& nack, uint8_t round, uint64_t now) {
+    Endpoint ep{};
+    if (!sender_endpoint(ep)) return;
+    uint8_t nack_bytes[kNackSize];
+    write_nack(nack_bytes, nack);
+
+    PacketHeader h;
+    h.type = PacketType::kNack;
+    h.flags = kFlagHasCrc;
+    h.frame_id = nack.frame_id;
+    h.timestamp_us = uint32_t(now);
+    h.stream_id = last_rx_stream_id_.load(std::memory_order_relaxed);
+    h.seq = uint16_t(round);
+    uint8_t dgram[64];
+    const size_t n = write_packet(dgram, sizeof(dgram), h, nack_bytes, sizeof(nack_bytes));
+    if (n && tx().send_to(dgram, n, ep) == int(n)) {
+        nacks_sent_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void UdpReceiver::set_pipeline_profile(uint8_t profile) {
+    const uint8_t p = profile != 0u ? 1u : 0u;
+    pipeline_profile_.store(p, std::memory_order_release);
+    assembler_.set_pipeline_profile(p);
+    // In Broadcast HQ, ensure frame assembly timeout covers the 22 ms Micro-ARQ playout window
+    // so both retransmit rounds have time to complete before a frame is declared lost.
+    if (p == 1u && assembler_.frame_timeout_us() < 28000ull) {
+        assembler_.set_frame_timeout_us(28000ull);
     }
 }
 

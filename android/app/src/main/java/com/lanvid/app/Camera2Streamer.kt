@@ -152,6 +152,10 @@ class Camera2Streamer(private val context: Context) {
     // Stabilization & Touch state preserved across session restarts
     @Volatile var stabilizationLevel: StabilizationLevel = StabilizationLevel.STANDARD
         private set
+    @Volatile var gimbalMode: Boolean = false
+        private set
+    @Volatile var pipelineProfile: Int = 0 // 0 = STAGE_ULL (<=20 ms), 1 = BROADCAST_HQ (<=100 ms)
+        private set
     @Volatile var activeHardwareStabilization: StabilizationLevel = StabilizationLevel.OFF
         private set
     @Volatile var currentZoomRatio: Float = 1.0f
@@ -244,7 +248,8 @@ class Camera2Streamer(private val context: Context) {
         val bh = if (bgHandler != null && bgThread?.isAlive == true) {
             bgHandler!!
         } else {
-            val t = HandlerThread("CameraBackground").apply { start() }
+            // ARCH-03: Elevate CameraBackground priority so One UI Freeform focus loss never throttles Camera2 capture!
+            val t = HandlerThread("CameraBackground", android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
             bgThread = t
             Handler(t.looper).also { bgHandler = it }
         }
@@ -336,16 +341,45 @@ class Camera2Streamer(private val context: Context) {
     private fun pickBestFpsRange(chars: CameraCharacteristics, targetFps: Int): Range<Int>? {
         val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return null
         val desired = targetFps.coerceIn(15, 60)
+        // ARCH-03: Strictly lock fixed [targetFps, targetFps] (e.g. [30,30] or [60,60]) when available so
+        // Samsung Exynos ISP never stretches 33.3 ms -> 50.0 ms (20 fps) during gimbal motion or pans.
         return ranges.firstOrNull { it.lower == desired && it.upper == desired }
-            // Prefer smallest fixed-rate ceiling >= desired (e.g. [30,30] for 25 fps -> full 33 ms low-light exposure,
-            // or [60,60] for 50 fps, while ULLC cadence pacing delivers exact 25/50 Hz without AE dark-room drops!)
             ?: ranges.filter { it.lower == it.upper && it.upper >= desired }.minByOrNull { it.upper }
+            ?: ranges.filter { it.lower == it.upper && it.upper <= desired }.maxByOrNull { it.upper }
             ?: ranges.firstOrNull { it.upper == desired && it.lower >= (desired / 2) }
             ?: ranges.firstOrNull { it.lower <= desired && it.upper >= desired }
-            // No range reaches the target (e.g. Galaxy S21 public Camera2: max 30 fps): take the fastest FIXED-rate
-            // range ([30,30], not [8,30]) so auto-exposure cannot stretch frames to 25..8 fps in a dark room.
             ?: ranges.filter { it.upper <= desired }.maxWithOrNull(compareBy<Range<Int>>({ it.upper }, { it.lower }))
             ?: ranges.minByOrNull { abs(it.upper - desired) }
+    }
+
+    private fun maxExposureNsForFps(targetFps: Int): Long {
+        val fps = targetFps.coerceIn(15, 60)
+        val frameNs = 1_000_000_000L / fps.toLong()
+        return when {
+            fps >= 55 -> frameNs.coerceAtMost(16_000_000L)
+            fps >= 28 -> frameNs.coerceAtMost(30_000_000L)
+            else -> frameNs
+        }
+    }
+
+    fun setGimbalMode(enabled: Boolean) {
+        gimbalMode = enabled
+        val h = bgHandler ?: return
+        h.post {
+            synchronized(cameraLock) {
+                val s = session ?: return@synchronized
+                val req = activeReqBuilder ?: return@synchronized
+                val chars = activeChars ?: return@synchronized
+                activeHardwareStabilization = applyStabilizationToBuilder(req, chars, stabilizationLevel)
+                try {
+                    submitRepeatingSafe(s, req, labCaptureCallback, h)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun setPipelineProfile(profile: Int) {
+        pipelineProfile = if (profile != 0) 1 else 0
     }
 
     private fun applyStabilizationToBuilder(
@@ -359,6 +393,18 @@ class Camera2Streamer(private val context: Context) {
         val hasVideoEis = videoModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
         val hasPreviewEis = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             videoModes.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION)
+
+        // ARCH-03 Gimbal / Tripod Mode: strictly disable BOTH EIS (zero digital crop) and OIS
+        // so optical stabilization never fights a mechanical gimbal!
+        if (gimbalMode) {
+            if (oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF) || hasOis) {
+                req.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+            }
+            if (videoModes.isNotEmpty() || hasVideoEis || hasPreviewEis) {
+                req.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+            }
+            return StabilizationLevel.OFF
+        }
 
         return when (level) {
             StabilizationLevel.OFF -> {
@@ -981,14 +1027,21 @@ class Camera2Streamer(private val context: Context) {
                         val hasExplicit60Range = aeRanges.any { it.upper >= 60 }
 
                         fun applyUllcLowLatencyIspControls(b: CaptureRequest.Builder, forceStrictRange60: Boolean) {
-                            // 1) Strictly disable electronic VDIS / Preview Stabilization lookahead; keep 0-latency optical OIS if present
+                            // 1) Strictly disable electronic VDIS / Preview Stabilization lookahead;
+                            // in Gimbal / Tripod Mode also force OIS OFF so it never fights a mechanical gimbal.
                             val videoStabModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
                             if (videoStabModes.isNotEmpty()) {
                                 b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
                             }
                             val oisModes = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
-                            if (oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+                            if (gimbalMode) {
+                                if (oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)) {
+                                    b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+                                }
+                                activeHardwareStabilization = StabilizationLevel.OFF
+                            } else if (oisModes.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
                                 b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                                activeHardwareStabilization = StabilizationLevel.STANDARD
                             }
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                                 val oisDataModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_OIS_DATA_MODES) ?: IntArray(0)
@@ -1058,6 +1111,13 @@ class Camera2Streamer(private val context: Context) {
                                     )
                                     applyZoomToBuilder(this, chars, currentZoomRatio)
                                     applySavedManualControlsToBuilder(this, chars)
+                                    // Re-assert locked [targetFps, targetFps] AFTER antibanding & manual controls
+                                    // so Samsung Exynos ISP never stretches 33.3 ms -> 50.0 ms (20 fps).
+                                    if (hasExactFixedFpsRange) {
+                                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(clampedReqFps, clampedReqFps))
+                                    } else if (fpsRange != null) {
+                                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                                    }
                                 }
                             }
                         } catch (_: IllegalStateException) {
@@ -1558,9 +1618,11 @@ class Camera2Streamer(private val context: Context) {
                 req.set(CaptureRequest.SENSOR_SENSITIVITY, savedIso.coerceIn(isoRange.lower, isoRange.upper))
             }
             chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { expRange ->
-                val denom = savedFps.coerceIn(15, 60).toDouble() * (360.0 / savedShutterAngleDeg.coerceIn(15, 360).toDouble())
-                val expNs = (1_000_000_000.0 / denom.coerceAtLeast(15.0)).toLong()
-                req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs.coerceIn(expRange.lower, expRange.upper))
+                val effFps = savedFps.coerceIn(15, 60)
+                val denom = effFps.toDouble() * (360.0 / savedShutterAngleDeg.coerceIn(15, 360).toDouble())
+                val rawExpNs = (1_000_000_000.0 / denom.coerceAtLeast(15.0)).toLong()
+                val cappedExpNs = rawExpNs.coerceAtMost(maxExposureNsForFps(effFps))
+                req.set(CaptureRequest.SENSOR_EXPOSURE_TIME, cappedExpNs.coerceIn(expRange.lower, expRange.upper))
             }
             req.set(CaptureRequest.SENSOR_FRAME_DURATION, (1_000_000_000L / savedFps.coerceIn(15, 60).toLong()))
         } else {

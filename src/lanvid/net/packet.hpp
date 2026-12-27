@@ -24,6 +24,7 @@ enum class PacketType : uint8_t {
     kFeedback        = 0x4,
     kRxReport        = 0x4,  // alias
     kPong            = 0x5,
+    kNack            = 0x6,  // ARCH-03 Selective Micro-ARQ NACK (symmetric socket, 64-frag bitmask)
     kTallyState      = 0xB,  // Studio <-> Camera Tally (Standby / Preview / Program ON AIR) + REC trigger
     kIntercomAudio   = 0xC,  // Isolated full-duplex Director <-> Camera Operator voice talkback / IFB
     kIntercomGroupSync = 0xD, // Bidirectional Isolated Intercom Groups directory, assignment & join request
@@ -156,6 +157,19 @@ struct FeedbackPayload {
 
 void write_feedback(uint8_t* out, const FeedbackPayload& fb);
 bool parse_feedback(const uint8_t* in, size_t len, FeedbackPayload& fb);
+
+// 16-byte Receiver -> Sender Selective Micro-ARQ NACK payload (PacketType::kNack = 0x6).
+constexpr size_t kNackSize = 16;
+
+struct NackPayload {
+    uint32_t frame_id = 0;         // frame needing selective retransmit
+    uint16_t slice_id = 0;         // slice_id (0 for H.264/HEVC, 0..N-1 for DCT)
+    uint16_t base_frag_index = 0;  // first fragment index covered by missing_mask
+    uint64_t missing_mask = 0;     // bit i (0..63) == 1 => frag (base_frag_index + i) is missing
+};
+
+void write_nack(uint8_t* out, const NackPayload& nack);
+bool parse_nack(const uint8_t* in, size_t len, NackPayload& nack);
 
 // RFC 1982 serial number arithmetic for wrap-safe comparisons.
 inline int32_t frame_diff(uint32_t a, uint32_t b) { return int32_t(a - b); }

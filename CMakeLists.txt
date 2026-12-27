@@ -474,6 +474,26 @@ if(_ENABLE_LANVID)
                COMMAND test_arch02cd_dct_tally_diag
                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lanvid/test_arch03_lvsp_micro_arq_and_hevc.cpp")
+      add_executable(test_arch03_lvsp_micro_arq_and_hevc
+        tests/lanvid/test_arch03_lvsp_micro_arq_and_hevc.cpp
+      )
+      target_include_directories(test_arch03_lvsp_micro_arq_and_hevc PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/lanvid
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+      )
+      target_compile_definitions(test_arch03_lvsp_micro_arq_and_hevc PRIVATE
+        NET_COMMON_NS=lv_sys
+        NET_COMMON_IMPORT_NS=lv
+      )
+      target_link_libraries(test_arch03_lvsp_micro_arq_and_hevc PRIVATE lanvid_core)
+      lanvid_set_flags(test_arch03_lvsp_micro_arq_and_hevc)
+      add_test(NAME test_arch03_lvsp_micro_arq_and_hevc
+               COMMAND test_arch03_lvsp_micro_arq_and_hevc
+               WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    endif()
   endif()
 
   # Isolated ULLC Lab target (raw 1080p60 capture + paced HW replay harness, disabled by default)
