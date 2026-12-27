@@ -766,7 +766,7 @@ final class CameraEngine: NSObject, ObservableObject {
             }
             if let cam = primaryDevice {
                 let wantLowLightShutter = (imageProfile == .lowLightClean)
-                let curFps = fps.rawValue
+                let curFps = fps
                 sessionQueue.async {
                     Self.applyFormatAndFrameRate(to: cam, format: nil, targetFps: curFps, hwZoom: nil,
                                                  allowLowLight30Shutter: wantLowLightShutter)
@@ -5358,6 +5358,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
 
         let w = Int32(CVPixelBufferGetWidth(pb))
         let h = Int32(CVPixelBufferGetHeight(pb))
+        let cbHostU64: UInt64 = cbHostNs > 0 ? UInt64(cbHostNs) : DispatchTime.now().uptimeNanoseconds
         // Convert hardware CMSampleBuffer PTS (or host monotonic clock) to monotonic microseconds.
         let ptsMonoUs: UInt64 = {
             if CMTIME_IS_NUMERIC(pts) {
@@ -5366,7 +5367,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
                     return UInt64(sec * 1_000_000.0)
                 }
             }
-            return cbHostNs > 0 ? (cbHostNs / 1000) : (DispatchTime.now().uptimeNanoseconds / 1000)
+            return cbHostU64 / 1000
         }()
         let tsUs = UInt32(truncatingIfNeeded: ptsMonoUs)
 
@@ -5375,17 +5376,18 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         guard let s = senderHandle else { return }
 
         // Forward live color range (420v Limited vs 420f Full), ISO, exposure-derived actual FPS, and image profile (~4 Hz)
-        if cbHostNs >= lastCaptureTelemetryNs + 250_000_000 {
-            lastCaptureTelemetryNs = cbHostNs
+        if cbHostU64 >= lastCaptureTelemetryNs + 250_000_000 {
+            lastCaptureTelemetryNs = cbHostU64
             let pixFmt = CVPixelBufferGetPixelFormatType(pb)
             let isLimited: UInt8 = (pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
                 ? UInt8(LV_COLOR_RANGE_LIMITED)
                 : UInt8(LV_COLOR_RANGE_FULL)
             let isoU32: UInt32 = primaryDevice.map { UInt32(max(0, Int($0.iso.rounded()))) } ?? 0
             let expSec: Double = primaryDevice.map { CMTimeGetSeconds($0.exposureDuration) } ?? 0.0
+            let targetFps: Double = Double(configuredFps > 0 ? configuredFps : 30)
             let actualFps: Double = (expSec.isFinite && expSec > 0.004)
-                ? min(Double(fps.rawValue), max(15.0, 1.0 / expSec))
-                : Double(fps.rawValue)
+                ? min(targetFps, max(15.0, 1.0 / expSec))
+                : targetFps
             _ = lv_sender_set_capture_telemetry(s, imageProfileRaw, isLimited, isoU32, actualFps)
 
             // Symmetric Return 3-State Tally polled from media TX socket (zero :5022 dependency)

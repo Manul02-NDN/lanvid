@@ -41,10 +41,8 @@ slice() {  # name sysroot archs neon
 }
 
 merge_static_libs() {
-  local b="$1" opus
-  opus="$(find "$b" -name 'libopus.a' | head -n 1)"
-  [ -n "$opus" ] || { echo "libopus.a not found in $b" >&2; exit 1; }
-  local libs=("$b/liblanvid_core.a" "$opus")
+  local b="$1"
+  local libs=("$b/liblanvid_core.a")
   for cand in \
     "$b/liblanvid_ullc_lab.a" \
     "$b/liblanvid_ullc_ios.a" \

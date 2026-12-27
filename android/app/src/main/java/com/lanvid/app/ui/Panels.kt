@@ -567,7 +567,7 @@ fun ToolPanel(
                                 Text(
                                     prof.displayLabel(),
                                     style = Bm.sans(11.5.sp),
-                                    color = if (sel) Studio.text1 else Studio.text2
+                                    color = if (sel) Studio.text else Studio.text2
                                 )
                             }
                         }

@@ -1698,18 +1698,20 @@ void PersonalMonitorClient::service_flow_reorder(uint64_t now) {
         } else if (now - po.arrived_us < 4500ull) {
             return;  // playout not started yet: short fixed wait
         }
+#ifdef CL_HAVE_OPUS
         const uint16_t mask = po.hdr.channel_mask;
+#endif
         if (flow_dec_scratch_.size() < n_samp) flow_dec_scratch_.resize(n_samp);
         // Conceal every missing frame before `s` (wrap-safe), then decode the buffered run in order.
         // (Flushing inside this loop could move flow_opus_next_seq_ past `s`; a `!= s` condition then never
         // ended - a ~4e9-iteration hang of the phone's network thread.)
         while (int32_t(s - flow_opus_next_seq_) > 0) {
+#ifdef CL_HAVE_OPUS
             const uint32_t missing_dist = s - flow_opus_next_seq_;
             const uint64_t est_ts =
                 (po.hdr.media_timestamp_samples >= uint64_t(missing_dist) * n_samp)
                     ? (po.hdr.media_timestamp_samples - uint64_t(missing_dist) * n_samp)
                     : 0ull;
-#ifdef CL_HAVE_OPUS
             for (uint8_t c = 0; c < kMaxMonitorFlowChannels; ++c) {
                 if (((mask >> c) & 1u) == 0u) continue;
                 if (flow_opus_dec_[c]) {

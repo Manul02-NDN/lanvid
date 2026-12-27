@@ -463,7 +463,7 @@ class Camera2Streamer(private val context: Context) {
                 highSpeedLowLightFallback = true
                 reopenCurrentSessionForLowLight()
             } else {
-                cameraHandler?.post {
+                bgHandler?.post {
                     synchronized(cameraLock) {
                         val s = session ?: return@post
                         val req = activeReqBuilder ?: return@post
@@ -471,7 +471,7 @@ class Camera2Streamer(private val context: Context) {
                         if (s !is CameraConstrainedHighSpeedCaptureSession) {
                             applyIspNoiseAndEdgeModes(req, chars, lastObservedIso)
                             try {
-                                s.setRepeatingRequest(req.build(), labCaptureCallback, cameraHandler)
+                                s.setRepeatingRequest(req.build(), labCaptureCallback, bgHandler)
                             } catch (_: Exception) {}
                         }
                     }
@@ -1892,7 +1892,8 @@ class Camera2Streamer(private val context: Context) {
                 // Dynamically toggle EDGE_MODE_OFF when ISO >= 800 in LowLightCleanAuto3DNR (hysteresis 650..800)
                 val wantEdgeOff = if (lastDynamicEdgeOff) (isoInt >= 650) else (isoInt >= 800)
                 if (wantEdgeOff != lastDynamicEdgeOff) {
-                    cameraHandler?.post {
+                    val selfCb: CameraCaptureSession.CaptureCallback = this
+                    bgHandler?.post {
                         synchronized(cameraLock) {
                             val s = session ?: return@post
                             val req = activeReqBuilder ?: return@post
@@ -1900,7 +1901,7 @@ class Camera2Streamer(private val context: Context) {
                             if (s !is CameraConstrainedHighSpeedCaptureSession) {
                                 applyIspNoiseAndEdgeModes(req, chars, isoInt)
                                 try {
-                                    s.setRepeatingRequest(req.build(), labCaptureCallback, cameraHandler)
+                                    s.setRepeatingRequest(req.build(), selfCb, bgHandler)
                                 } catch (_: Exception) {}
                             }
                         }

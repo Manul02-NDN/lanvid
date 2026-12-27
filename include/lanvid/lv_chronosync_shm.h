@@ -173,6 +173,9 @@ LV_CSYNC_INLINE int lv_chronosync_open(LvChronoSyncHandle* h, int create_if_miss
         h->map_handle = NULL;
         return 0;
     }
+#elif defined(__ANDROID__)
+    (void)create_if_missing;
+    return 0;
 #else
     {
         int flags = create_if_missing ? (O_RDWR | O_CREAT) : O_RDWR;

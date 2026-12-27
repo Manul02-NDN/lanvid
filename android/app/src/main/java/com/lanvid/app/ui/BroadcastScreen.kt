@@ -3006,7 +3006,7 @@ fun BroadcastScreen(
                                 }
                                 ui = next
                                 if (next.imageProfile != prevUi.imageProfile) {
-                                    camera.setImageProfile(next.imageProfile.id)
+                                    cameraStreamer.setImageProfile(next.imageProfile.id)
                                 }
                                 if (next.resolution != prevUi.resolution || next.codec != prevUi.codec || next.bitrateMbps != prevUi.bitrateMbps) {
                                     val syncedPro = proState.copy(
