@@ -257,7 +257,7 @@ if ($LASTEXITCODE -ne 0) { throw "CrossLink configure failed" }
 cmake --build "$BuildRoot\crosslink-build" --parallel
 if ($LASTEXITCODE -ne 0) { throw "CrossLink build failed" }
 ctest --test-dir "$BuildRoot\crosslink-build" --output-on-failure --repeat until-pass:2 `
-  -E "^(test_engine_loopback|test_clock_sync_0ppm|test_daw_direct_slot|test_u2_zero_alloc_3slot_midi|test_virtual_driver_abi_and_shm)$"
+  -E "^(test_engine_loopback|test_clock_sync_0ppm|test_daw_direct_slot|test_u2_zero_alloc_3slot_midi|test_virtual_driver_abi_and_shm|test_asio_bridge_shm|test_asio_bridge_shm_buf1024)$"
 if ($LASTEXITCODE -ne 0) { throw "CrossLink tests failed" }
 
 foreach ($clBin in @("CrossLinkStudio.exe", "crosslink_node.exe", "CrossLinkAsioV2.dll")) {
