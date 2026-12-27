@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 INST_DIR="$ROOT/installer/linux"
 COMMON_DIR="$ROOT/installer/common"
-VERSION="3.4.0"
+VERSION="5.2.0"
 
 MONITOR_DIR="${LANVID_MONITOR_DIR:-$ROOT/../LanVid-Monitor}"
 INTERCOM_DIR="${LANVID_INTERCOM_DIR:-$ROOT/../LanVid-Intercom}"
@@ -18,6 +18,8 @@ OBS_DIR="${LANVID_OBS_DIR:-$ROOT/../obs-lanvid}"
 CROSSLINK_DIR="${CROSSLINK_DIR:-$ROOT/../CrossLink}"
 ULAC_DIR="${ULAC256_DIR:-$ROOT/../ulac256}"
 DAW_DIR="${BROADCASTDAW_DIR:-$ROOT/../BroadcastDAW}"
+IEM_DIR="${CHRONOIEM_DIR:-$ROOT/../ChronoIEM}"
+IEM_APK=""
 ULLC_DIR="${ULLC_CODEC_DIR:-$ROOT/../ullc-codec}"
 OUT_DIR="$ROOT/dist/suite"
 
@@ -29,6 +31,8 @@ while [ $# -gt 0 ]; do
     --crosslink-dir) CROSSLINK_DIR="$2"; shift 2 ;;
     --ulac-dir)      ULAC_DIR="$2"; shift 2 ;;
     --daw-dir)       DAW_DIR="$2"; shift 2 ;;
+    --iem-dir)       IEM_DIR="$2"; shift 2 ;;
+    --iem-apk)       IEM_APK="$2"; shift 2 ;;
     --ullc-dir)      ULLC_DIR="$2"; shift 2 ;;
     --out-dir)       OUT_DIR="$2"; shift 2 ;;
     --version)       VERSION="$2"; shift 2 ;;
@@ -125,7 +129,7 @@ ctest --test-dir "$BUILD_ROOT/crosslink-build" --output-on-failure --repeat unti
   -E "^(test_engine_loopback|test_clock_sync_0ppm|test_daw_direct_slot|test_u2_zero_alloc_3slot_midi)$"
 cp "$BUILD_ROOT/crosslink-build/crosslink_node" "$STAGE/crosslink/bin/crosslink_node"
 
-echo "=== [6/7] Building & Testing BroadcastDAW v4.4.0-unified Linux CLI ==="
+echo "=== [6/7] Building & Testing BroadcastDAW v6.5.0 Linux CLI, ChronoFX.clap, chrono_fabric_agent & ChronoIEM v2.3.0 ==="
 cmake -S "$DAW_DIR" -B "$BUILD_ROOT/daw-build" -G "$GEN" \
   -DCMAKE_BUILD_TYPE=Release \
   -DDAW_BUILD_UI=OFF \
@@ -133,14 +137,29 @@ cmake -S "$DAW_DIR" -B "$BUILD_ROOT/daw-build" -G "$GEN" \
 cmake --build "$BUILD_ROOT/daw-build" --parallel "$NCPU"
 ctest --test-dir "$BUILD_ROOT/daw-build" --output-on-failure --repeat until-pass:2 \
   -E "^test_daw_crosslink_256ch_bitexact$"
-cp "$BUILD_ROOT/daw-build/broadcastdaw_cli" "$BUILD_ROOT/daw-build/daw_av_probe" "$STAGE/broadcastdaw/bin/"
+[ -f "$BUILD_ROOT/daw-build/chrono_fabric_agent" ] || { echo "[ERROR] chrono_fabric_agent missing from BroadcastDAW Linux build!" >&2; exit 1; }
+[ -f "$BUILD_ROOT/daw-build/ChronoFX.clap" ] || { echo "[ERROR] ChronoFX.clap missing from BroadcastDAW Linux build!" >&2; exit 1; }
+cp "$BUILD_ROOT/daw-build/broadcastdaw_cli" "$BUILD_ROOT/daw-build/daw_av_probe" "$BUILD_ROOT/daw-build/chrono_fabric_agent" "$STAGE/broadcastdaw/bin/"
 [ -f "$BUILD_ROOT/daw-build/chronofx_rack" ] && cp "$BUILD_ROOT/daw-build/chronofx_rack" "$STAGE/broadcastdaw/bin/"
-[ -f "$BUILD_ROOT/daw-build/ChronoFX.clap" ] && cp "$BUILD_ROOT/daw-build/ChronoFX.clap" "$STAGE/broadcastdaw/ChronoFX.clap"
+cp "$BUILD_ROOT/daw-build/ChronoFX.clap" "$STAGE/broadcastdaw/ChronoFX.clap"
 [ -f "$BUILD_ROOT/daw-build/cfx_pack" ] && cp "$BUILD_ROOT/daw-build/cfx_pack" "$STAGE/broadcastdaw/bin/"
 [ -f "$BUILD_ROOT/daw-build/cfx_validator" ] && cp "$BUILD_ROOT/daw-build/cfx_validator" "$STAGE/broadcastdaw/bin/"
 mkdir -p "$STAGE/broadcastdaw/PlugIns_CFX"
 if [ -d "$BUILD_ROOT/daw-build/PlugIns_CFX" ]; then
   cp "$BUILD_ROOT/daw-build/PlugIns_CFX/"*.cfx "$STAGE/broadcastdaw/PlugIns_CFX/"
+  cp "$BUILD_ROOT/daw-build/ChronoFX.clap" "$STAGE/broadcastdaw/PlugIns_CFX/ChronoFX.clap"
+fi
+
+if [ -d "$IEM_DIR" ] && [ -f "$IEM_DIR/CMakeLists.txt" ]; then
+  echo "=== [6b/7] Building & Testing ChronoIEM v2.3.0 (Linux x86_64) ==="
+  cmake -S "$IEM_DIR" -B "$BUILD_ROOT/iem-build" -G "$GEN" -DCMAKE_BUILD_TYPE=Release
+  cmake --build "$BUILD_ROOT/iem-build" --parallel "$NCPU"
+  ctest --test-dir "$BUILD_ROOT/iem-build" --output-on-failure
+  [ -f "$BUILD_ROOT/iem-build/chrono_iemd" ] && cp "$BUILD_ROOT/iem-build/chrono_iemd" "$STAGE/broadcastdaw/bin/"
+  [ -f "$BUILD_ROOT/iem-build/ChronoIEM_Hub" ] && cp "$BUILD_ROOT/iem-build/ChronoIEM_Hub" "$STAGE/broadcastdaw/bin/"
+fi
+if [ -n "$IEM_APK" ] && [ -f "$IEM_APK" ]; then
+  cp "$IEM_APK" "$STAGE/broadcastdaw/ChronoIEM-Monitor-v2.3.0.apk"
 fi
 
 # Helper script: crosslink-virtual-sink (PipeWire / PulseAudio / JACK helper)
@@ -246,8 +265,14 @@ if [ -d "$STAGE/broadcastdaw/PlugIns_CFX" ]; then
   cp "$STAGE/broadcastdaw/PlugIns_CFX/"*.cfx "$DEB_ROOT/usr/local/share/BroadcastDAW/PlugIns_CFX/"
 fi
 if [ -f "$STAGE/broadcastdaw/ChronoFX.clap" ]; then
-  mkdir -p "$DEB_ROOT/usr/local/lib/clap"
+  mkdir -p "$DEB_ROOT/usr/lib/clap" "$DEB_ROOT/usr/local/lib/clap" "$DEB_ROOT/usr/local/share/BroadcastDAW/PlugIns_CFX"
+  cp "$STAGE/broadcastdaw/ChronoFX.clap" "$DEB_ROOT/usr/lib/clap/ChronoFX.clap"
   cp "$STAGE/broadcastdaw/ChronoFX.clap" "$DEB_ROOT/usr/local/lib/clap/ChronoFX.clap"
+  cp "$STAGE/broadcastdaw/ChronoFX.clap" "$DEB_ROOT/usr/local/share/BroadcastDAW/PlugIns_CFX/ChronoFX.clap"
+fi
+if [ -f "$STAGE/broadcastdaw/ChronoIEM-Monitor-v2.3.0.apk" ]; then
+  mkdir -p "$DEB_ROOT/usr/local/share/BroadcastDAW"
+  cp "$STAGE/broadcastdaw/ChronoIEM-Monitor-v2.3.0.apk" "$DEB_ROOT/usr/local/share/BroadcastDAW/ChronoIEM-Monitor-v2.3.0.apk"
 fi
 cp "$STAGE/tools/lanvid-doctor" "$DEB_ROOT/usr/local/bin/lanvid-doctor"
 cp -P "$STAGE/core/lib/"* "$DEB_ROOT/usr/local/lib/"
@@ -279,9 +304,10 @@ Architecture: amd64
 Maintainer: Manul02-NDN <noreply@github.com>
 Depends: libc6, libstdc++6
 Recommends: avahi-daemon, libcap2-bin
-Description: LanVid & CrossLink Studio Suite v${VERSION} (Unified 256-ch ULAC-256 Audio & Video)
- Includes CrossLink v1.2.0-unified (crosslink_node + virtual-sink + systemd unit),
- BroadcastDAW v4.4.0-unified CLI, obs-lanvid OBS Studio plugin (256-ch Tap + ChronoAV),
+Description: LanVid & CrossLink Studio Suite v${VERSION} (Unified 256-ch ULAC-256, CFAB2, ChronoFX CLAP & Video)
+ Includes CrossLink v1.6.1 (crosslink_node + virtual-sink + systemd unit),
+ BroadcastDAW v6.5.0 CLI + ChronoFX_Rack + ChronoFX.clap (50/50 .cfx) + chrono_fabric_agent (CFAB2),
+ ChronoIEM v2.3.0 (chrono_iemd + Android APK), obs-lanvid v2.5.0 OBS Studio plugin,
  LanVid Monitor, LanVid Intercom, liblanvid_core.so, RT audio limits and lanvid-doctor.
 EOF
 
@@ -292,17 +318,19 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl disable --now lanvid-dsp.service >/dev/null 2>&1 || true
 fi
 rm -f /etc/systemd/system/lanvid-dsp.service /usr/local/bin/lanvid_dsp_server 2>/dev/null || true
-if command -v setcap >/dev/null 2>&1 && [ -x /usr/local/bin/crosslink_node ]; then
-  setcap cap_net_raw,cap_net_admin,cap_sys_nice=eip /usr/local/bin/crosslink_node 2>/dev/null || true
+if command -v setcap >/dev/null 2>&1; then
+  for rtbin in /usr/local/bin/crosslink_node /usr/local/bin/chrono_fabric_agent /usr/local/bin/chrono_iemd; do
+    [ -x "$rtbin" ] && setcap cap_net_raw,cap_net_admin,cap_sys_nice=eip "$rtbin" 2>/dev/null || true
+  done
 fi
 ldconfig 2>/dev/null || true
 sysctl --system >/dev/null 2>&1 || true
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-  for spec in 5000:5037/udp 5099/udp 5353/udp 50209:50218/udp 50300/udp 50305/udp 51220:51235/udp 5029:5044/tcp; do
+  for spec in 5000:5037/udp 5099/udp 5353/udp 50209:50221/udp 50300/udp 50305/udp 51220:51235/udp 5029:5044/tcp; do
     ufw allow "$spec" comment 'LanVid & CrossLink Suite' >/dev/null 2>&1 || true
   done
 elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-  for spec in 5000-5037/udp 5099/udp 5353/udp 50209-50218/udp 50300/udp 50305/udp 51220-51235/udp 5029-5044/tcp; do
+  for spec in 5000-5037/udp 5099/udp 5353/udp 50209-50221/udp 50300/udp 50305/udp 51220-51235/udp 5029-5044/tcp; do
     firewall-cmd --permanent --add-port="$spec" >/dev/null 2>&1 || true
   done
   firewall-cmd --reload >/dev/null 2>&1 || true

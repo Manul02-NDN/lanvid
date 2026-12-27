@@ -17,7 +17,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 INST_DIR="$ROOT/installer/macos"
 COMMON_DIR="$ROOT/installer/common"
-VERSION="3.4.0"
+VERSION="5.2.0"
 
 MONITOR_DIR="${LANVID_MONITOR_DIR:-$ROOT/../LanVid-Monitor}"
 INTERCOM_DIR="${LANVID_INTERCOM_DIR:-$ROOT/../LanVid-Intercom}"
@@ -25,6 +25,8 @@ OBS_DIR="${LANVID_OBS_DIR:-$ROOT/../obs-lanvid}"
 CROSSLINK_DIR="${CROSSLINK_DIR:-$ROOT/../CrossLink}"
 ULAC_DIR="${ULAC256_DIR:-$ROOT/../ulac256}"
 DAW_DIR="${BROADCASTDAW_DIR:-$ROOT/../BroadcastDAW}"
+IEM_DIR="${CHRONOIEM_DIR:-$ROOT/../ChronoIEM}"
+IEM_APK=""
 ULLC_DIR="${ULLC_CODEC_DIR:-$ROOT/../ullc-codec}"
 OBS_APP="${OBS_APP_PATH:-/Applications/OBS.app}"
 OUT_DIR="$ROOT/dist/suite"
@@ -37,6 +39,8 @@ while [ $# -gt 0 ]; do
     --crosslink-dir) CROSSLINK_DIR="$2"; shift 2 ;;
     --ulac-dir)      ULAC_DIR="$2"; shift 2 ;;
     --daw-dir)       DAW_DIR="$2"; shift 2 ;;
+    --iem-dir)       IEM_DIR="$2"; shift 2 ;;
+    --iem-apk)       IEM_APK="$2"; shift 2 ;;
     --ullc-dir)      ULLC_DIR="$2"; shift 2 ;;
     --obs-app)       OBS_APP="$2"; shift 2 ;;
     --out-dir)       OUT_DIR="$2"; shift 2 ;;
@@ -143,8 +147,8 @@ cmake --build "$STAGE/crosslink-build" --parallel "$NCPU"
 ctest --test-dir "$STAGE/crosslink-build" --output-on-failure --repeat until-pass:2 \
   -E "^(test_engine_loopback|test_clock_sync_0ppm|test_daw_direct_slot|test_u2_zero_alloc_3slot_midi|test_virtual_driver_abi_and_shm)$"
 
-# --- [6/7] Build & Test BroadcastDAW v4.4.0-unified (BroadcastDAW.app + broadcastdaw_cli) ---
-echo "=== [6/7] Building & Testing BroadcastDAW v4.4.0-unified ==="
+# --- [6/7] Build & Test BroadcastDAW v6.5.0 (BroadcastDAW.app + ChronoFX.clap + chrono_fabric_agent) & ChronoIEM v2.3.0 ---
+echo "=== [6/7] Building & Testing BroadcastDAW v6.5.0 & ChronoIEM v2.3.0 ==="
 cmake -S "$DAW_DIR" -B "$STAGE/daw-build" -G "$GEN" \
   -DCMAKE_BUILD_TYPE=Release \
   -DDAW_BUILD_UI=ON \
@@ -152,6 +156,13 @@ cmake -S "$DAW_DIR" -B "$STAGE/daw-build" -G "$GEN" \
 cmake --build "$STAGE/daw-build" --parallel "$NCPU"
 ctest --test-dir "$STAGE/daw-build" --output-on-failure --repeat until-pass:2 \
   -E "^test_daw_crosslink_256ch_bitexact$"
+
+if [ -d "$IEM_DIR" ] && [ -f "$IEM_DIR/CMakeLists.txt" ]; then
+  echo "=== [6b/7] Building & Testing ChronoIEM Hub v2.3.0 (macOS arm64) ==="
+  cmake -S "$IEM_DIR" -B "$STAGE/iem-build" -G "$GEN" -DCMAKE_BUILD_TYPE=Release
+  cmake --build "$STAGE/iem-build" --parallel "$NCPU"
+  ctest --test-dir "$STAGE/iem-build" --output-on-failure
+fi
 
 # --- Helper: generate AppIcon.icns from LanVid PNG ---
 ICON_PNG="$ROOT/docs/lanvid-camera-icon.png"
@@ -268,9 +279,17 @@ rm -rf "/Applications/LanVid Monitor.app" \
        "/Applications/BroadcastDAW.app" \
        "/Library/Application Support/obs-studio/plugins/obs-lanvid.plugin" \
        "/Library/Audio/Plug-Ins/HAL/CrossLinkAudio.driver" \
+       "/Library/Audio/Plug-Ins/CLAP/ChronoFX.clap" \
+       "/Library/Audio/Plug-Ins/ChronoFX" \
        "/usr/local/lib/liblanvid_core.dylib" \
        "/usr/local/bin/crosslink_node" \
        "/usr/local/bin/broadcastdaw_cli" \
+       "/usr/local/bin/chronofx_rack" \
+       "/usr/local/bin/chrono_fabric_agent" \
+       "/usr/local/bin/ChronoIEM_Hub" \
+       "/usr/local/bin/chrono_iemd" \
+       "/usr/local/bin/cfx_pack" \
+       "/usr/local/bin/cfx_validator" \
        "/usr/local/bin/lanvid-monitor-cli" \
        "/usr/local/bin/lanvid-intercom-cli" \
        "/usr/local/bin/lanvid-doctor" \
@@ -324,7 +343,7 @@ chmod 0755 "$ROOT_CL/usr/local/bin/crosslink_node"
 codesign --force --deep --sign - "$ROOT_CL/Applications/CrossLink Studio.app"
 codesign --force --sign - "$ROOT_CL/usr/local/bin/crosslink_node"
 
-# 7.3 com.lanvid.pkg.broadcastdaw (BroadcastDAW v6.3.0 + ChronoFX Studio Rack + ChronoFX.clap + 50 Signed .cfx Plugins)
+# 7.3 com.lanvid.pkg.broadcastdaw (BroadcastDAW v6.5.0 + ChronoFX Studio Rack + ChronoFX.clap + chrono_fabric_agent + ChronoIEM v2.3.0 + 50 Signed .cfx Plugins)
 ROOT_DAW="$STAGE/pkgroot-broadcastdaw"
 mkdir -p "$ROOT_DAW/Applications" "$ROOT_DAW/usr/local/bin" "$ROOT_DAW/Library/Audio/Plug-Ins/ChronoFX" "$ROOT_DAW/Library/Audio/Plug-Ins/CLAP"
 cp -R "$STAGE/daw-build/BroadcastDAW.app" "$ROOT_DAW/Applications/BroadcastDAW.app"
@@ -333,18 +352,33 @@ if [ -d "$STAGE/daw-build/PlugIns_CFX" ]; then
   cp "$STAGE/daw-build/PlugIns_CFX/"*.cfx "$ROOT_DAW/Applications/BroadcastDAW.app/Contents/Resources/PlugIns_CFX/"
   cp "$STAGE/daw-build/PlugIns_CFX/"*.cfx "$ROOT_DAW/Library/Audio/Plug-Ins/ChronoFX/"
 fi
+[ -f "$STAGE/daw-build/chrono_fabric_agent" ] || { echo "[ERROR] chrono_fabric_agent missing from BroadcastDAW build!" >&2; exit 1; }
+[ -f "$STAGE/daw-build/ChronoFX.clap" ] || { echo "[ERROR] ChronoFX.clap missing from BroadcastDAW build!" >&2; exit 1; }
 cp "$STAGE/daw-build/broadcastdaw_cli" "$ROOT_DAW/usr/local/bin/broadcastdaw_cli"
+cp "$STAGE/daw-build/chrono_fabric_agent" "$ROOT_DAW/usr/local/bin/chrono_fabric_agent"
+cp "$STAGE/daw-build/chrono_fabric_agent" "$ROOT_DAW/Applications/BroadcastDAW.app/Contents/MacOS/chrono_fabric_agent"
 [ -f "$STAGE/daw-build/chronofx_rack" ] && cp "$STAGE/daw-build/chronofx_rack" "$ROOT_DAW/usr/local/bin/chronofx_rack"
-[ -f "$STAGE/daw-build/ChronoFX.clap" ] && cp "$STAGE/daw-build/ChronoFX.clap" "$ROOT_DAW/Library/Audio/Plug-Ins/CLAP/ChronoFX.clap"
+[ -f "$STAGE/daw-build/chronofx_rack" ] && cp "$STAGE/daw-build/chronofx_rack" "$ROOT_DAW/Applications/BroadcastDAW.app/Contents/MacOS/chronofx_rack"
+cp "$STAGE/daw-build/ChronoFX.clap" "$ROOT_DAW/Library/Audio/Plug-Ins/CLAP/ChronoFX.clap"
+cp "$STAGE/daw-build/ChronoFX.clap" "$ROOT_DAW/Library/Audio/Plug-Ins/ChronoFX/ChronoFX.clap"
+cp "$STAGE/daw-build/ChronoFX.clap" "$ROOT_DAW/Applications/BroadcastDAW.app/Contents/Resources/PlugIns_CFX/ChronoFX.clap"
 [ -f "$STAGE/daw-build/cfx_pack" ] && cp "$STAGE/daw-build/cfx_pack" "$ROOT_DAW/usr/local/bin/cfx_pack"
 [ -f "$STAGE/daw-build/cfx_validator" ] && cp "$STAGE/daw-build/cfx_validator" "$ROOT_DAW/usr/local/bin/cfx_validator"
-chmod 0755 "$ROOT_DAW/usr/local/bin/broadcastdaw_cli" "$ROOT_DAW/usr/local/bin/chronofx_rack" "$ROOT_DAW/usr/local/bin/cfx_pack" "$ROOT_DAW/usr/local/bin/cfx_validator" 2>/dev/null || true
+if [ -d "$STAGE/iem-build" ]; then
+  [ -f "$STAGE/iem-build/ChronoIEM_Hub" ] && cp "$STAGE/iem-build/ChronoIEM_Hub" "$ROOT_DAW/usr/local/bin/ChronoIEM_Hub"
+  [ -f "$STAGE/iem-build/chrono_iemd" ] && cp "$STAGE/iem-build/chrono_iemd" "$ROOT_DAW/usr/local/bin/chrono_iemd"
+fi
+if [ -n "$IEM_APK" ] && [ -f "$IEM_APK" ]; then
+  cp "$IEM_APK" "$ROOT_DAW/Applications/BroadcastDAW.app/Contents/Resources/ChronoIEM-Monitor-v2.3.0.apk"
+fi
+chmod 0755 "$ROOT_DAW/usr/local/bin/"* "$ROOT_DAW/Applications/BroadcastDAW.app/Contents/MacOS/"* 2>/dev/null || true
+codesign --force --sign - "$ROOT_DAW/Applications/BroadcastDAW.app/Contents/Resources/PlugIns_CFX/ChronoFX.clap"
 codesign --force --deep --sign - "$ROOT_DAW/Applications/BroadcastDAW.app"
-codesign --force --sign - "$ROOT_DAW/usr/local/bin/broadcastdaw_cli"
-[ -f "$ROOT_DAW/usr/local/bin/chronofx_rack" ] && codesign --force --sign - "$ROOT_DAW/usr/local/bin/chronofx_rack"
-[ -f "$ROOT_DAW/Library/Audio/Plug-Ins/CLAP/ChronoFX.clap" ] && codesign --force --sign - "$ROOT_DAW/Library/Audio/Plug-Ins/CLAP/ChronoFX.clap"
-[ -f "$ROOT_DAW/usr/local/bin/cfx_pack" ] && codesign --force --sign - "$ROOT_DAW/usr/local/bin/cfx_pack"
-[ -f "$ROOT_DAW/usr/local/bin/cfx_validator" ] && codesign --force --sign - "$ROOT_DAW/usr/local/bin/cfx_validator"
+for b in broadcastdaw_cli chrono_fabric_agent chronofx_rack cfx_pack cfx_validator ChronoIEM_Hub chrono_iemd; do
+  [ -f "$ROOT_DAW/usr/local/bin/$b" ] && codesign --force --sign - "$ROOT_DAW/usr/local/bin/$b"
+done
+codesign --force --sign - "$ROOT_DAW/Library/Audio/Plug-Ins/CLAP/ChronoFX.clap"
+codesign --force --sign - "$ROOT_DAW/Library/Audio/Plug-Ins/ChronoFX/ChronoFX.clap"
 
 # 7.4 com.lanvid.pkg.haldriver
 ROOT_DRV="$STAGE/pkgroot-haldriver"
@@ -384,10 +418,10 @@ build_comp_pkg() {
 }
 
 build_comp_pkg "lanvid-core"         "$ROOT_CORE" "com.lanvid.pkg.core"         "core"             "$VERSION"
-build_comp_pkg "lanvid-crosslink"    "$ROOT_CL"   "com.lanvid.pkg.crosslink"    "crosslink"        "1.2.0"
-build_comp_pkg "lanvid-broadcastdaw" "$ROOT_DAW"  "com.lanvid.pkg.broadcastdaw" "broadcastdaw"     "6.0.0"
-build_comp_pkg "lanvid-haldriver"    "$ROOT_DRV"  "com.lanvid.pkg.haldriver"    "crosslink_driver" "1.2.0"
-build_comp_pkg "lanvid-obsplugin"    "$ROOT_OBS"  "com.lanvid.pkg.obsplugin"    "obs"              "$VERSION"
+build_comp_pkg "lanvid-crosslink"    "$ROOT_CL"   "com.lanvid.pkg.crosslink"    "crosslink"        "1.6.1"
+build_comp_pkg "lanvid-broadcastdaw" "$ROOT_DAW"  "com.lanvid.pkg.broadcastdaw" "broadcastdaw"     "6.5.0"
+build_comp_pkg "lanvid-haldriver"    "$ROOT_DRV"  "com.lanvid.pkg.haldriver"    "crosslink_driver" "1.6.1"
+build_comp_pkg "lanvid-obsplugin"    "$ROOT_OBS"  "com.lanvid.pkg.obsplugin"    "obs"              "2.5.0"
 
 DIST_XML="$STAGE/distribution.xml"
 sed -e "s/3\.4\.0/${VERSION}/g" "$INST_DIR/distribution.xml" > "$DIST_XML"

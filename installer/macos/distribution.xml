@@ -32,23 +32,23 @@
     </choice>
 
     <choice id="choice_crosslink"
-            title="CrossLink Studio v1.2.0-unified (256x256 ULAC-256 AoIP + LAN MIDI2)"
-            description="CrossLink Studio.app and /usr/local/bin/crosslink_node (256x256 ULAC-256 v1.9.0, 3-slot POSIX SHM v2.1, CoreMIDI LAN MIDI2 bridge, CSPL2 HMAC Stagebox Tandem, CIEM2 monitor)."
+            title="CrossLink Studio v1.6.1 (256x256 ULAC-256 AoIP + Auto-LAN CFAB1 + LAN MIDI2)"
+            description="CrossLink Studio.app and /usr/local/bin/crosslink_node (256x256 ULAC-256, 3-slot POSIX SHM v2.1, CoreMIDI LAN MIDI2 bridge, CSPL2 HMAC Stagebox Tandem, CIEM2 monitor)."
             start_selected="true"
             enabled="true">
         <pkg-ref id="com.lanvid.pkg.crosslink" />
     </choice>
 
     <choice id="choice_broadcastdaw"
-            title="BroadcastDAW v4.4.0-unified (Native Cocoa Broadcast DAW + CLI)"
-            description="BroadcastDAW.app and /usr/local/bin/broadcastdaw_cli (256-ch CrossLink Direct SHM, CSPL2 Auto-Gain Compensation, ITU-R BS.1770-4 / EBU R128 Finalizer, BroadcastDAW_ChronoAV_v1 Lip-Sync)."
+            title="BroadcastDAW v6.5.0 + ChronoFX.clap (50/50) + CFAB2 Agent + ChronoIEM v2.3.0"
+            description="BroadcastDAW.app, chronofx_rack, ChronoFX.clap (/Library/Audio/Plug-Ins/CLAP + 50 .cfx capsules), chrono_fabric_agent (CFAB2 LAN Audio Fabric), ChronoIEM_Hub &amp; chrono_iemd v2.3.0."
             start_selected="true"
             enabled="true">
         <pkg-ref id="com.lanvid.pkg.broadcastdaw" />
     </choice>
 
     <choice id="choice_haldriver"
-            title="CrossLink Virtual 256x256 Audio Driver (CoreAudio HAL)"
+            title="CrossLink Virtual 256x256 Audio Driver v1.6.1 (CoreAudio HAL)"
             description="/Library/Audio/Plug-Ins/HAL/CrossLinkAudio.driver (256x256 virtual audio device + 2-ch System loopback for Logic Pro, REAPER, Ableton, Cubase, Pro Tools). Restarts coreaudiod automatically."
             start_selected="true"
             enabled="true">
@@ -56,16 +56,16 @@
     </choice>
 
     <choice id="choice_obsplugin"
-            title="OBS Studio Plugin — obs-lanvid v3.4.0 (256-ch Tap + ChronoAV)"
-            description="/Library/Application Support/obs-studio/plugins/obs-lanvid.plugin (Multi-Cam ULLC-HE Video Source, 256-ch CrossLink_Broadcast_Tap, BroadcastDAW_ChronoAV_v1 Auto Lip-Sync, uk-UA/en-US locales)."
+            title="OBS Studio Plugin — obs-lanvid v2.5.0 (4-Slot ChronoFX .cfx + 256-ch Tap + ChronoAV)"
+            description="/Library/Application Support/obs-studio/plugins/obs-lanvid.plugin (4-Slot ChronoFX .cfx Audio Filter, Multi-Cam ULLC-HE Video Source, 256-ch CrossLink_Broadcast_Tap, ChronoAV Lip-Sync)."
             start_selected="true"
             enabled="true">
         <pkg-ref id="com.lanvid.pkg.obsplugin" />
     </choice>
 
     <pkg-ref id="com.lanvid.pkg.core" version="3.4.0" onConclusion="none">lanvid-core.pkg</pkg-ref>
-    <pkg-ref id="com.lanvid.pkg.crosslink" version="1.2.0" onConclusion="none">lanvid-crosslink.pkg</pkg-ref>
-    <pkg-ref id="com.lanvid.pkg.broadcastdaw" version="4.4.0" onConclusion="none">lanvid-broadcastdaw.pkg</pkg-ref>
-    <pkg-ref id="com.lanvid.pkg.haldriver" version="1.2.0" onConclusion="none">lanvid-haldriver.pkg</pkg-ref>
-    <pkg-ref id="com.lanvid.pkg.obsplugin" version="3.4.0" onConclusion="none">lanvid-obsplugin.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.pkg.crosslink" version="1.6.1" onConclusion="none">lanvid-crosslink.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.pkg.broadcastdaw" version="6.5.0" onConclusion="none">lanvid-broadcastdaw.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.pkg.haldriver" version="1.6.1" onConclusion="none">lanvid-haldriver.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.pkg.obsplugin" version="2.5.0" onConclusion="none">lanvid-obsplugin.pkg</pkg-ref>
 </installer-gui-script>

@@ -11,9 +11,6 @@ name: Build & Release LanVid & CrossLink Suite Unified Installer
 #   7. Zero-Config OS Tuning + lanvid-doctor
 
 on:
-  push:
-    tags:
-      - 'suite-v*'
   workflow_dispatch:
     inputs:
       publish_release:

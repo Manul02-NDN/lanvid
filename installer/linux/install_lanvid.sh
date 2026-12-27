@@ -11,7 +11,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="$(cat "$HERE/VERSION" 2>/dev/null || echo "3.4.0")"
+VERSION="$(cat "$HERE/VERSION" 2>/dev/null || echo "5.2.0")"
 
 MODE=""
 PREFIX="/usr/local"
@@ -51,6 +51,11 @@ do_check() {
     "$PREFIX/bin/crosslink_node" \
     "$PREFIX/bin/crosslink-virtual-sink" \
     "$PREFIX/bin/broadcastdaw_cli" \
+    "$PREFIX/bin/chronofx_rack" \
+    "$PREFIX/bin/chrono_fabric_agent" \
+    "/usr/lib/clap/ChronoFX.clap" \
+    "$PREFIX/lib/clap/ChronoFX.clap" \
+    "$PREFIX/share/BroadcastDAW/PlugIns_CFX/ChronoFX.clap" \
     "$PREFIX/bin/LanVidMonitor" \
     "$PREFIX/bin/LanVidIntercom" \
     "$PREFIX/lib/liblanvid_core.so" \
@@ -83,6 +88,14 @@ do_uninstall() {
     "$PREFIX/bin/crosslink-virtual-sink" \
     "$PREFIX/bin/broadcastdaw_cli" \
     "$PREFIX/bin/daw_av_probe" \
+    "$PREFIX/bin/chronofx_rack" \
+    "$PREFIX/bin/chrono_fabric_agent" \
+    "$PREFIX/bin/chrono_iemd" \
+    "$PREFIX/bin/ChronoIEM_Hub" \
+    "$PREFIX/bin/cfx_pack" \
+    "$PREFIX/bin/cfx_validator" \
+    "/usr/lib/clap/ChronoFX.clap" \
+    "$PREFIX/lib/clap/ChronoFX.clap" \
     "$PREFIX/bin/LanVidMonitor" \
     "$PREFIX/bin/lanvid_monitor_cli" \
     "$PREFIX/bin/lanvid-monitor-cli" \
@@ -104,6 +117,7 @@ do_uninstall() {
     "/usr/share/applications/lanvid-intercom.desktop"
   run_priv rm -rf \
     "/usr/share/obs/obs-plugins/obs-lanvid" \
+    "$PREFIX/share/BroadcastDAW" \
     "$REAL_HOME/.config/obs-studio/plugins/obs-lanvid"
   run_priv ldconfig 2>/dev/null || true
   echo "[OK] LanVid & CrossLink Studio Suite v${VERSION} removed cleanly."
@@ -197,14 +211,24 @@ if [ "$SEL_CROSSLINK" -eq 1 ] && [ -d "$HERE/crosslink" ]; then
   run_priv cp "$HERE/crosslink/systemd/crosslink-node@.service" /etc/systemd/system/crosslink-node@.service
 fi
 
-# 3. BroadcastDAW v5.6.0 CLI + 50 Signed ChronoFX (.cfx) Plugins
+# 3. BroadcastDAW v6.5.0 CLI + ChronoFX_Rack + ChronoFX.clap + chrono_fabric_agent + ChronoIEM v2.3.0 + 50 Signed ChronoFX (.cfx) Plugins
 if [ "$SEL_DAW" -eq 1 ] && [ -d "$HERE/broadcastdaw" ]; then
-  echo "[INSTALL] BroadcastDAW v5.6.0 CLI & 50 ChronoFX (.cfx) Plugins -> $PREFIX"
+  echo "[INSTALL] BroadcastDAW v6.5.0 CLI, ChronoFX.clap, chrono_fabric_agent & 50 ChronoFX (.cfx) Plugins -> $PREFIX"
   run_priv cp "$HERE/broadcastdaw/bin/"* "$PREFIX/bin/"
-  run_priv chmod 0755 "$PREFIX/bin/broadcastdaw_cli" "$PREFIX/bin/daw_av_probe" "$PREFIX/bin/cfx_pack" "$PREFIX/bin/cfx_validator" 2>/dev/null || true
+  run_priv chmod 0755 "$PREFIX/bin/broadcastdaw_cli" "$PREFIX/bin/daw_av_probe" "$PREFIX/bin/chronofx_rack" "$PREFIX/bin/chrono_fabric_agent" "$PREFIX/bin/chrono_iemd" "$PREFIX/bin/ChronoIEM_Hub" "$PREFIX/bin/cfx_pack" "$PREFIX/bin/cfx_validator" 2>/dev/null || true
   if [ -d "$HERE/broadcastdaw/PlugIns_CFX" ]; then
     run_priv mkdir -p "$PREFIX/share/BroadcastDAW/PlugIns_CFX"
     run_priv cp "$HERE/broadcastdaw/PlugIns_CFX/"*.cfx "$PREFIX/share/BroadcastDAW/PlugIns_CFX/"
+  fi
+  if [ -f "$HERE/broadcastdaw/ChronoFX.clap" ]; then
+    run_priv mkdir -p /usr/lib/clap "$PREFIX/lib/clap" "$PREFIX/share/BroadcastDAW/PlugIns_CFX"
+    run_priv cp "$HERE/broadcastdaw/ChronoFX.clap" /usr/lib/clap/ChronoFX.clap
+    run_priv cp "$HERE/broadcastdaw/ChronoFX.clap" "$PREFIX/lib/clap/ChronoFX.clap"
+    run_priv cp "$HERE/broadcastdaw/ChronoFX.clap" "$PREFIX/share/BroadcastDAW/PlugIns_CFX/ChronoFX.clap"
+  fi
+  if [ -f "$HERE/broadcastdaw/ChronoIEM-Monitor-v2.3.0.apk" ]; then
+    run_priv mkdir -p "$PREFIX/share/BroadcastDAW"
+    run_priv cp "$HERE/broadcastdaw/ChronoIEM-Monitor-v2.3.0.apk" "$PREFIX/share/BroadcastDAW/ChronoIEM-Monitor-v2.3.0.apk"
   fi
 fi
 
@@ -243,9 +267,11 @@ if [ "$SEL_SYS" -eq 1 ]; then
   fi
   run_priv rm -f /etc/systemd/system/lanvid-dsp.service /usr/local/bin/lanvid_dsp_server 2>/dev/null || true
 
-  # POSIX capabilities for crosslink_node
-  if [ -x "$PREFIX/bin/crosslink_node" ] && command -v setcap >/dev/null 2>&1; then
-    run_priv setcap cap_net_raw,cap_net_admin,cap_sys_nice=eip "$PREFIX/bin/crosslink_node" 2>/dev/null || true
+  # POSIX capabilities for crosslink_node, chrono_fabric_agent & chrono_iemd
+  if command -v setcap >/dev/null 2>&1; then
+    for rtbin in "$PREFIX/bin/crosslink_node" "$PREFIX/bin/chrono_fabric_agent" "$PREFIX/bin/chrono_iemd"; do
+      [ -x "$rtbin" ] && run_priv setcap cap_net_raw,cap_net_admin,cap_sys_nice=eip "$rtbin" 2>/dev/null || true
+    done
   fi
 
   # Real-Time audio scheduling limits
@@ -270,12 +296,12 @@ EOF'
 
   # Firewall rules (UFW or firewalld)
   if command -v ufw >/dev/null 2>&1 && run_priv ufw status 2>/dev/null | grep -q "Status: active"; then
-    for spec in 5000:5037/udp 5099/udp 5353/udp 50209:50218/udp 50300/udp 50305/udp 51220:51235/udp 5029:5044/tcp; do
-      run_priv ufw allow "$spec" comment 'LanVid & CrossLink Suite v3.4.0' >/dev/null 2>&1 || true
+    for spec in 5000:5037/udp 5099/udp 5353/udp 50209:50221/udp 50300/udp 50305/udp 51220:51235/udp 5029:5044/tcp; do
+      run_priv ufw allow "$spec" comment 'LanVid & CrossLink Suite v5.2.0' >/dev/null 2>&1 || true
     done
     echo "[OK] UFW Firewall rules applied."
   elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    for spec in 5000-5037/udp 5099/udp 5353/udp 50209-50218/udp 50300/udp 50305/udp 51220-51235/udp 5029-5044/tcp; do
+    for spec in 5000-5037/udp 5099/udp 5353/udp 50209-50221/udp 50300/udp 50305/udp 51220-51235/udp 5029-5044/tcp; do
       run_priv firewall-cmd --permanent --add-port="$spec" >/dev/null 2>&1 || true
     done
     run_priv firewall-cmd --reload >/dev/null 2>&1 || true
@@ -291,6 +317,10 @@ if [ \"\$(id -u)\" -ne 0 ]; then exec sudo \"\$0\" \"\$@\"; fi
 systemctl disable --now lanvid-dsp.service >/dev/null 2>&1 || true
 rm -f /usr/local/bin/crosslink_node /usr/local/bin/crosslink-virtual-sink \
       /usr/local/bin/broadcastdaw_cli /usr/local/bin/daw_av_probe \
+      /usr/local/bin/chronofx_rack /usr/local/bin/chrono_fabric_agent \
+      /usr/local/bin/chrono_iemd /usr/local/bin/ChronoIEM_Hub \
+      /usr/local/bin/cfx_pack /usr/local/bin/cfx_validator \
+      /usr/lib/clap/ChronoFX.clap /usr/local/lib/clap/ChronoFX.clap \
       /usr/local/bin/LanVidMonitor /usr/local/bin/lanvid_monitor_cli /usr/local/bin/lanvid-monitor-cli \
       /usr/local/bin/LanVidIntercom /usr/local/bin/lanvid_intercom_cli /usr/local/bin/lanvid-intercom-cli \
       /usr/local/bin/lanvid-doctor /usr/local/bin/lanvid-suite-uninstall \

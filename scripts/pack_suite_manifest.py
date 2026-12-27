@@ -128,6 +128,7 @@ def main() -> int:
         "linux_x64_run":  [f"LanVid-Suite-v{v}-Linux-x86_64.run", "LanVid-Suite-Linux-x86_64.run"],
         "linux_x64_deb":  [f"lanvid-suite_{v}_amd64.deb", "lanvid-suite_amd64.deb"],
         "android_apk":    [f"LanVid-Camera-v{v}-android.apk", "LanVid-Camera-android.apk"],
+        "chronoiem_apk":  ["ChronoIEM-Monitor-v2.3.0.apk"],
     }
     artifacts: dict[str, dict] = {}
     for k, names in candidates.items():

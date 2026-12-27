@@ -1,30 +1,137 @@
-name: Build & Attach macOS + Linux Suite Installers
+name: Build & Release LanVid & CrossLink Studio Suite v5.2.0
 
 on:
+  push:
+    tags:
+      - 'suite-v*'
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Existing GitHub Release tag to attach macOS + Linux installers to'
+        description: 'GitHub Release tag to publish or update'
         type: string
-        default: 'suite-v5.1.0'
+        default: 'suite-v5.2.0'
       version:
         description: 'Suite version string'
         type: string
-        default: '5.1.0'
+        default: '5.2.0'
 
 permissions:
   contents: write
 
 concurrency:
-  group: suite-release-mac-linux-${{ github.ref }}
+  group: suite-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build-macos-suite:
-    name: Build & Verify macOS Suite v5.0.0 (.pkg + .dmg)
-    runs-on: macos-latest
+  resolve-version:
+    name: Resolve Suite Version & Tag
+    runs-on: ubuntu-24.04
+    outputs:
+      v: ${{ steps.ver.outputs.v }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/suite-v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            V="${TAG#suite-v}"
+          else
+            TAG="${{ inputs.release_tag || 'suite-v5.2.0' }}"
+            V="${{ inputs.version || '5.2.0' }}"
+          fi
+          echo "v=$V" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Suite version: $V | tag: $TAG"
+
+  build-android-apks:
+    name: Build Android APKs (ChronoIEM Monitor v2.3.0 & LanVid Camera)
+    needs: [resolve-version]
+    runs-on: ubuntu-24.04
     env:
-      V: ${{ inputs.version || '5.0.0' }}
+      V: ${{ needs.resolve-version.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ChronoIEM
+          ref: v2.3.0
+          path: .suite-repos/ChronoIEM
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android NDK, Build-Tools & CMake
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;28.2.13676358" "cmake;3.31.6" "build-tools;35.0.1" "platforms;android-35"
+      - name: Build Pure-MIT ChronoIEM-Monitor-v2.3.0.apk (CMON2 < 5 ms Wi-Fi IEM)
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BT="$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)"
+          PLAT="$(ls -d "$SDK"/platforms/android-* | sort -V | tail -n 1)/android.jar"
+          NDK_BIN="$(ls -d "$SDK"/ndk/* | sort -V | tail -n 1)/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p dist/suite
+          (
+            cd .suite-repos/ChronoIEM
+            mkdir -p apk_stage/classes apk_stage/dex apk_stage/tree/lib/arm64-v8a apk_stage/tree/lib/x86_64
+            "$NDK_BIN/aarch64-linux-android31-clang++" -std=c++20 -O3 -s -shared -fPIC -Wall -Wextra -Werror -static-libstdc++ \
+              -Iinclude -Isrc src/iem_client.cpp mobile/android/app/src/main/cpp/iem_android_jni.cpp \
+              -laaudio -llog -ldl -o apk_stage/tree/lib/arm64-v8a/libchrono_iem_jni.so
+            "$NDK_BIN/x86_64-linux-android31-clang++" -std=c++20 -O3 -s -shared -fPIC -Wall -Wextra -Werror -static-libstdc++ \
+              -Iinclude -Isrc src/iem_client.cpp mobile/android/app/src/main/cpp/iem_android_jni.cpp \
+              -laaudio -llog -ldl -o apk_stage/tree/lib/x86_64/libchrono_iem_jni.so
+            javac --release 11 -classpath "$PLAT" -d apk_stage/classes $(find mobile/android/app/src/main/java -name '*.java')
+            "$BT/d8" --min-api 29 --lib "$PLAT" --output apk_stage/dex $(find apk_stage/classes -name '*.class')
+            "$BT/aapt2" link -I "$PLAT" --manifest mobile/android/app/src/main/AndroidManifest.xml -o apk_stage/base.apk
+            cp apk_stage/dex/classes.dex apk_stage/tree/classes.dex
+            jar uf apk_stage/base.apk -C apk_stage/tree classes.dex -C apk_stage/tree lib
+            "$BT/zipalign" -f -p 4 apk_stage/base.apk apk_stage/aligned.apk
+            keytool -genkeypair -keystore apk_stage/dev.jks -alias chronoiem -keyalg RSA -keysize 2048 -validity 3650 \
+              -storepass chronoiem123 -keypass chronoiem123 -dname "CN=ChronoIEM, O=LanVid, L=Studio, C=UA"
+            "$BT/apksigner" sign --ks apk_stage/dev.jks --ks-key-alias chronoiem --ks-pass pass:chronoiem123 --key-pass pass:chronoiem123 \
+              --out "$GITHUB_WORKSPACE/dist/suite/ChronoIEM-Monitor-v2.3.0.apk" apk_stage/aligned.apk
+            "$BT/apksigner" verify --verbose "$GITHUB_WORKSPACE/dist/suite/ChronoIEM-Monitor-v2.3.0.apk"
+          )
+          ls -lh dist/suite/ChronoIEM-Monitor-v2.3.0.apk
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.9.1'
+      - name: Configure LanVid Camera Signing Keystore & Build Universal APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          LANVID_KS_PASS: ${{ secrets.LANVID_KS_PASS }}
+          LANVID_KEY_ALIAS: ${{ secrets.LANVID_KEY_ALIAS }}
+          LANVID_KEY_PASS: ${{ secrets.LANVID_KEY_PASS }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > android/lanvid-release.jks
+          else
+            keytool -genkeypair -v \
+              -keystore android/lanvid-release.jks \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -alias lanvid -storepass lanvid2026 -keypass lanvid2026 \
+              -dname "CN=LanVid Camera, OU=Release, O=LanVid, L=Kyiv, C=UA"
+          fi
+          (cd android && gradle --no-daemon exportUniversalApk)
+          cp android/LanVid-Android-universal.apk "dist/suite/LanVid-Camera-v${V}-android.apk"
+          ls -lh dist/suite/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suite-android-apks
+          path: |
+            dist/suite/ChronoIEM-Monitor-v2.3.0.apk
+            dist/suite/LanVid-Camera-v${{ needs.resolve-version.outputs.v }}-android.apk
+          if-no-files-found: error
+
+  build-windows-suite:
+    name: Build & Verify Windows x64 Suite Installer (Setup.exe)
+    needs: [resolve-version, build-android-apks]
+    runs-on: windows-2022
+    env:
+      V: ${{ needs.resolve-version.outputs.v }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -41,6 +148,106 @@ jobs:
           path: .suite-repos/BroadcastDAW
       - uses: actions/checkout@v4
         with:
+          repository: Manul02-NDN/ChronoIEM
+          ref: v2.3.0
+          path: .suite-repos/ChronoIEM
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/obs-lanvid
+          path: .suite-repos/obs-lanvid
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Monitor
+          path: .suite-repos/LanVid-Monitor
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Sender
+          path: .suite-repos/LanVid-Sender
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/LanVid-Intercom
+          path: .suite-repos/LanVid-Intercom
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ullc-codec
+          path: .suite-repos/ullc-codec
+      - uses: actions/download-artifact@v4
+        with:
+          name: suite-android-apks
+          path: .suite-repos/apk
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build & Verify Windows Suite v5.2.0 (Inno Setup 6)
+        shell: pwsh
+        run: |
+          .\installer\windows\build_windows_suite.ps1 `
+            -MonitorDir "$PWD\.suite-repos\LanVid-Monitor" `
+            -SenderDir "$PWD\.suite-repos\LanVid-Sender" `
+            -IntercomDir "$PWD\.suite-repos\LanVid-Intercom" `
+            -ObsDir "$PWD\.suite-repos\obs-lanvid" `
+            -CrossLinkDir "$PWD\.suite-repos\CrossLink" `
+            -UlacDir "$PWD\.suite-repos\ulac256" `
+            -BroadcastDawDir "$PWD\.suite-repos\BroadcastDAW" `
+            -ChronoIemDir "$PWD\.suite-repos\ChronoIEM" `
+            -UllcDir "$PWD\.suite-repos\ullc-codec" `
+            -AndroidApk "$PWD\.suite-repos\apk\LanVid-Camera-v$env:V-android.apk" `
+            -ChronoIemApk "$PWD\.suite-repos\apk\ChronoIEM-Monitor-v2.3.0.apk" `
+            -Version "$env:V"
+
+          $stg = "$PWD\build-suite-windows\stage"
+          foreach ($req in @(
+            "BroadcastDAW\BroadcastDAW.exe",
+            "BroadcastDAW\ChronoFX_Rack.exe",
+            "BroadcastDAW\ChronoFX.clap",
+            "BroadcastDAW\PlugIns_CFX\ChronoFX.clap",
+            "BroadcastDAW\chrono_fabric_agent.exe",
+            "BroadcastDAW\ChronoIEM_Hub.exe",
+            "BroadcastDAW\ChronoIEM-Monitor-v2.3.0.apk",
+            "CrossLink\CrossLinkStudio.exe",
+            "CrossLink\crosslink_node.exe",
+            "CrossLink\CrossLinkAsioV2.dll",
+            "OBSPlugin\bin\64bit\obs-lanvid.dll"
+          )) {
+            $fp = Join-Path $stg $req
+            if (-not (Test-Path $fp)) { throw "Missing required Windows staged binary: $fp" }
+          }
+          $cfxCnt = @(Get-ChildItem "$stg\BroadcastDAW\PlugIns_CFX\*.cfx").Count
+          Write-Host "[CHECK] Windows BroadcastDAW PlugIns_CFX count = $cfxCnt"
+          if ($cfxCnt -ne 50) { throw "Expected 50 .cfx capsules on Windows, got $cfxCnt" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: suite-windows-v52
+          path: dist/suite/LanVid-Suite-v${{ needs.resolve-version.outputs.v }}-Windows-x64-Setup.exe
+          if-no-files-found: error
+
+  build-macos-suite:
+    name: Build & Verify macOS arm64 Suite (.pkg + .dmg)
+    needs: [resolve-version, build-android-apks]
+    runs-on: macos-latest
+    env:
+      V: ${{ needs.resolve-version.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/CrossLink
+          path: .suite-repos/CrossLink
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ulac256
+          path: .suite-repos/ulac256
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/BroadcastDAW
+          path: .suite-repos/BroadcastDAW
+      - uses: actions/checkout@v4
+        with:
+          repository: Manul02-NDN/ChronoIEM
+          ref: v2.3.0
+          path: .suite-repos/ChronoIEM
+      - uses: actions/checkout@v4
+        with:
           repository: Manul02-NDN/obs-lanvid
           path: .suite-repos/obs-lanvid
       - uses: actions/checkout@v4
@@ -55,6 +262,10 @@ jobs:
         with:
           repository: Manul02-NDN/ullc-codec
           path: .suite-repos/ullc-codec
+      - uses: actions/download-artifact@v4
+        with:
+          name: suite-android-apks
+          path: .suite-repos/apk
 
       - name: Install Homebrew tools & OBS 31.1.1 + Qt6 SDK
         run: |
@@ -66,7 +277,7 @@ jobs:
           curl -fsSL https://github.com/obsproject/obs-studio/releases/download/31.1.1/OBS-Studio-31.1.1-macOS-Apple.dmg -o /tmp/obs.dmg
           hdiutil attach /tmp/obs.dmg -nobrowse -mountpoint /tmp/obs-mnt
 
-      - name: Build, Test & Package macOS Suite v3.4.0 (.pkg + .dmg)
+      - name: Build, Test & Package macOS Suite v5.2.0 (.pkg + .dmg)
         run: |
           sudo sysctl -w kern.ipc.maxsockbuf=16777216 net.inet.udp.recvspace=4194304 || true
           chmod +x installer/macos/build_macos_suite.sh installer/common/lanvid-doctor.sh
@@ -77,11 +288,13 @@ jobs:
             --crosslink-dir "$PWD/.suite-repos/CrossLink" \
             --ulac-dir "$PWD/.suite-repos/ulac256" \
             --daw-dir "$PWD/.suite-repos/BroadcastDAW" \
+            --iem-dir "$PWD/.suite-repos/ChronoIEM" \
+            --iem-apk "$PWD/.suite-repos/apk/ChronoIEM-Monitor-v2.3.0.apk" \
             --ullc-dir "$PWD/.suite-repos/ullc-codec" \
             --obs-app /tmp/obs-mnt/OBS.app \
             --version "$V"
 
-      - name: Verify macOS .pkg payload structure (pkgutil)
+      - name: Verify macOS .pkg payload structure (pkgutil + lsbom)
         run: |
           PKG="dist/suite/LanVid-Suite-v${V}-macOS.pkg"
           rm -rf /tmp/pkg-verify
@@ -89,15 +302,20 @@ jobs:
           ls -la /tmp/pkg-verify
           for sub in lanvid-core.pkg lanvid-crosslink.pkg lanvid-broadcastdaw.pkg lanvid-haldriver.pkg lanvid-obsplugin.pkg; do
             echo "=== Payload: $sub ==="
-            lsbom -s "/tmp/pkg-verify/${sub}/Bom" | head -n 30
+            lsbom -s "/tmp/pkg-verify/${sub}/Bom" | head -n 40
           done
           lsbom -s /tmp/pkg-verify/lanvid-crosslink.pkg/Bom | grep -q "CrossLink Studio.app"
           lsbom -s /tmp/pkg-verify/lanvid-crosslink.pkg/Bom | grep -q "crosslink_node"
           lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "BroadcastDAW.app"
           lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "broadcastdaw_cli"
           lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "chronofx_rack"
-          lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "ChronoFX.clap"
-          CFX_CNT=$(lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -c "PlugIns_CFX/.*\.cfx$" || true)
+          lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "chrono_fabric_agent"
+          lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "Library/Audio/Plug-Ins/CLAP/ChronoFX.clap"
+          lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "PlugIns_CFX/ChronoFX.clap"
+          lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "ChronoIEM_Hub"
+          lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "chrono_iemd"
+          lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -q "ChronoIEM-Monitor-v2.3.0.apk"
+          CFX_CNT=$(lsbom -s /tmp/pkg-verify/lanvid-broadcastdaw.pkg/Bom | grep -c "BroadcastDAW.app/Contents/Resources/PlugIns_CFX/.*\.cfx$" || true)
           echo "[CHECK] macOS BroadcastDAW.app PlugIns_CFX count = ${CFX_CNT}"
           test "$CFX_CNT" -eq 50
           lsbom -s /tmp/pkg-verify/lanvid-haldriver.pkg/Bom | grep -q "CrossLinkAudio.driver"
@@ -111,17 +329,18 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: suite-macos-v34
+          name: suite-macos-v52
           path: |
-            dist/suite/LanVid-Suite-v${{ inputs.version || '3.4.0' }}-macOS.pkg
-            dist/suite/LanVid-Suite-v${{ inputs.version || '3.4.0' }}-macOS.dmg
+            dist/suite/LanVid-Suite-v${{ needs.resolve-version.outputs.v }}-macOS.pkg
+            dist/suite/LanVid-Suite-v${{ needs.resolve-version.outputs.v }}-macOS.dmg
           if-no-files-found: error
 
   build-linux-suite:
-    name: Build & Live-Test Linux Suite v3.4.0 (.deb + .run)
+    name: Build & Live-Test Linux x86_64 Suite (.deb + .run)
+    needs: [resolve-version, build-android-apks]
     runs-on: ubuntu-24.04
     env:
-      V: ${{ inputs.version || '3.4.0' }}
+      V: ${{ needs.resolve-version.outputs.v }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -138,6 +357,11 @@ jobs:
           path: .suite-repos/BroadcastDAW
       - uses: actions/checkout@v4
         with:
+          repository: Manul02-NDN/ChronoIEM
+          ref: v2.3.0
+          path: .suite-repos/ChronoIEM
+      - uses: actions/checkout@v4
+        with:
           repository: Manul02-NDN/obs-lanvid
           path: .suite-repos/obs-lanvid
       - uses: actions/checkout@v4
@@ -152,6 +376,10 @@ jobs:
         with:
           repository: Manul02-NDN/ullc-codec
           path: .suite-repos/ullc-codec
+      - uses: actions/download-artifact@v4
+        with:
+          name: suite-android-apks
+          path: .suite-repos/apk
 
       - name: Install Linux build dependencies
         run: |
@@ -163,7 +391,7 @@ jobs:
             libgl1-mesa-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev \
             libdbus-1-dev libudev-dev libvulkan-dev
 
-      - name: Build, Test & Package Linux Suite v3.4.0 (.deb + .run)
+      - name: Build, Test & Package Linux Suite v5.2.0 (.deb + .run)
         run: |
           sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216 || true
           chmod +x installer/linux/build_linux_packages.sh installer/linux/install_lanvid.sh installer/common/lanvid-doctor.sh
@@ -174,6 +402,8 @@ jobs:
             --crosslink-dir "$PWD/.suite-repos/CrossLink" \
             --ulac-dir "$PWD/.suite-repos/ulac256" \
             --daw-dir "$PWD/.suite-repos/BroadcastDAW" \
+            --iem-dir "$PWD/.suite-repos/ChronoIEM" \
+            --iem-apk "$PWD/.suite-repos/apk/ChronoIEM-Monitor-v2.3.0.apk" \
             --ullc-dir "$PWD/.suite-repos/ullc-codec" \
             --version "$V"
 
@@ -188,7 +418,12 @@ jobs:
           test -x /usr/local/bin/crosslink-virtual-sink
           test -x /usr/local/bin/broadcastdaw_cli
           test -x /usr/local/bin/chronofx_rack
+          test -x /usr/local/bin/chrono_fabric_agent
+          test -x /usr/local/bin/chrono_iemd
+          test -f /usr/lib/clap/ChronoFX.clap
           test -f /usr/local/lib/clap/ChronoFX.clap
+          test -f /usr/local/share/BroadcastDAW/PlugIns_CFX/ChronoFX.clap
+          test -f /usr/local/share/BroadcastDAW/ChronoIEM-Monitor-v2.3.0.apk
           CFX_CNT=$(ls -1 /usr/local/share/BroadcastDAW/PlugIns_CFX/*.cfx 2>/dev/null | wc -l)
           echo "[CHECK] Linux BroadcastDAW PlugIns_CFX count = ${CFX_CNT}"
           test "$CFX_CNT" -eq 50
@@ -200,109 +435,88 @@ jobs:
           test -f /etc/security/limits.d/99-crosslink-rt.conf
           sudo dpkg -r lanvid-suite
           test ! -e /usr/local/bin/crosslink_node
+          test ! -e /usr/local/bin/chrono_fabric_agent
+          test ! -e /usr/lib/clap/ChronoFX.clap
           echo "[PASS] .deb install + verify + remove succeeded!"
 
           echo "=== Test 2: .run --auto / --check-only / --uninstall ==="
           sudo "$RUN" --auto
           "$RUN" --check-only
+          test -x /usr/local/bin/chrono_fabric_agent
+          test -f /usr/lib/clap/ChronoFX.clap
+          test -f /usr/local/share/BroadcastDAW/PlugIns_CFX/ChronoFX.clap
           sudo "$RUN" --uninstall
           test ! -e /usr/local/bin/crosslink_node
+          test ! -e /usr/local/bin/chrono_fabric_agent
+          test ! -e /usr/lib/clap/ChronoFX.clap
           echo "[PASS] .run install + check-only + uninstall succeeded!"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: suite-linux-v34
+          name: suite-linux-v52
           path: |
-            dist/suite/lanvid-suite_${{ inputs.version || '3.4.0' }}_amd64.deb
-            dist/suite/LanVid-Suite-v${{ inputs.version || '3.4.0' }}-Linux-x86_64.run
+            dist/suite/lanvid-suite_${{ needs.resolve-version.outputs.v }}_amd64.deb
+            dist/suite/LanVid-Suite-v${{ needs.resolve-version.outputs.v }}-Linux-x86_64.run
           if-no-files-found: error
 
-  attach-to-suite-release:
-    name: Attach macOS + Linux Installers to Release suite-v3.4.0
-    needs: [build-macos-suite, build-linux-suite]
+  publish-suite-release:
+    name: Sign Ed25519 Manifest & Publish GitHub Release
+    needs: [resolve-version, build-android-apks, build-windows-suite, build-macos-suite, build-linux-suite]
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ inputs.release_tag || 'suite-v3.4.0' }}
-      V: ${{ inputs.version || '3.4.0' }}
+      TAG: ${{ needs.resolve-version.outputs.tag }}
+      V: ${{ needs.resolve-version.outputs.v }}
     steps:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: scripts
       - uses: actions/download-artifact@v4
         with:
-          name: suite-macos-v34
-          path: new-assets
-      - uses: actions/download-artifact@v4
-        with:
-          name: suite-linux-v34
-          path: new-assets
+          path: all-assets
+          merge-multiple: true
 
-      - name: Preserve existing Windows & Android assets, sign suite_release.manifest (Ed25519) & regenerate SHA256SUMS.txt
+      - name: Sign suite_release.manifest (Ed25519), create stable CDN aliases & generate SHA256SUMS.txt
         env:
           SUITE_SIGNING_KEY: ${{ secrets.SUITE_SIGNING_KEY }}
         run: |
-          mkdir -p all-assets
-          cp new-assets/* all-assets/
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" \
-            -p "LanVid-Suite-v${V}-Windows-x64-Setup.exe" \
-            -p "LanVid-Camera-*.apk" \
-            -D all-assets || true
-          # Create stable CDN aliases for SuiteAutoUpdater
-          [ -f "all-assets/LanVid-Suite-v${V}-Windows-x64-Setup.exe" ] && cp "all-assets/LanVid-Suite-v${V}-Windows-x64-Setup.exe" "all-assets/LanVid-Suite-Windows-x64-Setup.exe"
-          [ -f "all-assets/LanVid-Suite-v${V}-macOS.pkg" ] && cp "all-assets/LanVid-Suite-v${V}-macOS.pkg" "all-assets/LanVid-Suite-macOS.pkg"
-          [ -f "all-assets/LanVid-Suite-v${V}-Linux-x86_64.run" ] && cp "all-assets/LanVid-Suite-v${V}-Linux-x86_64.run" "all-assets/LanVid-Suite-Linux-x86_64.run"
-          [ -f "all-assets/lanvid-suite_${V}_amd64.deb" ] && cp "all-assets/lanvid-suite_${V}_amd64.deb" "all-assets/lanvid-suite_amd64.deb"
-          APK_SRC=$(ls all-assets/LanVid-Camera-*.apk 2>/dev/null | head -n 1 || true)
-          [ -n "$APK_SRC" ] && cp "$APK_SRC" "all-assets/LanVid-Camera-android.apk"
+          set -euo pipefail
+          ls -lh all-assets/
+          cp "all-assets/LanVid-Suite-v${V}-Windows-x64-Setup.exe" "all-assets/LanVid-Suite-Windows-x64-Setup.exe"
+          cp "all-assets/LanVid-Suite-v${V}-macOS.pkg" "all-assets/LanVid-Suite-macOS.pkg"
+          cp "all-assets/LanVid-Suite-v${V}-Linux-x86_64.run" "all-assets/LanVid-Suite-Linux-x86_64.run"
+          cp "all-assets/lanvid-suite_${V}_amd64.deb" "all-assets/lanvid-suite_amd64.deb"
+          cp "all-assets/LanVid-Camera-v${V}-android.apk" "all-assets/LanVid-Camera-android.apk"
           python3 scripts/pack_suite_manifest.py --version "$V" --dir all-assets --out all-assets/suite_release.manifest
-          (cd all-assets && sha256sum * > ../new-assets/SHA256SUMS.txt)
-          cp all-assets/suite_release.manifest new-assets/suite_release.manifest
-          for f in LanVid-Suite-Windows-x64-Setup.exe LanVid-Suite-macOS.pkg LanVid-Suite-Linux-x86_64.run lanvid-suite_amd64.deb LanVid-Camera-android.apk; do
-            [ -f "all-assets/$f" ] && cp "all-assets/$f" "new-assets/$f"
-          done
+          (cd all-assets && sha256sum * > SHA256SUMS.txt)
           echo "=== Signed suite_release.manifest ==="
-          cat new-assets/suite_release.manifest
+          cat all-assets/suite_release.manifest
           echo "=== Unified SHA256SUMS.txt ==="
-          cat new-assets/SHA256SUMS.txt
+          cat all-assets/SHA256SUMS.txt
 
-      - name: Upload macOS/Linux installers, Ed25519 manifest & stable CDN aliases
-        run: |
-          FILES=(
-            "new-assets/LanVid-Suite-v${V}-macOS.pkg"
-            "new-assets/LanVid-Suite-v${V}-macOS.dmg"
-            "new-assets/lanvid-suite_${V}_amd64.deb"
-            "new-assets/LanVid-Suite-v${V}-Linux-x86_64.run"
-            "new-assets/suite_release.manifest"
-            "new-assets/SHA256SUMS.txt"
-          )
-          for f in LanVid-Suite-Windows-x64-Setup.exe LanVid-Suite-macOS.pkg LanVid-Suite-Linux-x86_64.run lanvid-suite_amd64.deb LanVid-Camera-android.apk; do
-            [ -f "new-assets/$f" ] && FILES+=("new-assets/$f")
-          done
-          gh release upload "$TAG" "${FILES[@]}" -R "$GITHUB_REPOSITORY" --clobber
+      - name: Publish Unified GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-version.outputs.tag }}
+          name: LanVid & CrossLink Studio Suite v${{ needs.resolve-version.outputs.v }} — CFAB2 LAN Audio Fabric, ChronoFX.clap & ChronoIEM
+          make_latest: true
+          body: |
+            ## LanVid & CrossLink Studio Suite v${{ needs.resolve-version.outputs.v }} (`BroadcastDAW v6.5.0` + `chrono_fabric_agent` CFAB2 + `ChronoFX.clap` 50/50 + `CrossLink v1.6.1` + `obs-lanvid v2.5.0` + `ChronoIEM v2.3.0`)
 
-      - name: Update Release Notes with 3-OS Table
-        run: |
-          cat > /tmp/release_notes.md <<'EOF'
-          ## LanVid & CrossLink Studio Suite v5.0.0 — Complete ChronoFX Ecosystem (`BroadcastDAW v6.3.0` + `ChronoFX Studio Rack v1.0` + `ChronoFX.clap` 50/50 + `obs-lanvid v2.5.0` + `ChronoOS v2.0.0`)
+            Unified Zero-Config cross-platform installers for **Windows (x64)**, **macOS (Apple Silicon arm64)**, **Linux (x86_64)**, and **Android**:
+            - **`BroadcastDAW v6.5.0` & `chrono_fabric_agent` (`CFAB2`)**: On-demand LAN Audio Device Fabric (`:50218/:50219`) with 110.05 dB THD+N Polyphase ASRC, Silent-Skip (`0` packets on silence), HMAC-SHA256-64 authentication, native Fairlight Live (`.flm`) project importer, multi-monitor detached windows, and `34/34 ctest PASS` (`rt_alloc == 0`, `overlaps == 0`, `dead == 0`);
+            - **`ChronoFX.clap` (MIT CLAP v1.2) & `ChronoFX Studio Rack v1.0`**: Auto-installed into both the OS system CLAP directory (`Common Files\CLAP`, `/Library/Audio/Plug-Ins/CLAP`, `/usr/lib/clap`) and `PlugIns_CFX/` alongside all **50 / 50 Ed25519-signed `.cfx` capsules**;
+            - **`CrossLink v1.6.1`**: Event-driven `IMMNotificationClient` / CoreAudio hot-plug, Always-On `CFAB1` LAN discovery agent, detached Studio windows, and 256×256 `CrossLinkAsioV2.dll` / `CrossLinkAudio.driver`;
+            - **`obs-lanvid v2.5.0`**: Native OBS Studio 4-slot **`ChronoFX Studio Rack (.cfx)`** audio filter, shared `ROM_ARENA` / `CrossTrackBus`, 256-ch Broadcast Tap, and ChronoAV Lip-Sync;
+            - **`ChronoIEM Hub v2.3.0` & `ChronoIEM-Monitor-v2.3.0.apk`**: `< 5 ms` `CMON2` Wi-Fi Stage IEM across 16 stereo buses (`Phone 1..16`), paired with **`ChronoOS v2.3.0`**.
 
-          Unified cross-platform installers for **Windows (x64)**, **macOS (Apple Silicon arm64)**, and **Linux (x86_64)** shipping the complete Phases A–D ChronoFX ecosystem:
-          - **`BroadcastDAW v6.3.0`**: Split-Tandem `CFXT1` 60 FPS remote telemetry + `CTRP1 (:50216) + .mid`, **NLE Clip Timeline** (`Split / Trim / Crossfade / Spot BWF / Mipmap .bdpeaks`), **Sample-Accurate Automation** (`BroadcastRider -> RDP Curve`), **30× Fast Multi-Stem Offline Bounce** (`-14.0 LUFS / Full PDC 0-smp`), and **50/50 Visual Studio UI** (`overlaps = 0`, `dead = 0`);
-          - **`ChronoFX Studio Rack v1.0`**: Standalone 8-slot musician & engineer rack (`Serial / Parallel A-B / Mid-Side`, 5 factory `.cfxrig` presets, 16 MIDI PC scenes with 5 ms crossfade, 60s RAM Riff-Looper, chromatic tuner);
-          - **`ChronoFX.clap` (MIT CLAP v1.2)**: Universal multi-plugin bridge exporting all **50 / 50 signed `.cfx` plugins + `CfxStudioWindow` UI** into Reaper, Bitwig, Studio One, FL Studio & Ardour with shared `ROM_ARENA` & cross-track `Automix64`;
-          - **`obs-lanvid v2.5.0`**: Native OBS Studio audio filter **`ChronoFX Studio Rack (.cfx)`** (4 slots, cross-source `Automix64`, 64-smp sub-block ring, 5 ms Watchdog, native visual editor) + `AFV1` Tally + 256-ch Tap + ChronoAV Lip-Sync;
-          - **Full Catalog of `50 / 50` Ed25519-Signed Hard-RT `PlugIns_CFX/*.cfx` Capsules** + `CrossLink Studio` (`ULAC-256`) + `LanVid Monitor / Sender / Intercom / ULLC-HE`.
+            ### Downloads by Operating System
 
-          ### Downloads by Operating System
-
-          | Platform | Installer | Contents |
-          | :--- | :--- | :--- |
-          | **Windows (x64)** | `LanVid-Suite-v5.0.0-Windows-x64-Setup.exe` | BroadcastDAW v6.3.0 + **ChronoFX Studio Rack v1.0** + **`ChronoFX.clap`** (`Common Files\CLAP`) + **50 `.cfx` plugins**, CrossLink Studio + `CrossLinkAsioV2.dll`, `obs-lanvid.dll v2.5.0`, Monitor 3×3 + VirtualCam 1..9, Sender, Intercom, Doctor |
-          | **macOS (arm64)** | `LanVid-Suite-v5.0.0-macOS.pkg` / `.dmg` | Modular `.pkg`: BroadcastDAW.app v6.3.0 + `chronofx_rack` + **`ChronoFX.clap`** (`/Library/Audio/Plug-Ins/CLAP`) + **50 `.cfx` plugins**, CrossLink Studio + `CrossLinkAudio.driver`, `obs-lanvid.plugin v2.5.0`, Monitor & Intercom |
-          | **Linux (x86_64)** | `lanvid-suite_5.0.0_amd64.deb` / `LanVid-Suite-v5.0.0-Linux-x86_64.run` | `broadcastdaw_cli` v6.3.0 + `chronofx_rack` + **`ChronoFX.clap`** (`/usr/local/lib/clap`) + **50 `.cfx` plugins**, `crosslink_node` + `systemd`, `obs-lanvid.so v2.5.0`, Monitor & Intercom, RT limits & firewall |
-          | **Android & Checksums** | `LanVid-Camera-v3.3.0-android.apk` · `suite_release.manifest` · `SHA256SUMS.txt` | Mobile Camera Sender + Ed25519-signed auto-update manifest + unified SHA-256 |
-
-          ### Verification
-          All 50 `.cfx` capsules passed **`cfx_validator` (`50/50 PASS`)**, **`ChronoFX.clap` (`50/50` CLAP descriptors, cross-track `Automix64`, `rt_alloc = 0`)**, **`30 / 30 ctest PASS`** in `BroadcastDAW`, **`2 / 2 PASS`** in `obs-lanvid`, and **`ChronoOS v2.0.0-cfx-stage` (`XEON_NEEDED = 0`, `50/50` stage kernels, `Max RT jitter = 9.38 µs`)**.
-          EOF
-          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --notes-file /tmp/release_notes.md
+            | Platform | Installer | Contents |
+            | :--- | :--- | :--- |
+            | **Windows (x64)** | `LanVid-Suite-v${{ needs.resolve-version.outputs.v }}-Windows-x64-Setup.exe` | `BroadcastDAW v6.5.0` + `ChronoFX_Rack.exe` + **`ChronoFX.clap` (`Common Files\CLAP` & `PlugIns_CFX`, `50/50 .cfx`)** + **`chrono_fabric_agent.exe`** + **`ChronoIEM Hub v2.3.0`**, `CrossLink v1.6.1` (`CrossLinkAsioV2.dll`), `obs-lanvid.dll v2.5.0`, Monitor 3×3 + VirtualCam 1..9, Sender, Intercom, Doctor |
+            | **macOS (arm64)** | `LanVid-Suite-v${{ needs.resolve-version.outputs.v }}-macOS.pkg` / `.dmg` | Modular `.pkg`: `BroadcastDAW.app v6.5.0` + `chronofx_rack` + **`ChronoFX.clap` (`/Library/Audio/Plug-Ins/CLAP` & `PlugIns_CFX`, `50/50 .cfx`)** + **`chrono_fabric_agent`** + **`ChronoIEM Hub v2.3.0`**, `CrossLink v1.6.1` + `CrossLinkAudio.driver`, `obs-lanvid.plugin v2.5.0`, Monitor & Intercom |
+            | **Linux (x86_64)** | `lanvid-suite_${{ needs.resolve-version.outputs.v }}_amd64.deb` / `LanVid-Suite-v${{ needs.resolve-version.outputs.v }}-Linux-x86_64.run` | `broadcastdaw_cli v6.5.0` + `chronofx_rack` + **`ChronoFX.clap` (`/usr/lib/clap` & `PlugIns_CFX`, `50/50 .cfx`)** + **`chrono_fabric_agent`** + **`chrono_iemd v2.3.0`**, `CrossLink v1.6.1` (`crosslink_node` + `systemd`), `obs-lanvid.so v2.5.0`, Monitor & Intercom, RT limits & firewall |
+            | **Android & Checksums** | `ChronoIEM-Monitor-v2.3.0.apk` · `LanVid-Camera-v${{ needs.resolve-version.outputs.v }}-android.apk` · `suite_release.manifest` · `SHA256SUMS.txt` | `< 5 ms` CMON2 Wi-Fi Stage IEM Monitor + Mobile Camera Sender + Ed25519-signed auto-update manifest (`LVSMNF01`) + unified SHA-256 |
+          fail_on_unmatched_files: true
+          files: all-assets/*

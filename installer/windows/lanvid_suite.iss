@@ -8,7 +8,7 @@
 ;   LanVid-Suite-v3.1.0-Windows-x64-Setup.exe /VERYSILENT /COMPONENTS="monitor,intercom,obs,crosslink,crosslink_asio,sysconfig"
 
 #ifndef AppVersion
-  #define AppVersion "5.1.0"
+  #define AppVersion "5.2.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\build-suite-windows\stage"
@@ -52,7 +52,7 @@ Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 [Types]
 Name: "auto";   Description: "Automatic Full Studio Install — All LanVid + CrossLink ULAC-256 + BroadcastDAW Components (Автоматично: усе разом)"
 Name: "video";  Description: "LanVid Video Studio — Monitor + Sender + Intercom + OBS Plugin + Auto-Config"
-Name: "audio";  Description: "CrossLink & BroadcastDAW Audio Studio — CrossLink Studio v1.3 (LAN Fabric + Auth) + BroadcastDAW v4.4 + 256ch ASIO + Auto-Config"
+Name: "audio";  Description: "CrossLink & BroadcastDAW Audio Studio — CrossLink Studio v1.6.1 + BroadcastDAW v6.5.0 + ChronoFX.clap (50/50) + CFAB2 Fabric Agent + ChronoIEM v2.3.0"
 Name: "custom"; Description: "Manual Component Selection (Ручний вибір компонентів)"; Flags: iscustom
 
 [Components]
@@ -61,10 +61,10 @@ Name: "monitor";        Description: "LanVid Monitor v{#AppVersion} — 3x3 9-Ca
 Name: "sender";         Description: "LanVid Sender v{#AppVersion} — 9-Camera Physical Capture & LanVid Transmitter (ULLC-HE / LVSP)"; Types: auto video custom
 #endif
 Name: "intercom";       Description: "LanVid Intercom v{#AppVersion} — Full-Duplex Studio Intercom, Noise Suppressor & CLI"; Types: auto video custom
-Name: "obs";            Description: "obs-lanvid v{#AppVersion} — OBS Studio Plugin (obs-lanvid.dll 256-ch Tap + ChronoAV Lip-Sync) & Control Center"; Types: auto video custom
-Name: "crosslink";      Description: "CrossLink Studio v1.2.0 + crosslink_node — 256x256 ULAC-256 AoIP, LAN MIDI2 Hub & 0.50ms Stage IEM"; Types: auto audio custom
+Name: "obs";            Description: "obs-lanvid v2.5.0 — OBS Studio Plugin (obs-lanvid.dll 256-ch Tap + 4-Slot ChronoFX .cfx Filter + ChronoAV Lip-Sync) & Control Center"; Types: auto video custom
+Name: "crosslink";      Description: "CrossLink Studio v1.6.1 + crosslink_node — 256x256 ULAC-256 AoIP, Auto-LAN CFAB1, LAN MIDI2 Hub & 0.50ms Stage IEM"; Types: auto audio custom
 #ifdef HasBroadcastDAW
-Name: "broadcast_daw";  Description: "BroadcastDAW v6.4.0 (Mobile IEM Tab) + ChronoIEM Hub v2.3.0 + Android APK + ChronoFX Rack v1.0 + ChronoFX.clap (50/50)"; Types: auto audio custom
+Name: "broadcast_daw";  Description: "BroadcastDAW v6.5.0 + ChronoFX Rack v1.0 + ChronoFX.clap (50/50) + chrono_fabric_agent (CFAB2) + ChronoIEM Hub v2.3.0 + Android APK"; Types: auto audio custom
 #endif
 Name: "crosslink_asio"; Description: "CrossLink ASIO (ULAC-256) Driver — CrossLinkAsioV2.dll (256x256 + 64ch Legacy CLSID Proxy for REAPER/Cubase/Ableton)"; Types: auto audio custom
 Name: "sdk";            Description: "LanVid Video SDK + CrossLink Audio SDK (C/C++20, CMake, Python)"; Types: auto custom
@@ -73,7 +73,7 @@ Name: "sysconfig";      Description: "Zero-Config OS Setup (VC++ Runtime, Window
 
 [Tasks]
 Name: "desktopicon"; Description: "Create Desktop shortcuts (Створити ярлики на робочому столі)"; GroupDescription: "Shortcuts:"
-Name: "firewall";    Description: "Automatically configure QoS (DSCP 46 EF / 48 CS6) and Windows Firewall ports (50209-50218, 50300, 51220-51235, 5000-5099, 5353)"; GroupDescription: "Zero-Config Network:"; Components: sysconfig
+Name: "firewall";    Description: "Automatically configure QoS (DSCP 46 EF / 48 CS6) and Windows Firewall ports (50209-50221, 50300, 50305, 51220-51235, 5000-5099, 5353)"; GroupDescription: "Zero-Config Network:"; Components: sysconfig
 Name: "addpath";     Description: "Add LanVid CLI tools & lanvid-doctor to system PATH"; GroupDescription: "Zero-Config Environment:"; Components: sysconfig
 Name: "envsdk";      Description: "Set LANVID_SDK_DIR and CROSSLINK_SDK_DIR environment variables"; GroupDescription: "Developer SDK:"; Components: sdk
 
@@ -106,9 +106,10 @@ Source: "{#StageDir}\OBSPlugin\*"; DestDir: "{commonappdata}\obs-studio\plugins\
 Source: "{#StageDir}\CrossLink\*"; Excludes: "CrossLinkAsioV2.dll,CrossLinkASIO.dll,CrossLinkController.exe"; DestDir: "{app}\CrossLink"; Components: crosslink; Flags: ignoreversion recursesubdirs createallsubdirs
 
 #ifdef HasBroadcastDAW
-; 4b. BroadcastDAW v6.3.0 + ChronoFX Studio Rack v1.0 + ChronoFX.clap (50/50) + 50 .cfx Capsules
+; 4b. BroadcastDAW v6.5.0 + ChronoFX Studio Rack v1.0 + ChronoFX.clap (50/50) + chrono_fabric_agent + ChronoIEM Hub v2.3.0 + 50 .cfx Capsules
 Source: "{#StageDir}\BroadcastDAW\*"; DestDir: "{app}\BroadcastDAW"; Components: broadcast_daw; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\BroadcastDAW\ChronoFX.clap"; DestDir: "{commoncf64}\CLAP"; Components: broadcast_daw; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\BroadcastDAW\ChronoFX.clap"; DestDir: "{app}\BroadcastDAW\PlugIns_CFX"; Components: broadcast_daw; Flags: ignoreversion skipifsourcedoesntexist
 #endif
 
 ; 5. CrossLink ASIO (ULAC-256) 256x256 + 64ch Legacy CLSID Proxy DAW Driver (auto COM-registered)
@@ -140,6 +141,7 @@ Name: "{group}\CrossLink Studio"; Filename: "{app}\CrossLink\CrossLinkStudio.exe
 #ifdef HasBroadcastDAW
 Name: "{group}\BroadcastDAW"; Filename: "{app}\BroadcastDAW\BroadcastDAW.exe"; Components: broadcast_daw
 Name: "{group}\ChronoFX Studio Rack"; Filename: "{app}\BroadcastDAW\ChronoFX_Rack.exe"; Components: broadcast_daw
+Name: "{group}\ChronoIEM Hub"; Filename: "{app}\BroadcastDAW\ChronoIEM_Hub.exe"; Components: broadcast_daw
 #endif
 Name: "{group}\LanVid OBS Control Center"; Filename: "{app}\OBS-LanVid\lanvid_obs_ui_preview.exe"; Components: obs
 Name: "{group}\LanVid Doctor (Перевірка системи)"; Filename: "powershell.exe"; Parameters: "-NoExit -NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\lanvid-doctor.ps1"""; IconFilename: "{app}\Bin\lanvid_doctor.ico"; Components: sysconfig
@@ -180,9 +182,9 @@ Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Fil
 
 ; 3. Configure Windows Defender Firewall rules (UDP/TCP ports + per-app executables, profile=any)
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid & CrossLink Suite UDP"""; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid & CrossLink Suite UDP"" dir=in action=allow protocol=UDP localport=5000-5037,5099,5353,50209-50218,50300,50305,51220-51235 profile=any"; StatusMsg: "Configuring Windows Firewall for LanVid, CrossLink & ChronoOS UDP..."; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid & CrossLink Suite UDP"" dir=in action=allow protocol=UDP localport=5000-5037,5099,5353,50209-50221,50300,50305,51220-51235 profile=any"; StatusMsg: "Configuring Windows Firewall for LanVid, CrossLink, CFAB2, CMON2 & ChronoOS UDP..."; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid & CrossLink Suite UDP Out"""; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
-Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid & CrossLink Suite UDP Out"" dir=out action=allow protocol=UDP remoteport=5000-5037,5099,5353,50209-50218,50300,50305,51220-51235 profile=any"; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid & CrossLink Suite UDP Out"" dir=out action=allow protocol=UDP remoteport=5000-5037,5099,5353,50209-50221,50300,50305,51220-51235 profile=any"; Components: sysconfig; Tasks: firewall; Flags: runhidden waituntilterminated
 
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - Monitor"""; Components: monitor; Tasks: firewall; Flags: runhidden waituntilterminated
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - Monitor"" dir=in action=allow program=""{app}\Monitor\LanVidMonitor.exe"" enable=yes profile=any"; Components: monitor; Tasks: firewall; Flags: runhidden waituntilterminated
@@ -205,6 +207,10 @@ Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid 
 #ifdef HasBroadcastDAW
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - BroadcastDAW"""; Components: broadcast_daw; Tasks: firewall; Flags: runhidden waituntilterminated
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - BroadcastDAW"" dir=in action=allow program=""{app}\BroadcastDAW\BroadcastDAW.exe"" enable=yes profile=any"; Components: broadcast_daw; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - ChronoFabricAgent"""; Components: broadcast_daw; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - ChronoFabricAgent"" dir=in action=allow program=""{app}\BroadcastDAW\chrono_fabric_agent.exe"" enable=yes profile=any"; Components: broadcast_daw; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - ChronoIEM Hub"""; Components: broadcast_daw; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - ChronoIEM Hub"" dir=in action=allow program=""{app}\BroadcastDAW\ChronoIEM_Hub.exe"" enable=yes profile=any"; Components: broadcast_daw; Tasks: firewall; Flags: runhidden waituntilterminated
 #endif
 
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - OBS Control Center"""; Components: obs; Tasks: firewall; Flags: runhidden waituntilterminated
@@ -234,6 +240,8 @@ Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanV
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - CrossLink"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwCL"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - CrossLink Node"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwCLNode"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - BroadcastDAW"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwDAW"
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - ChronoFabricAgent"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwCFAB2"
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - ChronoIEM Hub"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwIEM"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - OBS Control Center"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwOBS"
 
 [Code]
