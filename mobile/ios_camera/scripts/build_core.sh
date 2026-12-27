@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds mobile/ios_camera/build/LanVidCore.xcframework (iPhone arm64 + Simulator arm64/x86_64)
-# from the LanVid Video core (CMake, LANVID_SDK_COMPONENTS=VIDEO + libopus Intercom + VideoToolbox).
+# from the LanVid Video core (CMake, LANVID_SDK_COMPONENTS=VIDEO + Sovereign IMA-ADPCM Intercom + VideoToolbox).
 #   ./mobile/ios_camera/scripts/build_core.sh
 set -euo pipefail
 
@@ -19,7 +19,6 @@ if [ ! -f "$ULLC_DIR/CMakeLists.txt" ] && [ -f "$ROOT/_deps/ullc-codec/CMakeList
   ULLC_DIR="$ROOT/_deps/ullc-codec"
 fi
 
-OPUS_SRC=""
 slice() {  # name sysroot archs neon
   local b="$OUT/core-$1"
   rm -f "$b/liblanvid_core.a" "$b/liblanvid_core_merged.a"
@@ -29,15 +28,13 @@ slice() {  # name sysroot archs neon
     -DLANVID_SDK_COMPONENTS=VIDEO -DLANVID_SDK_CORE_ONLY=ON -DLANVID_ULLC_LAB=ON -DLANVID_ULLC_IOS_TX=ON \
     -DULLC_CODEC_DIR="$ULLC_DIR" \
     -DLANVID_BUILD_SHARED=OFF -DLANVID_BUILD_TESTS=OFF \
-    ${OPUS_SRC:+"-DFETCHCONTENT_SOURCE_DIR_OPUS=$OPUS_SRC"} -DLANVID_ENABLE_AVX2=OFF -DLANVID_ENABLE_NEON="$4" >/dev/null
+    -DLANVID_ENABLE_AVX2=OFF -DLANVID_ENABLE_SSE41=OFF -DLANVID_ENABLE_NEON="$4" >/dev/null
   local extra_targets=(lanvid_core lanvid_ullc_lab)
   if [ -f "$ULLC_DIR/CMakeLists.txt" ]; then
     extra_targets+=(lanvid_ullc_ios)
   fi
   cmake --build "$b" --target "${extra_targets[@]}" --parallel "$(sysctl -n hw.ncpu)"
   merge_static_libs "$b"
-  # Reuse the first slice's libopus checkout instead of git-cloning it again for every slice.
-  if [ -z "$OPUS_SRC" ] && [ -f "$b/_deps/opus-src/CMakeLists.txt" ]; then OPUS_SRC="$b/_deps/opus-src"; fi
 }
 
 merge_static_libs() {

@@ -100,7 +100,7 @@ Source: "{#StageDir}\Sender\*"; DestDir: "{app}\Sender"; Components: sender; Fla
 Source: "{#StageDir}\Intercom\*"; DestDir: "{app}\Intercom"; Components: intercom; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; 3. obs-lanvid Control Center + real OBS Studio Plugin DLL (global OBS 28-32+ path)
-Source: "{#StageDir}\OBS\*"; DestDir: "{app}\OBS-LanVid"; Components: obs; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\OBS\*"; DestDir: "{app}\OBS-LanVid"; Components: obs; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "{#StageDir}\OBSPlugin\*"; DestDir: "{commonappdata}\obs-studio\plugins\obs-lanvid"; Components: obs; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 ; 4. CrossLink Studio v1.2.0 + crosslink_node (excluding CrossLinkAsioV2.dll which is component-gated)
@@ -108,7 +108,8 @@ Source: "{#StageDir}\CrossLink\*"; Excludes: "CrossLinkAsioV2.dll,CrossLinkASIO.
 
 #ifdef HasBroadcastDAW
 ; 4b. BroadcastDAW v6.5.0 + ChronoFX Studio Rack v1.0 + ChronoFX.clap (50/50) + chrono_fabric_agent + ChronoIEM Hub v2.3.0 + 50 .cfx Capsules
-Source: "{#StageDir}\BroadcastDAW\*"; DestDir: "{app}\BroadcastDAW"; Components: broadcast_daw; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\BroadcastDAW\*"; Excludes: "PlugIns_CFX\*.cfx"; DestDir: "{app}\BroadcastDAW"; Components: broadcast_daw; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\BroadcastDAW\PlugIns_CFX\*.cfx"; DestDir: "{app}\BroadcastDAW\PlugIns_CFX"; Components: broadcast_daw; Flags: ignoreversion
 Source: "{#StageDir}\BroadcastDAW\ChronoFX.clap"; DestDir: "{commoncf64}\CLAP"; Components: broadcast_daw; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\BroadcastDAW\ChronoFX.clap"; DestDir: "{app}\BroadcastDAW\PlugIns_CFX"; Components: broadcast_daw; Flags: ignoreversion skipifsourcedoesntexist
 #endif

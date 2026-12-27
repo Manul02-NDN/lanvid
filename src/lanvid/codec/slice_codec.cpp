@@ -47,7 +47,7 @@ const NarrowToFullLuts& narrow_to_full_luts() {
 
 void temporal_blend_row_simd(uint8_t* cur, uint8_t* prev, int count, uint8_t motion_thresh) {
 #if defined(LV_HAVE_AVX2_TU)
-    if (cpu_has_avx2()) {
+    if (simd_use_avx2()) {
         temporal_blend_row_avx2(cur, prev, count, motion_thresh);
         return;
     }

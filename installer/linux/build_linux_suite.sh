@@ -71,7 +71,6 @@ mkdir -p "$STAGE/sdk/LanVidSDK/include" "$STAGE/sdk/LanVidSDK/lib/cmake" "$STAGE
          "$STAGE/sdk/LanVidSDK/python" "$STAGE/sdk/LanVidSDK/cpp" "$STAGE/sdk/LanVidSDK/examples"
 cp -R "$SDK_INSTALL/include/lanvid" "$STAGE/sdk/LanVidSDK/include/"
 cp -P "$SDK_INSTALL/lib/liblanvid_core"* "$STAGE/sdk/LanVidSDK/lib/"
-[ -f "$SDK_INSTALL/lib/libopus.a" ] && cp "$SDK_INSTALL/lib/libopus.a" "$STAGE/sdk/LanVidSDK/lib/"
 cp -R "$SDK_INSTALL/lib/cmake/LanVidSDK" "$STAGE/sdk/LanVidSDK/lib/cmake/"
 cp "$SDK_INSTALL/lib/pkgconfig/lanvid-sdk.pc" "$STAGE/sdk/LanVidSDK/lib/pkgconfig/"
 cp "$ROOT/sdk/python/lanvid_sdk.py" "$STAGE/sdk/LanVidSDK/python/"
@@ -84,7 +83,6 @@ mkdir -p "$STAGE/sdk/CrossLinkSDK/include" "$STAGE/sdk/CrossLinkSDK/lib/cmake" "
          "$STAGE/sdk/CrossLinkSDK/python" "$STAGE/sdk/CrossLinkSDK/cpp" "$STAGE/sdk/CrossLinkSDK/examples"
 cp -R "$SDK_INSTALL/include/crosslink" "$STAGE/sdk/CrossLinkSDK/include/"
 cp -P "$SDK_INSTALL/lib/libcrosslink_core"* "$STAGE/sdk/CrossLinkSDK/lib/"
-[ -f "$SDK_INSTALL/lib/libopus.a" ] && cp "$SDK_INSTALL/lib/libopus.a" "$STAGE/sdk/CrossLinkSDK/lib/"
 cp -R "$SDK_INSTALL/lib/cmake/CrossLinkSDK" "$STAGE/sdk/CrossLinkSDK/lib/cmake/"
 cp "$SDK_INSTALL/lib/pkgconfig/crosslink-sdk.pc" "$STAGE/sdk/CrossLinkSDK/lib/pkgconfig/"
 cp "$ROOT/sdk/python/crosslink_sdk.py" "$STAGE/sdk/CrossLinkSDK/python/"
@@ -131,14 +129,10 @@ cmake --install "$BUILD_ROOT/obs-build" --prefix "$STAGE/obs"
 [ -f "$BUILD_ROOT/obs-build/lanvid_obs_ui_preview" ] && cp "$BUILD_ROOT/obs-build/lanvid_obs_ui_preview" "$STAGE/obs/"
 
 echo "=== [5/6] Building & Testing CrossLink Controller + crosslink-audio-bridge ==="
-OPUS_CACHE="$BUILD_ROOT/sdk-build/_deps/opus-src"
-CL_EXTRA=()
-[ -d "$OPUS_CACHE" ] && CL_EXTRA+=("-DFETCHCONTENT_SOURCE_DIR_OPUS=$OPUS_CACHE")
 cmake -S "$CROSSLINK_DIR" -B "$BUILD_ROOT/crosslink-build" -G "$GEN" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCROSSLINK_BUILD_DRIVERS=ON \
-  -DCROSSLINK_SDK_SOURCE_DIR="$ROOT" \
-  "${CL_EXTRA[@]}"
+  -DCROSSLINK_SDK_SOURCE_DIR="$ROOT"
 cmake --build "$BUILD_ROOT/crosslink-build" --parallel "$NCPU"
 ctest --test-dir "$BUILD_ROOT/crosslink-build" --output-on-failure --repeat until-pass:2
 

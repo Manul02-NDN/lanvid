@@ -175,13 +175,29 @@ void packed_rgb_to_nv12_avx2(const uint8_t* src, size_t src_stride, int width, i
                              PixelOrder order, uint8_t* dst_y, int y_stride, uint8_t* dst_uv,
                              int uv_stride);
 #endif
+#if LV_HAVE_SSE41_TU
+void nv12_to_packed_rgb_sse41(const uint8_t* src_y, int y_stride, const uint8_t* src_uv,
+                              int uv_stride, int width, int height, PixelOrder order, uint8_t* dst,
+                              size_t dst_stride);
+void packed_rgb_to_nv12_sse41(const uint8_t* src, size_t src_stride, int width, int height,
+                              PixelOrder order, uint8_t* dst_y, int y_stride, uint8_t* dst_uv,
+                              int uv_stride);
+void i420_to_nv12_uv_row_sse41(const uint8_t* su, const uint8_t* sv, uint8_t* duv, int cw);
+#endif
 
 void packed_rgb_to_nv12(const Image& src, uint8_t* dst_y, int y_stride, uint8_t* dst_uv,
                         int uv_stride) {
 #if LV_HAVE_AVX2_TU
-    if (cpu_has_avx2() && simd_enabled() && src.width >= 16) {
+    if (simd_use_avx2() && src.width >= 16) {
         packed_rgb_to_nv12_avx2(src.data.data(), src.stride, src.width, src.height, src.order,
                                 dst_y, y_stride, dst_uv, uv_stride);
+        return;
+    }
+#endif
+#if LV_HAVE_SSE41_TU
+    if (simd_use_sse41() && src.width >= 8) {
+        packed_rgb_to_nv12_sse41(src.data.data(), src.stride, src.width, src.height, src.order,
+                                 dst_y, y_stride, dst_uv, uv_stride);
         return;
     }
 #endif
@@ -246,6 +262,12 @@ void yuv420_to_nv12(const Yuv420View& src, int width, int height, uint8_t* dst_y
         if (pstep == 2 && sv == su + 1 && y + 1 < ch) {
             std::memcpy(duv, su, size_t(cw) * 2);
         } else {
+#if LV_HAVE_SSE41_TU
+            if (pstep == 1 && simd_use_sse41() && cw >= 8) {
+                i420_to_nv12_uv_row_sse41(su, sv, duv, cw);
+                continue;
+            }
+#endif
             for (int x = 0; x < cw; ++x) {
                 duv[x * 2 + 0] = su[x * pstep];
                 duv[x * 2 + 1] = sv[x * pstep];
@@ -403,9 +425,16 @@ void nv12_to_packed_rgb(const uint8_t* src_y, int y_stride, const uint8_t* src_u
         dst.allocate(width, height, order);
     }
 #if LV_HAVE_AVX2_TU
-    if (cpu_has_avx2() && simd_enabled() && width >= 16) {
+    if (simd_use_avx2() && width >= 16) {
         nv12_to_packed_rgb_avx2(src_y, y_stride, src_uv, uv_stride, width, height, order,
                                 dst.data.data(), dst.stride);
+        return;
+    }
+#endif
+#if LV_HAVE_SSE41_TU
+    if (simd_use_sse41() && width >= 8) {
+        nv12_to_packed_rgb_sse41(src_y, y_stride, src_uv, uv_stride, width, height, order,
+                                 dst.data.data(), dst.stride);
         return;
     }
 #endif

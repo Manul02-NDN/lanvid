@@ -42,8 +42,9 @@ struct DctKernels {
 };
 
 const DctKernels& dct_kernels_scalar();
+const DctKernels* dct_kernels_sse41(); // nullptr if not compiled in / not supported by CPU
 const DctKernels* dct_kernels_avx2();  // nullptr if not compiled in / not supported by CPU
 const DctKernels* dct_kernels_neon();  // nullptr if not compiled in / not ARM64
-const DctKernels& dct_kernels_best();  // honours simd_enabled()
+const DctKernels& dct_kernels_best();  // honours simd_enabled() & simd_tier_override()
 
 }  // namespace lv

@@ -100,14 +100,6 @@ make_universal() {
 make_universal "liblanvid_core"    "/usr/local/lib/liblanvid_core.dylib"
 make_universal "libcrosslink_core" "/usr/local/lib/libcrosslink_core.dylib"
 
-# Universal libopus.a (shared static dependency for static CMake consumers, zero conflict when both installed)
-if [ -f "$BUILD_DIR/install-arm64/lib/libopus.a" ] && [ -f "$BUILD_DIR/install-x86_64/lib/libopus.a" ]; then
-  lipo -create \
-    "$BUILD_DIR/install-arm64/lib/libopus.a" \
-    "$BUILD_DIR/install-x86_64/lib/libopus.a" \
-    -output "$UNIV_LIB_DIR/libopus.a"
-fi
-
 echo "=== [3/6] Building XCFrameworks (LanVidCore + CrossLinkCore) ==="
 if [ -z "${LANVID_SKIP_XCFRAMEWORK:-}" ]; then
   bash "$APPLE_DIR/build_xcframework.sh" --protocol all

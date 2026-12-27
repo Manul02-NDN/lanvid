@@ -8,7 +8,7 @@ Below is the complete audit of bundled third-party code and optional/platform SD
 
 ## 1. Bundled Third-Party Source Code
 
-None. (`libopus` is fetched at configure time by CMake `FetchContent` when not installed on the system.)
+None. (100% sovereign MIT codecs: zero `libopus`, zero `FFmpeg`.)
 
 ---
 

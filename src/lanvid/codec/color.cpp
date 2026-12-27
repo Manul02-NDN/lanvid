@@ -1,6 +1,7 @@
 #include "codec/color.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 #include "common/cpu_features.hpp"
 #include "common/platform.hpp"
@@ -97,6 +98,20 @@ void rgba_to_ycbcr420_avx2(const uint8_t* rgba, size_t stride, int img_w, int im
 void ycbcr420_to_rgba_avx2(const Planes& in, int rows, int img_w, ColorMatrix cm, uint8_t* dst,
                            size_t stride, PixelOrder order);
 #endif
+#if LV_HAVE_SSE41_TU
+void rgba_to_ycbcr420_sse41(const uint8_t* rgba, size_t stride, int img_w, int img_h, int y0, int rows,
+                            int pw, ColorMatrix cm, const Planes& out, PixelOrder order);
+void ycbcr420_to_rgba_sse41(const Planes& in, int rows, int img_w, ColorMatrix cm, uint8_t* dst,
+                            size_t stride, PixelOrder order);
+void nv12_to_i420_sse41(const uint8_t* src_y, int y_stride, const uint8_t* src_uv, int uv_stride,
+                        int width, int height, uint8_t* dst_y, int dy_stride, uint8_t* dst_u,
+                        int du_stride, uint8_t* dst_v, int dv_stride);
+void yuy2_to_nv12_sse41(const uint8_t* src_yuy2, int yuy2_stride, int width, int height,
+                        uint8_t* dst_y, int y_stride, uint8_t* dst_uv, int uv_stride);
+void yuy2_to_i420_sse41(const uint8_t* src_yuy2, int yuy2_stride, int width, int height,
+                        uint8_t* dst_y, int y_stride, uint8_t* dst_u, int u_stride,
+                        uint8_t* dst_v, int v_stride);
+#endif
 #if LV_HAVE_NEON_TU
 void rgba_to_ycbcr420_neon(const uint8_t* rgba, size_t stride, int img_w, int img_h, int y0, int rows,
                            int pw, ColorMatrix cm, const Planes& out, PixelOrder order);
@@ -107,8 +122,14 @@ void ycbcr420_to_rgba_neon(const Planes& in, int rows, int img_w, ColorMatrix cm
 void rgba_to_ycbcr(const uint8_t* rgba, size_t stride, int img_w, int img_h, int y0, int rows, int pw,
                    ChromaFormat cf, ColorMatrix cm, const Planes& out, PixelOrder order) {
 #if LV_HAVE_AVX2_TU
-    if (cf == ChromaFormat::k420 && cpu_has_avx2() && simd_enabled()) {
+    if (cf == ChromaFormat::k420 && simd_use_avx2()) {
         rgba_to_ycbcr420_avx2(rgba, stride, img_w, img_h, y0, rows, pw, cm, out, order);
+        return;
+    }
+#endif
+#if LV_HAVE_SSE41_TU
+    if (cf == ChromaFormat::k420 && simd_use_sse41()) {
+        rgba_to_ycbcr420_sse41(rgba, stride, img_w, img_h, y0, rows, pw, cm, out, order);
         return;
     }
 #endif
@@ -127,8 +148,14 @@ void rgba_to_ycbcr(const uint8_t* rgba, size_t stride, int img_w, int img_h, int
 void ycbcr_to_rgba(const Planes& in, int rows, int img_w, ChromaFormat cf, ColorMatrix cm, uint8_t* dst,
                    size_t stride, PixelOrder order) {
 #if LV_HAVE_AVX2_TU
-    if (cf == ChromaFormat::k420 && cpu_has_avx2() && simd_enabled()) {
+    if (cf == ChromaFormat::k420 && simd_use_avx2()) {
         ycbcr420_to_rgba_avx2(in, rows, img_w, cm, dst, stride, order);
+        return;
+    }
+#endif
+#if LV_HAVE_SSE41_TU
+    if (cf == ChromaFormat::k420 && simd_use_sse41()) {
+        ycbcr420_to_rgba_sse41(in, rows, img_w, cm, dst, stride, order);
         return;
     }
 #endif
@@ -142,6 +169,94 @@ void ycbcr_to_rgba(const Planes& in, int rows, int img_w, ChromaFormat cf, Color
         ycbcr_to_rgb32_impl<2, 0>(in, rows, img_w, cf, cm, dst, stride);
     else
         ycbcr_to_rgb32_impl<0, 2>(in, rows, img_w, cf, cm, dst, stride);
+}
+
+void nv12_to_i420(const uint8_t* src_y, int y_stride, const uint8_t* src_uv, int uv_stride,
+                  int width, int height, uint8_t* dst_y, int dy_stride, uint8_t* dst_u,
+                  int du_stride, uint8_t* dst_v, int dv_stride) {
+#if LV_HAVE_SSE41_TU
+    if (simd_use_sse41() && width >= 16) {
+        nv12_to_i420_sse41(src_y, y_stride, src_uv, uv_stride, width, height, dst_y, dy_stride,
+                           dst_u, du_stride, dst_v, dv_stride);
+        return;
+    }
+#endif
+    for (int y = 0; y < height; ++y) {
+        std::memcpy(dst_y + size_t(y) * size_t(dy_stride), src_y + size_t(y) * size_t(y_stride),
+                    size_t(width));
+    }
+    const int cw = width >> 1;
+    const int ch = height >> 1;
+    for (int y = 0; y < ch; ++y) {
+        const uint8_t* suv = src_uv + size_t(y) * size_t(uv_stride);
+        uint8_t* du = dst_u + size_t(y) * size_t(du_stride);
+        uint8_t* dv = dst_v + size_t(y) * size_t(dv_stride);
+        for (int x = 0; x < cw; ++x) {
+            du[x] = suv[x * 2 + 0];
+            dv[x] = suv[x * 2 + 1];
+        }
+    }
+}
+
+void yuy2_to_nv12(const uint8_t* src_yuy2, int yuy2_stride, int width, int height,
+                  uint8_t* dst_y, int y_stride, uint8_t* dst_uv, int uv_stride) {
+#if LV_HAVE_SSE41_TU
+    if (simd_use_sse41() && width >= 16) {
+        yuy2_to_nv12_sse41(src_yuy2, yuy2_stride, width, height, dst_y, y_stride, dst_uv, uv_stride);
+        return;
+    }
+#endif
+    const int w2 = width & ~1;
+    const int h2 = height & ~1;
+    for (int y = 0; y < h2; y += 2) {
+        const uint8_t* s0 = src_yuy2 + size_t(y) * size_t(yuy2_stride);
+        const uint8_t* s1 = src_yuy2 + size_t(y + 1) * size_t(yuy2_stride);
+        uint8_t* y0 = dst_y + size_t(y) * size_t(y_stride);
+        uint8_t* y1 = dst_y + size_t(y + 1) * size_t(y_stride);
+        uint8_t* uv = dst_uv + size_t(y >> 1) * size_t(uv_stride);
+        for (int x = 0; x < w2; x += 2) {
+            const uint8_t* p0 = s0 + x * 2;
+            const uint8_t* p1 = s1 + x * 2;
+            y0[x]     = p0[0];
+            y0[x + 1] = p0[2];
+            y1[x]     = p1[0];
+            y1[x + 1] = p1[2];
+            uv[x]     = uint8_t((int(p0[1]) + int(p1[1]) + 1) >> 1);
+            uv[x + 1] = uint8_t((int(p0[3]) + int(p1[3]) + 1) >> 1);
+        }
+    }
+}
+
+void yuy2_to_i420(const uint8_t* src_yuy2, int yuy2_stride, int width, int height,
+                  uint8_t* dst_y, int y_stride, uint8_t* dst_u, int u_stride,
+                  uint8_t* dst_v, int v_stride) {
+#if LV_HAVE_SSE41_TU
+    if (simd_use_sse41() && width >= 16) {
+        yuy2_to_i420_sse41(src_yuy2, yuy2_stride, width, height, dst_y, y_stride, dst_u, u_stride,
+                           dst_v, v_stride);
+        return;
+    }
+#endif
+    const int w2 = width & ~1;
+    const int h2 = height & ~1;
+    for (int y = 0; y < h2; y += 2) {
+        const uint8_t* s0 = src_yuy2 + size_t(y) * size_t(yuy2_stride);
+        const uint8_t* s1 = src_yuy2 + size_t(y + 1) * size_t(yuy2_stride);
+        uint8_t* y0 = dst_y + size_t(y) * size_t(y_stride);
+        uint8_t* y1 = dst_y + size_t(y + 1) * size_t(y_stride);
+        uint8_t* du = dst_u + size_t(y >> 1) * size_t(u_stride);
+        uint8_t* dv = dst_v + size_t(y >> 1) * size_t(v_stride);
+        for (int x = 0; x < w2; x += 2) {
+            const uint8_t* p0 = s0 + x * 2;
+            const uint8_t* p1 = s1 + x * 2;
+            y0[x]      = p0[0];
+            y0[x + 1]  = p0[2];
+            y1[x]      = p1[0];
+            y1[x + 1]  = p1[2];
+            du[x >> 1] = uint8_t((int(p0[1]) + int(p1[1]) + 1) >> 1);
+            dv[x >> 1] = uint8_t((int(p0[3]) + int(p1[3]) + 1) >> 1);
+        }
+    }
 }
 
 }  // namespace lv

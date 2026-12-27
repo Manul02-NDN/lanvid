@@ -33,4 +33,18 @@ void rgba_to_ycbcr(const uint8_t* rgba, size_t stride, int img_w, int img_h, int
 void ycbcr_to_rgba(const Planes& in, int rows, int img_w, ChromaFormat cf, ColorMatrix cm, uint8_t* dst,
                    size_t stride, PixelOrder order = PixelOrder::kRGBA);
 
+// Converts NV12 (Y + interleaved UV) to planar I420 (Y + U + V).
+void nv12_to_i420(const uint8_t* src_y, int y_stride, const uint8_t* src_uv, int uv_stride,
+                  int width, int height, uint8_t* dst_y, int dy_stride, uint8_t* dst_u,
+                  int du_stride, uint8_t* dst_v, int dv_stride);
+
+// Converts packed YUY2 (4:2:2) to NV12 (4:2:0) with vertical 2-row chroma averaging.
+void yuy2_to_nv12(const uint8_t* src_yuy2, int yuy2_stride, int width, int height,
+                  uint8_t* dst_y, int y_stride, uint8_t* dst_uv, int uv_stride);
+
+// Converts packed YUY2 (4:2:2) to planar I420 (4:2:0) with vertical 2-row chroma averaging.
+void yuy2_to_i420(const uint8_t* src_yuy2, int yuy2_stride, int width, int height,
+                  uint8_t* dst_y, int y_stride, uint8_t* dst_u, int u_stride,
+                  uint8_t* dst_v, int v_stride);
+
 }  // namespace lv

@@ -72,6 +72,7 @@ message(STATUS "SDK Components [${_SDK_COMP_UPPER}]: LanVid(Video v${LANVID_SDK_
 # ---------------------------------------------------------------- Shared build options
 option(LANVID_SDK_CORE_ONLY "Build pure C ABI SDK core without OS capture/file-source extras" OFF)
 option(LANVID_ENABLE_AVX2   "Enable runtime-dispatched x86_64 AVX2 codec kernels (LanVid)" ON)
+option(LANVID_ENABLE_SSE41  "Enable runtime-dispatched x86_64 SSE4.1/SSSE3 codec kernels (LanVid)" ON)
 option(LANVID_ENABLE_NEON   "Enable ARM64/Apple Silicon NEON codec kernels (LanVid)" ON)
 option(LANVID_BUILD_SHARED  "Build shared C ABI SDK libraries (DLL/.so/.dylib)" ON)
 option(LANVID_BUILD_TESTS   "Build unit test suites for enabled SDK protocols" ON)
@@ -232,6 +233,20 @@ if(_ENABLE_LANVID)
   endif()
 
   # Video SIMD translation units
+  if(LV_IS_X86 AND LANVID_ENABLE_SSE41 AND NOT ANDROID AND NOT IOS)
+    list(APPEND LV_CORE_SOURCES
+      src/lanvid/codec/dct_sse41.cpp
+      src/lanvid/codec/color_sse41.cpp
+    )
+    list(APPEND LV_PRIVATE_DEFS LV_HAVE_SSE41_TU=1)
+    if(NOT MSVC)
+      set_source_files_properties(
+        src/lanvid/codec/dct_sse41.cpp
+        src/lanvid/codec/color_sse41.cpp
+        PROPERTIES COMPILE_OPTIONS "-msse4.1")
+    endif()
+  endif()
+
   if(LV_IS_X86 AND LANVID_ENABLE_AVX2 AND NOT ANDROID AND NOT IOS)
     list(APPEND LV_CORE_SOURCES
       src/lanvid/codec/dct_avx2.cpp
@@ -492,6 +507,26 @@ if(_ENABLE_LANVID)
       lanvid_set_flags(test_arch03_lvsp_micro_arq_and_hevc)
       add_test(NAME test_arch03_lvsp_micro_arq_and_hevc
                COMMAND test_arch03_lvsp_micro_arq_and_hevc
+               WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lanvid/test_arch04a_sse41_dct_color_turbo.cpp")
+      add_executable(test_arch04a_sse41_dct_color_turbo
+        tests/lanvid/test_arch04a_sse41_dct_color_turbo.cpp
+      )
+      target_include_directories(test_arch04a_sse41_dct_color_turbo PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/lanvid
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+      )
+      target_compile_definitions(test_arch04a_sse41_dct_color_turbo PRIVATE
+        NET_COMMON_NS=lv_sys
+        NET_COMMON_IMPORT_NS=lv
+      )
+      target_link_libraries(test_arch04a_sse41_dct_color_turbo PRIVATE lanvid_core)
+      lanvid_set_flags(test_arch04a_sse41_dct_color_turbo)
+      add_test(NAME test_arch04a_sse41_dct_color_turbo
+               COMMAND test_arch04a_sse41_dct_color_turbo
                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     endif()
   endif()

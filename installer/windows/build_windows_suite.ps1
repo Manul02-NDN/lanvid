@@ -94,6 +94,37 @@ function New-ImportLibFromDll([string]$DllPath, [string]$LibPath, [string]$DefPa
 $HasSenderStage = $false
 $HasBroadcastDawStage = $false
 
+# Helper: locate the freshest directory containing all 50 SSE4.2-safe ChronoFX .cfx capsules.
+function Stage-FreshCfxCapsules([string[]]$CandidateDirs, [string]$DestDir) {
+  New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+  $bestDir = $null
+  $bestTime = [DateTime]::MinValue
+  foreach ($dir in $CandidateDirs) {
+    if (-not $dir -or -not (Test-Path $dir)) { continue }
+    $cfxFiles = Get-ChildItem -Path $dir -Filter "*.cfx" -File -ErrorAction SilentlyContinue
+    if ($cfxFiles.Count -ge 50) {
+      $newest = ($cfxFiles | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
+      if ($newest -gt $bestTime) {
+        $bestTime = $newest
+        $bestDir = $dir
+      }
+    }
+  }
+  if (-not $bestDir) {
+    throw "Could not find >= 50 fresh .cfx capsules in any candidate directory: $($CandidateDirs -join ', ')"
+  }
+  Remove-Item -Force "$DestDir\*.cfx" -ErrorAction SilentlyContinue
+  Copy-Item -Force "$bestDir\*.cfx" "$DestDir\"
+  $stagedCount = (Get-ChildItem -Path $DestDir -Filter "*.cfx" -File).Count
+  if ($stagedCount -lt 50) {
+    throw "Expected >= 50 staged .cfx capsules in $DestDir, found $stagedCount"
+  }
+  Write-Host "[OK] Staged $stagedCount fresh .cfx capsules from $bestDir -> $DestDir"
+}
+
+$ParentAppsDir = Join-Path (Split-Path -Parent $Root) "Apps"
+$DefaultSdkBin = Join-Path (Split-Path -Parent $Root) "sdk-win64\bin"
+
 if ($PrebuiltAppsDir -and (Test-Path $PrebuiltAppsDir)) {
   Write-Host "=== [Fast Stage] Staging Certified Release Binaries from $PrebuiltAppsDir ==="
   Copy-Item -Recurse -Force "$PrebuiltAppsDir\Monitor\*" "$Stage\Monitor\"
@@ -108,14 +139,33 @@ if ($PrebuiltAppsDir -and (Test-Path $PrebuiltAppsDir)) {
   if (Test-Path "$CrossLinkDir\README.md") { Copy-Item "$CrossLinkDir\README.md" "$Stage\CrossLink\" }
   if (Test-Path "$PrebuiltAppsDir\BroadcastDAW\BroadcastDAW.exe") {
     Copy-Item -Recurse -Force "$PrebuiltAppsDir\BroadcastDAW\*" "$Stage\BroadcastDAW\"
+    Stage-FreshCfxCapsules @(
+      "$BroadcastDawDir\build-win64\PlugIns_CFX",
+      "$BroadcastDawDir\build-win64\Release\PlugIns_CFX",
+      "$PrebuiltAppsDir\BroadcastDAW\PlugIns_CFX",
+      "$ParentAppsDir\BroadcastDAW\PlugIns_CFX"
+    ) "$Stage\BroadcastDAW\PlugIns_CFX"
+    if (Test-Path "$Stage\BroadcastDAW\ChronoFX.clap") {
+      Copy-Item -Force "$Stage\BroadcastDAW\ChronoFX.clap" "$Stage\BroadcastDAW\PlugIns_CFX\ChronoFX.clap"
+    }
     $HasBroadcastDawStage = $true
   }
-  Copy-Item -Recurse -Force "$PrebuiltAppsDir\OBS-LanVid\*" "$Stage\OBS\" -Exclude "obs-lanvid.dll"
-  if (Test-Path "$PrebuiltAppsDir\OBS-LanVid\obs-lanvid.dll") {
-    Copy-Item -Force "$PrebuiltAppsDir\OBS-LanVid\obs-lanvid.dll" "$Stage\OBSPlugin\bin\64bit\obs-lanvid.dll"
-    Copy-Item -Force "$PrebuiltAppsDir\OBS-LanVid\lanvid_core.dll" "$Stage\OBSPlugin\bin\64bit\lanvid_core.dll"
-    if (Test-Path "$ObsDir\data") { Copy-Item -Recurse -Force "$ObsDir\data\*" "$Stage\OBSPlugin\data\" }
+  $PrebuiltObsDir = if (Test-Path "$PrebuiltAppsDir\OBS-LanVid") { "$PrebuiltAppsDir\OBS-LanVid" }
+                    elseif (Test-Path "$PrebuiltAppsDir\OBS") { "$PrebuiltAppsDir\OBS" }
+                    else { "" }
+  if ($PrebuiltObsDir) {
+    Copy-Item -Recurse -Force "$PrebuiltObsDir\*" "$Stage\OBS\" -Exclude "obs-lanvid.dll"
+    if (Test-Path "$PrebuiltObsDir\obs-lanvid.dll") {
+      Copy-Item -Force "$PrebuiltObsDir\obs-lanvid.dll" "$Stage\OBSPlugin\bin\64bit\obs-lanvid.dll"
+      if (Test-Path "$PrebuiltObsDir\lanvid_core.dll") {
+        Copy-Item -Force "$PrebuiltObsDir\lanvid_core.dll" "$Stage\OBSPlugin\bin\64bit\lanvid_core.dll"
+      } elseif (Test-Path "$DefaultSdkBin\lanvid_core.dll") {
+        Copy-Item -Force "$DefaultSdkBin\lanvid_core.dll" "$Stage\OBSPlugin\bin\64bit\lanvid_core.dll"
+      }
+      if (Test-Path "$ObsDir\data") { Copy-Item -Recurse -Force "$ObsDir\data\*" "$Stage\OBSPlugin\data\" }
+    }
   }
+  if (Test-Path "$ObsDir\README.md") { Copy-Item -Force "$ObsDir\README.md" "$Stage\OBS\" }
   if (Test-Path "$Root\sdk\python\lanvid_sdk.py") { Copy-Item "$Root\sdk\python\lanvid_sdk.py" "$Stage\SDK\LanVidSDK\" }
   if (Test-Path "$Root\sdk\cpp\lanvid.hpp")       { Copy-Item "$Root\sdk\cpp\lanvid.hpp" "$Stage\SDK\LanVidSDK\" }
   if (Test-Path "$Root\sdk\README.md")            { Copy-Item "$Root\sdk\README.md" "$Stage\SDK\LanVidSDK\" }
@@ -142,7 +192,6 @@ New-Item -ItemType Directory -Force -Path `
   "$Stage\SDK\LanVidSDK\python", "$Stage\SDK\LanVidSDK\cpp", "$Stage\SDK\LanVidSDK\examples" | Out-Null
 Copy-Item -Recurse -Force "$SdkInstall\include\lanvid" "$Stage\SDK\LanVidSDK\include\"
 Get-ChildItem "$SdkInstall\lib" -Filter "*lanvid*" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\SDK\LanVidSDK\lib"
-Get-ChildItem "$SdkInstall\lib" -Filter "*opus*" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\SDK\LanVidSDK\lib"
 if (Test-Path "$SdkInstall\lib\cmake\LanVidSDK") { Copy-Item -Recurse -Force "$SdkInstall\lib\cmake\LanVidSDK" "$Stage\SDK\LanVidSDK\lib\cmake\" }
 Get-ChildItem "$SdkInstall\bin" -Filter "*lanvid*" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\SDK\LanVidSDK\bin"
 Copy-Item "$Root\sdk\python\lanvid_sdk.py" "$Stage\SDK\LanVidSDK\python\"
@@ -156,7 +205,6 @@ New-Item -ItemType Directory -Force -Path `
   "$Stage\SDK\CrossLinkSDK\python", "$Stage\SDK\CrossLinkSDK\cpp", "$Stage\SDK\CrossLinkSDK\examples" | Out-Null
 Copy-Item -Recurse -Force "$SdkInstall\include\crosslink" "$Stage\SDK\CrossLinkSDK\include\"
 Get-ChildItem "$SdkInstall\lib" -Filter "*crosslink*" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\SDK\CrossLinkSDK\lib"
-Get-ChildItem "$SdkInstall\lib" -Filter "*opus*" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\SDK\CrossLinkSDK\lib"
 if (Test-Path "$SdkInstall\lib\cmake\CrossLinkSDK") { Copy-Item -Recurse -Force "$SdkInstall\lib\cmake\CrossLinkSDK" "$Stage\SDK\CrossLinkSDK\lib\cmake\" }
 Get-ChildItem "$SdkInstall\bin" -Filter "*crosslink*" -ErrorAction SilentlyContinue | Copy-Item -Destination "$Stage\SDK\CrossLinkSDK\bin"
 Copy-Item "$Root\sdk\python\crosslink_sdk.py" "$Stage\SDK\CrossLinkSDK\python\"
@@ -282,8 +330,12 @@ if ($BroadcastDawDir -and (Test-Path "$BroadcastDawDir\CMakeLists.txt")) {
   foreach ($dawBin in @("BroadcastDAW.exe", "broadcastdaw_cli.exe", "ChronoFX_Rack.exe", "ChronoFX.clap", "chrono_fabric_agent.exe", "cfx_pack.exe", "cfx_validator.exe")) {
     Copy-Item -Force "$BuildRoot\daw-build\$dawBin" "$Stage\BroadcastDAW\$dawBin"
   }
-  New-Item -ItemType Directory -Force -Path "$Stage\BroadcastDAW\PlugIns_CFX" | Out-Null
-  Copy-Item -Force "$BuildRoot\daw-build\PlugIns_CFX\*.cfx" "$Stage\BroadcastDAW\PlugIns_CFX\"
+  Stage-FreshCfxCapsules @(
+    "$BuildRoot\daw-build\PlugIns_CFX",
+    "$BuildRoot\daw-build\Release\PlugIns_CFX",
+    "$BroadcastDawDir\build-win64\PlugIns_CFX",
+    "$ParentAppsDir\BroadcastDAW\PlugIns_CFX"
+  ) "$Stage\BroadcastDAW\PlugIns_CFX"
   Copy-Item -Force "$BuildRoot\daw-build\ChronoFX.clap" "$Stage\BroadcastDAW\PlugIns_CFX\ChronoFX.clap"
   $HasBroadcastDawStage = $true
 }
@@ -478,6 +530,19 @@ if (Test-Path $vcRedistDst) { $IssArgs += "/DHasVCRedist=1" }
 if ($HasSenderStage)        { $IssArgs += "/DHasSender=1" }
 if ($HasBroadcastDawStage)  { $IssArgs += "/DHasBroadcastDAW=1" }
 $IssArgs += (Join-Path $PSScriptRoot "lanvid_suite.iss")
+
+if ($HasBroadcastDawStage) {
+  $cfxCheck = (Get-ChildItem -Path "$Stage\BroadcastDAW\PlugIns_CFX" -Filter "*.cfx" -File -ErrorAction SilentlyContinue).Count
+  if ($cfxCheck -lt 50) {
+    throw "Pre-ISCC staging check failed: expected >= 50 .cfx capsules in $Stage\BroadcastDAW\PlugIns_CFX, found $cfxCheck"
+  }
+  Write-Host "[OK] Pre-ISCC check: $cfxCheck .cfx capsules verified in $Stage\BroadcastDAW\PlugIns_CFX"
+}
+if ((Get-ChildItem -Path "$Stage\OBS" -File -Recurse -ErrorAction SilentlyContinue).Count -eq 0) {
+  if (Test-Path "$ObsDir\README.md") {
+    Copy-Item -Force "$ObsDir\README.md" "$Stage\OBS\"
+  }
+}
 
 & $Iscc @IssArgs
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }

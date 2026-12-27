@@ -94,11 +94,21 @@ const DctKernels kScalar{fdct_quant_scalar,      dequant_idct_scalar,  fdct_quan
 #if LV_HAVE_AVX2_TU
 const DctKernels* dct_kernels_avx2_impl();  // dct_avx2.cpp
 #endif
+#if LV_HAVE_SSE41_TU
+const DctKernels* dct_kernels_sse41_impl(); // dct_sse41.cpp
+#endif
 #if LV_HAVE_NEON_TU
 const DctKernels* dct_kernels_neon_impl();  // dct_neon.cpp
 #endif
 
 const DctKernels& dct_kernels_scalar() { return kScalar; }
+
+const DctKernels* dct_kernels_sse41() {
+#if LV_HAVE_SSE41_TU
+    if (cpu_has_sse41()) return dct_kernels_sse41_impl();
+#endif
+    return nullptr;
+}
 
 const DctKernels* dct_kernels_avx2() {
 #if LV_HAVE_AVX2_TU
@@ -116,9 +126,11 @@ const DctKernels* dct_kernels_neon() {
 
 const DctKernels& dct_kernels_best() {
     static const DctKernels* avx2 = dct_kernels_avx2();
+    static const DctKernels* sse41 = dct_kernels_sse41();
     static const DctKernels* neon = dct_kernels_neon();
     if (simd_enabled()) {
-        if (avx2) return *avx2;
+        if (avx2 && simd_use_avx2()) return *avx2;
+        if (sse41 && simd_use_sse41()) return *sse41;
         if (neon) return *neon;
     }
     return kScalar;

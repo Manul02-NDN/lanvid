@@ -58,7 +58,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build pkg-config libavcodec-dev libavutil-dev
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config
 
       - name: Configure, Build & Test (ALL = LanVid Video + CrossLink Audio)
         run: |
