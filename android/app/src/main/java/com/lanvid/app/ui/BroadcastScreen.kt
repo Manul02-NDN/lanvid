@@ -253,7 +253,7 @@ fun BroadcastScreen(
     //   L1 (41.0..45.5 C or SEVERE < 46.0 C): disable 4K supersampling ONLY, keep native 1920x1080 (thermal_tier = 1)
     //   L2 (>= 46.0 C sustained >= 10 s or CRITICAL): emergency step-down to 1280x720 (thermal_tier = 2)
     var rawPowerThermalStatus by remember { mutableIntStateOf(0) }
-    var batteryTempC by remember { mutableStateOf(34.0f) }
+    var thermalBatteryTempC by remember { mutableStateOf(34.0f) }
     var hot46SinceMs by remember { mutableLongStateOf(0L) }
     var thermalTier by remember { mutableIntStateOf(0) }
 
@@ -264,7 +264,7 @@ fun BroadcastScreen(
             }.getOrNull()
             val tenthsC = batIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 340) ?: 340
             val tempC = tenthsC / 10.0f
-            batteryTempC = tempC
+            thermalBatteryTempC = tempC
             val nowMs = android.os.SystemClock.elapsedRealtime()
             if (tempC >= 46.0f) {
                 if (hot46SinceMs == 0L) hot46SinceMs = nowMs
@@ -297,7 +297,7 @@ fun BroadcastScreen(
                 val sustained46 = (hot46SinceMs != 0L) && (nowMs - hot46SinceMs >= 10_000L)
                 val tier = when {
                     sustained46 || status >= PowerManager.THERMAL_STATUS_CRITICAL -> 2
-                    batteryTempC >= 41.0f || status >= PowerManager.THERMAL_STATUS_SEVERE -> 1
+                    thermalBatteryTempC >= 41.0f || status >= PowerManager.THERMAL_STATUS_SEVERE -> 1
                     else -> 0
                 }
                 thermalTier = tier
@@ -310,7 +310,7 @@ fun BroadcastScreen(
                     rawPowerThermalStatus = curStatus
                     val tier = when {
                         curStatus >= PowerManager.THERMAL_STATUS_CRITICAL -> 2
-                        batteryTempC >= 41.0f || curStatus >= PowerManager.THERMAL_STATUS_SEVERE -> 1
+                        thermalBatteryTempC >= 41.0f || curStatus >= PowerManager.THERMAL_STATUS_SEVERE -> 1
                         else -> 0
                     }
                     thermalTier = tier
