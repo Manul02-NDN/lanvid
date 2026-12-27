@@ -285,6 +285,8 @@ void FrameAssembler::finalize_inter_frame_slot(FrameSlot& slot, uint64_t now_us)
     fold_vdec_feedback(now_us);
     if (active_codec() != slot.codec) {
         active_codec_.store(uint8_t(slot.codec), std::memory_order_release);
+        set_backend(slot.codec == VideoCodecId::kH265 ? "H265 (pending IDR)" : "H264 (pending IDR)",
+                    false);
         has_submitted_inter_ = false;
         awaiting_idr_.store(!slot.is_keyframe, std::memory_order_release);
     }

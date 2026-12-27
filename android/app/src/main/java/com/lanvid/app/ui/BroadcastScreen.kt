@@ -3012,10 +3012,15 @@ fun BroadcastScreen(
                                                 val encW = cameraStreamer.outputWidth.takeIf { it > 0 } ?: nextRes.width
                                                 val encH = cameraStreamer.outputHeight.takeIf { it > 0 } ?: nextRes.height
                                                 val vPort = if (nextUi.destPort in 51220..51235) 5006 else nextUi.destPort
+                                                val rawKbps = (nextMbps * 1000).toInt()
+                                                val effKbps = if (nextCodec == VideoCodecOption.H265) {
+                                                    computeScaledHevcBitrateKbps(encW, encH, fpsVal, rawKbps, nextUi.pipelineProfile.id)
+                                                } else rawKbps
+                                                LanVidNative.nativeSetPipelineProfile(nextUi.pipelineProfile.id)
                                                 LanVidNative.nativeStartSender(
                                                     nextUi.destIp.trim(), vPort, encW, encH,
                                                     fpsVal, nextUi.quality, nextUi.fecGroup, nextUi.adaptive,
-                                                    nextCodec.id, (nextMbps * 1000).toInt()
+                                                    nextCodec.id, effKbps
                                                 )
                                                 applyExtraDestinationsToNative(nextUi.extraVideoDestinations, nextUi.destIp, vPort)
                                             }
@@ -3213,15 +3218,28 @@ fun BroadcastScreen(
                                             val encW = cameraStreamer.outputWidth.takeIf { it > 0 } ?: next.resolution.width
                                             val encH = cameraStreamer.outputHeight.takeIf { it > 0 } ?: next.resolution.height
                                             val vPort = if (next.destPort in 51220..51235) 5006 else next.destPort
+                                            val rawKbps = (next.bitrateMbps * 1000).toInt()
+                                            val effKbps = if (next.codec == VideoCodecOption.H265) {
+                                                computeScaledHevcBitrateKbps(encW, encH, fpsVal, rawKbps, next.pipelineProfile.id)
+                                            } else rawKbps
+                                            LanVidNative.nativeSetPipelineProfile(next.pipelineProfile.id)
                                             LanVidNative.nativeStartSender(
                                                 next.destIp.trim(), vPort, encW, encH,
                                                 fpsVal, next.quality, next.fecGroup, next.adaptive,
-                                                next.codec.id, (next.bitrateMbps * 1000).toInt()
+                                                next.codec.id, effKbps
                                             )
                                             applyExtraDestinationsToNative(next.extraVideoDestinations, next.destIp, vPort)
                                         } else {
                                             if (codecChanged) LanVidNative.nativeSetSenderCodec(next.codec.id)
-                                            if (brChanged) LanVidNative.nativeSetSenderBitrateKbps((next.bitrateMbps * 1000).toInt())
+                                            if (brChanged) {
+                                                val encW = cameraStreamer.outputWidth.takeIf { it > 0 } ?: next.resolution.width
+                                                val encH = cameraStreamer.outputHeight.takeIf { it > 0 } ?: next.resolution.height
+                                                val rawKbps = (next.bitrateMbps * 1000).toInt()
+                                                val effKbps = if (next.codec == VideoCodecOption.H265) {
+                                                    computeScaledHevcBitrateKbps(encW, encH, fpsVal, rawKbps, next.pipelineProfile.id)
+                                                } else rawKbps
+                                                LanVidNative.nativeSetSenderBitrateKbps(effKbps)
+                                            }
                                             if (fecChanged) LanVidNative.nativeSetSenderFecGroup(next.fecGroup)
                                             if (aimdChanged) LanVidNative.nativeSetSenderAdaptive(next.adaptive)
                                             if (codecChanged || resChanged) LanVidNative.nativeForceKeyframe()

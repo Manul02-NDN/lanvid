@@ -293,10 +293,10 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativeStartSender(
     sc.q_min = 35;
     sc.q_max = 85;
     sc.threads = 0;
+    // Apply pipeline profile BEFORE lv_sdk_sender_start so UdpSender and its HW encoder initialize
+    // with Broadcast HQ (proportional HEVC bitrate + continuous TX pacing + Micro-ARQ ring) from frame 0.
+    lv_sender_set_pipeline_profile(g_sender, g_pipeline_profile.load(std::memory_order_acquire));
     const bool ok = lv_sdk_sender_start(g_sender, &sc) == LV_OK;
-    if (ok) {
-        lv_sender_set_pipeline_profile(g_sender, g_pipeline_profile.load(std::memory_order_acquire));
-    }
     g_sender_running.store(ok, std::memory_order_release);
     return ok ? JNI_TRUE : JNI_FALSE;
 }

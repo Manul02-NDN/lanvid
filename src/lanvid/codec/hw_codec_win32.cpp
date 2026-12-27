@@ -1261,6 +1261,7 @@ private:
     bool is_async_ = false;
     bool is_hardware_ = false;
     bool hevc_main10_active_ = false;
+    bool output_is_p010_ = false;
     int pending_need_input_ = 0;
     uint64_t frame_index_ = 0;
     std::atomic<bool> force_idr_{true};
@@ -1447,7 +1448,7 @@ private:
         event_gen_ = evgen;
         in_stream_id_ = in_id;
         out_stream_id_ = out_id;
-        if (!select_nv12_output_type()) return false;
+        if (!select_output_type()) return false;
 
         hr = mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         if (FAILED(hr) && hr != E_NOTIMPL) return false;
@@ -1462,20 +1463,67 @@ private:
         return true;
     }
 
-    bool select_nv12_output_type() {
-        for (DWORD i = 0; i < 32; ++i) {
-            ComPtr<IMFMediaType> mt;
-            if (FAILED(mft_->GetOutputAvailableType(out_stream_id_, i, &mt))) break;
-            GUID sub{};
-            if (SUCCEEDED(mt->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == MFVideoFormat_NV12) {
-                if (SUCCEEDED(mft_->SetOutputType(out_stream_id_, mt.Get(), 0))) {
-                    update_output_geometry(mt.Get());
-                    mft_->GetOutputStreamInfo(out_stream_id_, &out_stream_info_);
-                    return true;
+    bool select_output_type() {
+        auto try_subtype = [&](const GUID& want) -> bool {
+            for (DWORD i = 0; i < 32; ++i) {
+                ComPtr<IMFMediaType> mt;
+                if (FAILED(mft_->GetOutputAvailableType(out_stream_id_, i, &mt))) break;
+                GUID sub{};
+                if (SUCCEEDED(mt->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == want) {
+                    if (SUCCEEDED(mft_->SetOutputType(out_stream_id_, mt.Get(), 0))) {
+                        output_is_p010_ = (want == MFVideoFormat_P010);
+                        update_output_geometry(mt.Get());
+                        mft_->GetOutputStreamInfo(out_stream_id_, &out_stream_info_);
+                        return true;
+                    }
                 }
             }
-        }
+            return false;
+        };
+        if (try_subtype(MFVideoFormat_NV12)) return true;
+        if (try_subtype(MFVideoFormat_P010)) return true;
         return false;
+    }
+
+    static void p010_to_packed_rgb(const uint8_t* src_y, int y_stride, const uint8_t* src_uv,
+                                   int uv_stride, int width, int height, PixelOrder order,
+                                   Image& dst) {
+        if (dst.width != width || dst.height != height || dst.order != order) {
+            dst.allocate(width, height, order);
+        }
+        const bool is_bgra = (order == PixelOrder::kBGRA);
+        const int r_idx = is_bgra ? 2 : 0;
+        const int g_idx = 1;
+        const int b_idx = is_bgra ? 0 : 2;
+        auto clamp8 = [](int v) -> uint8_t {
+            return uint8_t(v < 0 ? 0 : (v > 255 ? 255 : v));
+        };
+        for (int y = 0; y < height; ++y) {
+            const uint8_t* yp = src_y + size_t(y) * size_t(y_stride);
+            const uint8_t* uvp = src_uv + size_t(y >> 1) * size_t(uv_stride);
+            uint8_t* dp = dst.row(y);
+            const int w2 = width & ~1;
+            for (int x = 0; x < w2; x += 2) {
+                // P010 stores 10-bit samples in the MSB of little-endian uint16_t -> high byte is 8-bit.
+                const int d = int(uvp[x * 2 + 1]) - 128;
+                const int e = int(uvp[x * 2 + 3]) - 128;
+                const int r_add = 459 * e + 128;
+                const int g_add = -55 * d - 136 * e + 128;
+                const int b_add = 541 * d + 128;
+
+                const int c0 = 298 * (int(yp[x * 2 + 1]) - 16);
+                dp[x * 4 + r_idx] = clamp8((c0 + r_add) >> 8);
+                dp[x * 4 + g_idx] = clamp8((c0 + g_add) >> 8);
+                dp[x * 4 + b_idx] = clamp8((c0 + b_add) >> 8);
+                dp[x * 4 + 3] = 255;
+
+                const int c1 = 298 * (int(yp[(x + 1) * 2 + 1]) - 16);
+                dp[(x + 1) * 4 + r_idx] = clamp8((c1 + r_add) >> 8);
+                dp[(x + 1) * 4 + g_idx] = clamp8((c1 + g_add) >> 8);
+                dp[(x + 1) * 4 + b_idx] = clamp8((c1 + b_add) >> 8);
+                dp[(x + 1) * 4 + 3] = 255;
+            }
+        }
     }
 
     void update_output_geometry(IMFMediaType* mt) {
@@ -1619,10 +1667,16 @@ private:
         if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
             BYTE* scan0 = nullptr;
             LONG pitch = 0;
-            if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0 && pitch >= display_w_) {
+            const LONG min_pitch = output_is_p010_ ? LONG(display_w_ * 2) : LONG(display_w_);
+            if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0 && pitch >= min_pitch) {
                 const uint8_t* uv_ptr = scan0 + size_t(coded_h_) * size_t(pitch);
-                nv12_to_packed_rgb(scan0, int(pitch), uv_ptr, int(pitch), display_w_, display_h_,
-                                   order, out_image);
+                if (output_is_p010_) {
+                    p010_to_packed_rgb(scan0, int(pitch), uv_ptr, int(pitch), display_w_,
+                                       display_h_, order, out_image);
+                } else {
+                    nv12_to_packed_rgb(scan0, int(pitch), uv_ptr, int(pitch), display_w_,
+                                       display_h_, order, out_image);
+                }
                 buf2d->Unlock2D();
                 return true;
             }
@@ -1635,13 +1689,20 @@ private:
         BYTE* ptr = nullptr;
         DWORD max_len = 0, cur_len = 0;
         if (FAILED(contig->Lock(&ptr, &max_len, &cur_len)) || !ptr) return false;
-        const int stride = default_stride_ > 0 ? default_stride_ : coded_w_;
+        const int min_stride = output_is_p010_ ? (coded_w_ * 2) : coded_w_;
+        const int stride = default_stride_ >= min_stride ? default_stride_ : min_stride;
         const size_t need = size_t(stride) * size_t(coded_h_) +
                             size_t(stride) * size_t((display_h_ + 1) / 2);
         bool ok = false;
         if (cur_len >= need) {
             const uint8_t* uv_ptr = ptr + size_t(coded_h_) * size_t(stride);
-            nv12_to_packed_rgb(ptr, stride, uv_ptr, stride, display_w_, display_h_, order, out_image);
+            if (output_is_p010_) {
+                p010_to_packed_rgb(ptr, stride, uv_ptr, stride, display_w_, display_h_, order,
+                                   out_image);
+            } else {
+                nv12_to_packed_rgb(ptr, stride, uv_ptr, stride, display_w_, display_h_, order,
+                                   out_image);
+            }
             ok = true;
         }
         contig->Unlock();
@@ -1672,7 +1733,7 @@ private:
 
         if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
             if (mft_provides && odb.pSample) odb.pSample->Release();
-            return select_nv12_output_type() ? 2 : 0;
+            return select_output_type() ? 2 : 0;
         }
         if (FAILED(hr) || !odb.pSample) {
             if (mft_provides && odb.pSample) odb.pSample->Release();
@@ -1744,6 +1805,7 @@ private:
     bool is_async_ = false;
     bool is_hardware_ = false;
     bool hevc_main10_active_ = false;
+    bool output_is_p010_ = false;
     int pending_need_input_ = 0;
     uint64_t frame_index_ = 0;
     std::string backend_name_;

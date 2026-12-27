@@ -211,8 +211,15 @@ void UdpSender::send_encoded_slice(uint32_t frame_id, uint32_t capture_ts_us, in
     const bool broadcast_hq = (prof == 1u);
     const double target_mbps = double(target_bitrate_kbps_.load(std::memory_order_relaxed)) / 1000.0;
     // ARCH-03 Broadcast HQ: continuous uniform TX pacing across 45-60% of frame interval for ALL frames.
-    const double eff_pace_mbps =
-        cfg_.pace_mbps > 0.0 ? cfg_.pace_mbps : (broadcast_hq ? std::max(target_mbps * 1.6, 12.0) : 0.0);
+    // Ensure even large IDR keyframes + XOR FEC finish pacing within <= 18 ms so they never exceed
+    // the receiver's Micro-ARQ assembly window and trigger a PLI/IDR livelock.
+    double eff_pace_mbps =
+        cfg_.pace_mbps > 0.0 ? cfg_.pace_mbps : (broadcast_hq ? std::max(target_mbps * 2.2, 24.0) : 0.0);
+    if (broadcast_hq && cfg_.pace_mbps <= 0.0 && size > 0) {
+        const double fec_mult = (fec_g > 0) ? (1.0 + 1.0 / double(fec_g)) : 1.0;
+        const double min_frame_pace_mbps = (double(size) * fec_mult * 8.0) / 18000.0;
+        eff_pace_mbps = std::clamp(std::max(eff_pace_mbps, min_frame_pace_mbps), 24.0, 120.0);
+    }
 
     const bool is_loopback = (reinterpret_cast<const uint8_t*>(&dst_.ipv4_be)[0] == 127u);
     const size_t est_frags = (size + 1300) / 1300;
@@ -549,7 +556,12 @@ void UdpSender::set_adaptive_quality(bool enabled, int q_min, int q_max, int cur
 }
 
 void UdpSender::set_bitrate_kbps(uint32_t bitrate_kbps) {
-    const uint32_t clamped = std::clamp<uint32_t>(bitrate_kbps, 250u, 150000u);
+    uint32_t clamped = std::clamp<uint32_t>(bitrate_kbps, 250u, 150000u);
+    if (active_codec() == VideoCodecId::kH265 && pipeline_profile() == 1u &&
+        enc_w_ > 0 && enc_h_ > 0) {
+        clamped = compute_proportional_hevc_bitrate_kbps(
+            enc_w_, enc_h_, target_fps_.load(std::memory_order_acquire), clamped, 1u);
+    }
     target_bitrate_kbps_.store(clamped, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(aq_mu_);
     user_max_bitrate_kbps_ = clamped;

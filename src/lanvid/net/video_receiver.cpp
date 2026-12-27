@@ -206,10 +206,10 @@ void UdpReceiver::set_pipeline_profile(uint8_t profile) {
     const uint8_t p = profile != 0u ? 1u : 0u;
     pipeline_profile_.store(p, std::memory_order_release);
     assembler_.set_pipeline_profile(p);
-    // In Broadcast HQ, ensure frame assembly timeout covers the 22 ms Micro-ARQ playout window
-    // so both retransmit rounds have time to complete before a frame is declared lost.
-    if (p == 1u && assembler_.frame_timeout_us() < 28000ull) {
-        assembler_.set_frame_timeout_us(28000ull);
+    // In Broadcast HQ (<= 100 ms budget), ensure frame assembly timeout covers paced IDR delivery
+    // plus both Micro-ARQ retransmit rounds over Wi-Fi jitter before declaring a frame lost.
+    if (p == 1u && assembler_.frame_timeout_us() < 55000ull) {
+        assembler_.set_frame_timeout_us(55000ull);
     }
 }
 

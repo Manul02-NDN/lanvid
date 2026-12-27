@@ -166,7 +166,12 @@ public:
         };
 
         bool configured = false;
-        const bool want_main10 = (codec_ == VideoCodecId::kH265 && pipeline_profile_ == 1u);
+        // HEVCProfileMain10 (profile=2) requires genuine 10-bit P010 input on Exynos/Qualcomm
+        // hardware encoders; AndroidMediaCodecEncoder feeds 8-bit YUV_420_888 (NV12/I420), so
+        // gate Main10 strictly on 10-bit P010 input and use 8-bit HEVCProfileMain + CBR otherwise.
+        constexpr bool kInputIs10BitP010 = false;
+        const bool want_main10 =
+            (codec_ == VideoCodecId::kH265 && pipeline_profile_ == 1u && kInputIs10BitP010);
         if (want_main10) {
             if (try_configure_start(true, true) || try_configure_start(false, true)) {
                 configured = true;
@@ -203,9 +208,10 @@ public:
             }
         }
         __android_log_print(ANDROID_LOG_INFO, "LanVidCodec",
-                            "Encoder %s %dx%d configured: stride=%d slice_h=%d color_fmt=%d",
-                            android_mime(codec_), width_, height_, in_stride_, in_slice_h_,
-                            in_color_format_);
+                            "Encoder %s %dx%d@%dfps configured: bitrate=%u kbps profile=%u main10=%d stride=%d slice_h=%d color_fmt=%d",
+                            android_mime(codec_), width_, height_, fps_, bitrate_kbps_,
+                            unsigned(pipeline_profile_), hevc_main10_active_ ? 1 : 0,
+                            in_stride_, in_slice_h_, in_color_format_);
         backend_name_ = std::string("Android MediaCodec ") +
                         (codec_ == VideoCodecId::kH265
                              ? (hevc_main10_active_ ? "HEVC Main10" : "HEVC")

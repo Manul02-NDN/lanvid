@@ -305,7 +305,7 @@ int test_proportional_bitrate_and_dither() {
         CHECK(v == 180u);
     }
 
-    // 3) HEVC Main10 -> 8-bit Main automatic fallback check (zero crash even if HW lacks Main10)
+    // 3) HEVC Broadcast HQ encode -> decode roundtrip check (verifies NV12 and Main10/P010 cleanly)
     lv::VideoEncoderConfig ecfg{};
     ecfg.width = 640;
     ecfg.height = 360;
@@ -323,6 +323,22 @@ int test_proportional_bitrate_and_dither() {
         std::printf("[ARCH-03] HEVC Broadcast HQ encoder backend: %s (encode_ok=%d, bytes=%zu)\n",
                     enc->backend_name().c_str(), enc_ok ? 1 : 0, pkt.data.size());
         CHECK(enc_ok && !pkt.data.empty());
+
+        auto dec = lv::create_video_decoder(lv::VideoCodecId::kH265, lv::PixelOrder::kBGRA);
+        if (dec) {
+            lv::Image dec_img;
+            bool dec_ok = false;
+            for (int f = 0; f < 6 && !dec_ok; ++f) {
+                if (f > 0) CHECK(enc->encode_image(img, pkt) && !pkt.data.empty());
+                if (dec->decode(pkt.data.data(), pkt.data.size(), lv::PixelOrder::kBGRA, dec_img) &&
+                    dec_img.width == 640 && dec_img.height == 360) {
+                    dec_ok = true;
+                }
+            }
+            std::printf("[ARCH-03] HEVC Broadcast HQ decoder backend: %s (decode_ok=%d, %dx%d)\n",
+                        dec->backend_name().c_str(), dec_ok ? 1 : 0, dec_img.width, dec_img.height);
+            CHECK(dec_ok);
+        }
     } else {
         std::printf("[ARCH-03] HEVC encoder not installed on host — fallback path verified safely.\n");
     }
