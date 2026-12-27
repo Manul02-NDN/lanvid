@@ -97,7 +97,37 @@ struct CameraSettingsView: View {
                         }
                     }
 
-                    // Section 3: Touch Gestures Reference
+                    // Section 3: Image Profile / Hardware ISP 3DNR
+                    sectionBlock(title: tr("Профіль зображення / ISP 3DNR", "Image Profile / ISP 3DNR")) {
+                        VStack(spacing: 8) {
+                            ForEach(ImageProfileMode.allCases) { prof in
+                                let selected = (engine.imageProfile == prof)
+                                Button {
+                                    engine.imageProfile = prof
+                                } label: {
+                                    HStack {
+                                        Text(prof.title)
+                                            .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                                            .foregroundColor(selected ? s.text : s.text2)
+                                        Spacer()
+                                        if selected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundColor(CineTheme.accent)
+                                        }
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .fill(selected ? CineTheme.accent.opacity(0.16) : s.surface2)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    // Section 4: Touch Gestures Reference
                     sectionBlock(title: tr("Жести на екрані видошукача", "Viewfinder Touch Gestures")) {
                         VStack(spacing: 9) {
                             gestureHelpRow(badge: tr("Тап", "Tap"), desc: tr("Фокус і замір експозиції в точці дотику", "Focus & exposure metering at tapped point"))

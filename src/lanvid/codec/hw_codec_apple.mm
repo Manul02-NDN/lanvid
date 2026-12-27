@@ -119,6 +119,14 @@ public:
         VTSessionSetProperty(session_, kVTCompressionPropertyKey_ExpectedFrameRate, fps_num);
         CFRelease(fps_num);
 
+        // Tag BT.709 colorimetry so receivers & OBS never misinterpret HD streams as BT.601.
+        VTSessionSetProperty(session_, kVTCompressionPropertyKey_ColorPrimaries,
+                             kCVImageBufferColorPrimaries_ITU_R_709_2);
+        VTSessionSetProperty(session_, kVTCompressionPropertyKey_TransferFunction,
+                             kCVImageBufferTransferFunction_ITU_R_709_2);
+        VTSessionSetProperty(session_, kVTCompressionPropertyKey_YCbCrMatrix,
+                             kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+
         if (codec_ == VideoCodecId::kH264) {
             VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel,
                                  kVTProfileLevel_H264_High_AutoLevel);

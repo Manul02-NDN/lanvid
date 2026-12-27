@@ -1341,6 +1341,40 @@ void MultiCamManager::set_program_slot(int slot) {
     program_slot_.store(slot, std::memory_order_relaxed);
 }
 
+bool MultiCamManager::set_slot_tally(uint32_t slot, uint8_t tally_state, uint32_t lease_epoch,
+                                     uint8_t flags) {
+    Slot* s = slot_ptr(slot);
+    if (!s) return false;
+    const uint8_t clamped = tally_state <= 2u ? tally_state : 0u;
+    {
+        std::lock_guard<std::mutex> ilk(s->info_mu);
+        s->tally = clamped;
+    }
+    const uint16_t sid = s->stream_id_atomic.load(std::memory_order_acquire);
+    if (auto rx = slot_rx_snapshot(s)) {
+        rx->set_tally_state(clamped, lease_epoch, flags, sid, uint8_t(slot));
+        return true;
+    }
+    return false;
+}
+
+bool MultiCamManager::set_stream_tally(uint16_t stream_id, uint8_t tally_state, uint32_t lease_epoch,
+                                       uint8_t flags) {
+    if (stream_id == 0u) return false;
+    uint32_t matched_slot = UINT32_MAX;
+    {
+        std::lock_guard<std::mutex> lk(slots_mu_);
+        for (const auto& s : slots_) {
+            if (s && s->bound && s->stream_id == stream_id) {
+                matched_slot = s->index;
+                break;
+            }
+        }
+    }
+    if (matched_slot == UINT32_MAX) return false;
+    return set_slot_tally(matched_slot, tally_state, lease_epoch, flags);
+}
+
 void MultiCamManager::set_vcam(uint32_t count, bool placeholder) {
     const uint32_t clamped = std::min(count, kVideoBusCameraSlots);
     vcam_count_atomic_.store(clamped, std::memory_order_release);

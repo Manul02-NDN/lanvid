@@ -75,6 +75,38 @@ void build_quant_tables(int quality, QuantTables& out) {
     fill_derived(out);
 }
 
+void build_quant_tables_shadow(int quality, QuantTables& out) {
+    quality = clamp_val(quality, 1, 100);
+    out.quality = quality;
+    const int scale = quality < 50 ? 5000 / quality : 200 - 2 * quality;
+    const uint8_t* base[2] = {kStdLuma, kStdChroma};
+    for (int t = 0; t < 2; ++t) {
+        for (int i = 0; i < 64; ++i) {
+            const int r = i >> 3;
+            const int c = i & 7;
+            const int freq = r + c;
+            int qval = clamp_val((int(base[t][i]) * scale + 50) / 100, 1, 255);
+            if (t == 0) {
+                // Luma: finer DC & low-frequency AC (0.65x) so dark gradients never band or speckle
+                if (freq <= 2) {
+                    qval = clamp_val((qval * 65 + 50) / 100, 1, 255);
+                } else if (freq <= 4) {
+                    qval = clamp_val((qval * 82 + 50) / 100, 1, 255);
+                } else if (freq >= 9) {
+                    qval = clamp_val((qval * 115 + 50) / 100, 1, 255);
+                }
+            } else {
+                // Chroma: keep accurate DC (1.0x), gently suppress high-frequency chroma noise (1.25x)
+                if (freq >= 1) {
+                    qval = clamp_val((qval * 125 + 50) / 100, 1, 255);
+                }
+            }
+            out.q[t][i] = uint16_t(qval);
+        }
+    }
+    fill_derived(out);
+}
+
 void build_unit_quant_tables(QuantTables& out) {
     out.quality = 100;
     for (int t = 0; t < 2; ++t) {

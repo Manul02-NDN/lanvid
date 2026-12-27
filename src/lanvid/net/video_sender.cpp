@@ -649,8 +649,45 @@ void UdpSender::service_control_locked() {
                 }
             }
             feedbacks_received_.fetch_add(1, std::memory_order_relaxed);
+        } else if (h.type == PacketType::kTallyState) {
+            TallyStatePayload tp{};
+            if (!parse_tally_state(payload, h.payload_size, tp)) continue;
+            const uint16_t my_sid = stream_id_.load(std::memory_order_relaxed);
+            if (tp.v2_ver >= 2u && tp.stream_id != 0u && my_sid != 0u && tp.stream_id != my_sid) {
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> tlk(rx_tally_mu_);
+                if (!rx_tally_valid_ || tp.revision == 0u || tp.revision >= rx_tally_epoch_) {
+                    rx_tally_valid_ = true;
+                    rx_tally_state_ = tp.tally_state <= 2u ? tp.tally_state : 0u;
+                    rx_tally_flags_ = tp.flags;
+                    rx_tally_epoch_ = tp.revision;
+                    rx_tally_rx_us_ = now;
+                }
+            }
+            tallies_received_.fetch_add(1, std::memory_order_relaxed);
         }
     }
+}
+
+bool UdpSender::get_tally_state(uint8_t& out_tally_state, uint64_t& out_age_ms,
+                                uint32_t* out_epoch, uint8_t* out_flags) {
+    service_control_try();
+    const uint64_t now = now_us();
+    std::lock_guard<std::mutex> tlk(rx_tally_mu_);
+    if (!rx_tally_valid_) {
+        out_tally_state = 0u;
+        out_age_ms = 0u;
+        if (out_epoch) *out_epoch = 0u;
+        if (out_flags) *out_flags = 0u;
+        return false;
+    }
+    out_tally_state = rx_tally_state_;
+    out_age_ms = (now >= rx_tally_rx_us_) ? ((now - rx_tally_rx_us_) / 1000ull) : 0ull;
+    if (out_epoch) *out_epoch = rx_tally_epoch_;
+    if (out_flags) *out_flags = rx_tally_flags_;
+    return true;
 }
 
 SenderStats UdpSender::stats() const {

@@ -457,6 +457,27 @@ static inline void lv_ullc_phys_color_telemetry_init(LV_UllcPhysColorTelemetry* 
     t->updated_ms        = 0u;
 }
 
+/* ---- LVSP Opcodes 0x5E (Tally Update) & 0x5F (Diag Pull Snapshot); 0x5C..0x5D RESERVED ---- */
+#define LV_LVSP_OP_TALLY_UPDATE       0x5Eu
+#define LV_LVSP_OP_DIAG_PULL_SNAPSHOT 0x5Fu
+
+/* ---- Mobile / Sender Image Profiles & Color Range ---- */
+#define LV_IMAGE_PROFILE_LOW_LIGHT_CLEAN 0u /* Default: Hardware ISP 3DNR + clean shadows */
+#define LV_IMAGE_PROFILE_STUDIO_SHARP    1u /* High-light studio crispness */
+#define LV_IMAGE_PROFILE_HARDWARE_HEVC   2u /* Hardware HEVC/H.265 stream */
+
+#define LV_COLOR_RANGE_FULL    0u /* Full 0..255 (420f / BT.709 Full) */
+#define LV_COLOR_RANGE_LIMITED 1u /* Limited/Narrow 16..235 (420v / Video Range) */
+
+typedef struct LV_UllcTallyUpdateCmd {
+    uint16_t stream_id;
+    uint8_t  slot_idx;
+    uint8_t  tally_state;   /* 0=STANDBY, 1=PREVIEW, 2=PROGRAM */
+    uint8_t  flags;         /* bit0=REC_TRIGGER */
+    uint8_t  reserved[3];
+    uint32_t lease_epoch;   /* Monotonic lease epoch from Tally Arbiter */
+} LV_UllcTallyUpdateCmd;
+
 /* Returns human-readable static string describing an LV_ErrorCode. */
 LV_API const char* lv_error_string(int err);
 

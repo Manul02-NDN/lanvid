@@ -20,6 +20,9 @@ struct QuantTables {
 // quality is clamped to [1, 100]
 void build_quant_tables(int quality, QuantTables& out);
 
+// Shadow-protecting perceptual quant tables: finer DC & low-frequency AC for clean dark gradients.
+void build_quant_tables_shadow(int quality, QuantTables& out);
+
 // Builds q==1 unit tables (unquantized FDCT -> IDCT testing).
 void build_unit_quant_tables(QuantTables& out);
 

@@ -236,9 +236,11 @@ void UdpReceiver::handle_datagram(const uint8_t* dgram, size_t n, const Endpoint
         handle_pong(payload, h.payload_size, uint32_t(now));
     } else if (h.type == PacketType::kVideoSlice) {
         remember_sender(src);
+        if (h.stream_id != 0u) last_rx_stream_id_.store(h.stream_id, std::memory_order_relaxed);
         assembler_.ingest_video_packet(h, payload, n, now);
     } else if (h.type == PacketType::kAudio) {
         remember_sender(src);
+        if (h.stream_id != 0u) last_rx_stream_id_.store(h.stream_id, std::memory_order_relaxed);
         AudioHeader ah;
         if (parse_audio_header(payload, h.payload_size, ah)) {
             audio_buf_.push_packet(h.frame_id, ah, payload + kAudioHeaderSize, n);
@@ -247,10 +249,108 @@ void UdpReceiver::handle_datagram(const uint8_t* dgram, size_t n, const Endpoint
     }
 }
 
+void UdpReceiver::send_tally_packet(const Endpoint& ep, uint8_t state, uint32_t epoch, uint8_t flags,
+                                    uint16_t stream_id, uint8_t slot_idx, uint64_t now) {
+    TallyStatePayload tp{};
+    tp.camera_id = stream_id;
+    tp.tally_state = state <= 2u ? state : 0u;
+    tp.flags = flags;
+    tp.revision = epoch;
+    tp.stream_id = stream_id;
+    tp.slot_idx = slot_idx;
+    tp.v2_ver = 2u;
+
+    uint8_t tp_bytes[kTallyStateSize];
+    write_tally_state(tp_bytes, tp);
+
+    PacketHeader h;
+    h.type = PacketType::kTallyState;
+    h.flags = kFlagHasCrc;
+    h.frame_id = epoch;
+    h.timestamp_us = uint32_t(now);
+    h.stream_id = stream_id <= 127u ? stream_id : 0u;
+    uint8_t dgram[96];
+    const size_t n = write_packet(dgram, sizeof(dgram), h, tp_bytes, sizeof(tp_bytes));
+    if (n && tx().send_to(dgram, n, ep) == int(n)) {
+        tallies_sent_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void UdpReceiver::set_tally_state(uint8_t tally_state, uint32_t lease_epoch, uint8_t flags,
+                                  uint16_t stream_id, uint8_t slot_idx) {
+    const uint8_t clamped = tally_state <= 2u ? tally_state : 0u;
+    const uint64_t now = now_us();
+    uint16_t eff_sid = stream_id != 0u ? stream_id : last_rx_stream_id_.load(std::memory_order_relaxed);
+    bool send_now = false;
+    {
+        std::lock_guard<std::mutex> lk(tally_mu_);
+        const bool changed = !tally_configured_ || tally_state_ != clamped ||
+                             tally_flags_ != flags || tally_lease_epoch_ != lease_epoch ||
+                             (eff_sid != 0u && tally_stream_id_ != eff_sid);
+        tally_configured_ = true;
+        tally_state_ = clamped;
+        tally_flags_ = flags;
+        tally_lease_epoch_ = lease_epoch;
+        if (eff_sid != 0u) tally_stream_id_ = eff_sid;
+        else eff_sid = tally_stream_id_;
+        tally_slot_idx_ = slot_idx;
+        if (changed) {
+            tally_burst_pending_ = 3;
+            send_now = true;
+        }
+    }
+    if (send_now) {
+        Endpoint ep{};
+        if (sender_endpoint(ep)) {
+            for (int i = 0; i < 3; ++i) {
+                send_tally_packet(ep, clamped, lease_epoch, flags, eff_sid, slot_idx, now);
+            }
+            std::lock_guard<std::mutex> lk(tally_mu_);
+            tally_burst_pending_ = 0;
+            tally_last_tx_us_ = now;
+        }
+    }
+}
+
+void UdpReceiver::maybe_send_tally(uint64_t now) {
+    Endpoint ep{};
+    if (!sender_endpoint(ep)) return;
+    constexpr uint64_t kTallyHeartbeatUs = 250000ull;  // 250 ms
+    uint8_t st = 0;
+    uint8_t fl = 0;
+    uint32_t epoch = 0;
+    uint16_t sid = 0;
+    uint8_t slot = 0;
+    int count = 0;
+    {
+        std::lock_guard<std::mutex> lk(tally_mu_);
+        if (!tally_configured_) return;
+        if (tally_burst_pending_ > 0) {
+            count = tally_burst_pending_;
+            tally_burst_pending_ = 0;
+            tally_last_tx_us_ = now;
+        } else if (tally_last_tx_us_ == 0 || (now >= tally_last_tx_us_ && (now - tally_last_tx_us_) >= kTallyHeartbeatUs)) {
+            count = 1;
+            tally_last_tx_us_ = now;
+        } else {
+            return;
+        }
+        st = tally_state_;
+        fl = tally_flags_;
+        epoch = tally_lease_epoch_;
+        sid = tally_stream_id_ != 0u ? tally_stream_id_ : last_rx_stream_id_.load(std::memory_order_relaxed);
+        slot = tally_slot_idx_;
+    }
+    for (int i = 0; i < count; ++i) {
+        send_tally_packet(ep, st, epoch, fl, sid, slot, now);
+    }
+}
+
 void UdpReceiver::service(uint64_t now) {
     assembler_.poll(now);
     maybe_send_ping(now);
     maybe_send_feedback(now);
+    maybe_send_tally(now);
 }
 
 void UdpReceiver::run(std::atomic<bool>& stop_flag) {

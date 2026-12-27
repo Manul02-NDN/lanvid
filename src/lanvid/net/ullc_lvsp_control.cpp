@@ -11,6 +11,7 @@
 #include <mutex>
 
 #include "net/video_discovery.hpp"
+#include "lanvid/lv_diag_flight_recorder.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -143,6 +144,9 @@ constexpr uint8_t  kMsgUllcCameraCtrl      = 0x58u;
 constexpr uint8_t  kMsgUllcCameraColorCtrl = 0x59u;
 constexpr uint8_t  kMsgUllcPhysColorState  = 0x5Au;
 constexpr uint8_t  kMsgUllcPhysColorQuery  = 0x5Bu;
+// 0x5C..0x5D RESERVED for Wi-Fi/Router orchestration
+constexpr uint8_t  kMsgTallyUpdate         = 0x5Eu;
+constexpr uint8_t  kMsgDiagPullSnapshot    = 0x5Fu;
 constexpr size_t   kLvspFrameHdrBytes      = 8u;
 // Platform of the process running `UllcCamServer` (= the camera), advertised as TXT `os=`, in the UDP
 // discovery reply (`os:<platform>|` before the name) and in `CameraInfo` bytes 168..183.
@@ -274,7 +278,8 @@ bool recv_lvsp_frame_blocking(SockT s, uint8_t& out_type, std::vector<uint8_t>& 
     if (r32(hdr) != kLvspWireMagic || hdr[5] != kLvspWireVersion) return false;
     out_type = hdr[4];
     const uint16_t plen = r16(hdr + 6u);
-    if (plen > 4096u) return false;
+    const uint16_t max_plen = (out_type == kMsgDiagPullSnapshot) ? uint16_t(65535u) : uint16_t(4096u);
+    if (plen > max_plen) return false;
     out_payload.assign(plen, 0u);
     size_t pgot = 0u;
     while (pgot < plen) {
@@ -357,8 +362,150 @@ constexpr size_t kWireStopBytes     = 4u;
 constexpr size_t kWireCamCtrlBytes  = 16u;
 constexpr size_t kWireColorCtrlBytes = 24u;
 constexpr size_t kWirePhysColorBytes = 24u;
+constexpr size_t kWireTallyUpdateBytes = 12u;
 constexpr size_t kWireCamInfoBytes  = 184u; // v1 cameras send 168 B (no `os` field)
 constexpr size_t kWireCamInfoMinBytes = 168u;
+
+void pack_tally_update(const LV_UllcTallyUpdateCmd& c, uint8_t out[kWireTallyUpdateBytes]) noexcept {
+    std::memset(out, 0, kWireTallyUpdateBytes);
+    w16(out + 0u, c.stream_id);
+    out[2] = c.slot_idx;
+    out[3] = c.tally_state <= 2u ? c.tally_state : 0u;
+    out[4] = c.flags;
+    w32(out + 8u, c.lease_epoch);
+}
+
+bool unpack_tally_update(const std::vector<uint8_t>& b, LV_UllcTallyUpdateCmd& c) noexcept {
+    if (b.size() < kWireTallyUpdateBytes) return false;
+    std::memset(&c, 0, sizeof(c));
+    c.stream_id   = r16(b.data() + 0u);
+    c.slot_idx    = b[2];
+    c.tally_state = b[3] <= 2u ? b[3] : 0u;
+    c.flags       = b[4];
+    c.lease_epoch = r32(b.data() + 8u);
+    return true;
+}
+
+void append_json_escaped(std::string& out, const char* s) {
+    out.push_back('"');
+    if (s) {
+        while (*s != '\0') {
+            const unsigned char c = static_cast<unsigned char>(*s++);
+            switch (c) {
+                case '"':  out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b";  break;
+                case '\f': out += "\\f";  break;
+                case '\n': out += "\\n";  break;
+                case '\r': out += "\\r";  break;
+                case '\t': out += "\\t";  break;
+                default:
+                    if (c < 0x20u) {
+                        char hex[8]{};
+                        std::snprintf(hex, sizeof(hex), "\\u%04x", unsigned(c));
+                        out += hex;
+                    } else {
+                        out.push_back(static_cast<char>(c));
+                    }
+                    break;
+            }
+        }
+    }
+    out.push_back('"');
+}
+
+std::string build_sanitized_diag_snapshot_json(const std::string& fallback_name) {
+    LvDiagGlobalState* st = lv_diag_state();
+    LvDiagMmapFile* f = st ? st->mmap_file : nullptr;
+    char san_app[128]{};
+    char san_ver[64]{};
+    char san_os[256]{};
+    const char* raw_app = (f && f->header.app_name[0]) ? f->header.app_name
+                          : ((st && st->app_name[0]) ? st->app_name : fallback_name.c_str());
+    const char* raw_ver = (f && f->header.app_version[0]) ? f->header.app_version
+                          : ((st && st->app_version[0]) ? st->app_version : "3.1.0");
+    (void)lv_diag_sanitize_text(raw_app, san_app, sizeof(san_app));
+    (void)lv_diag_sanitize_text(raw_ver, san_ver, sizeof(san_ver));
+    if (f && f->header.os_cpu_summary[0] != '\0') {
+        (void)lv_diag_sanitize_text(f->header.os_cpu_summary, san_os, sizeof(san_os));
+    } else {
+        char raw_os[128]{};
+        lv_diag_fill_os_cpu_summary(raw_os, sizeof(raw_os));
+        (void)lv_diag_sanitize_text(raw_os, san_os, sizeof(san_os));
+    }
+
+    std::string out;
+    out.reserve(4096);
+    char tmp[256]{};
+    out += "{\n";
+    std::snprintf(tmp, sizeof(tmp), "  \"format_version\": %u,\n", LV_DIAG_VERSION);
+    out += tmp;
+    std::snprintf(tmp, sizeof(tmp), "  \"policy\": { \"enabled\": %d, \"consent_shown\": %d },\n",
+                  lv_diag_is_enabled_fast() ? 1 : 0, st ? int(st->consent_shown) : 0);
+    out += tmp;
+    out += "  \"app\": { \"name\": ";
+    append_json_escaped(out, san_app);
+    out += ", \"version\": ";
+    append_json_escaped(out, san_ver);
+    std::snprintf(tmp, sizeof(tmp), ", \"pid\": %llu },\n",
+                  static_cast<unsigned long long>(f ? f->header.process_id : lv_diag_get_pid()));
+    out += tmp;
+    out += "  \"hardware\": { \"os_cpu_summary\": ";
+    append_json_escaped(out, san_os);
+    out += " },\n";
+    std::snprintf(tmp, sizeof(tmp),
+                  "  \"crash\": { \"code\": %llu, \"pc\": %llu, \"thread_id\": %llu },\n",
+                  static_cast<unsigned long long>(f ? lv_diag_atomic_load_u64_relaxed(&f->header.crash_code) : 0ULL),
+                  static_cast<unsigned long long>(f ? lv_diag_atomic_load_u64_relaxed(&f->header.crash_pc) : 0ULL),
+                  static_cast<unsigned long long>(f ? lv_diag_atomic_load_u64_relaxed(&f->header.crash_thread_id) : 0ULL));
+    out += tmp;
+    std::snprintf(tmp, sizeof(tmp),
+                  "  \"ui\": { \"freeze_count\": %llu, \"last_heartbeat_ns\": %llu },\n",
+                  static_cast<unsigned long long>(f ? lv_diag_atomic_load_u64_relaxed(&f->header.ui_freeze_count) : 0ULL),
+                  static_cast<unsigned long long>(f ? lv_diag_atomic_load_u64_relaxed(&f->header.ui_last_heartbeat_ns) : 0ULL));
+    out += tmp;
+
+    out += "  \"counters\": {";
+    if (f) {
+        bool first = true;
+        for (uint32_t i = 0u; i < LV_DIAG_COUNTERS_COUNT; ++i) {
+            const uint64_t val = lv_diag_atomic_load_u64_relaxed(&f->counters.values[i]);
+            if (i < LV_DIAG_CTR_NAMED_COUNT || val != 0ULL) {
+                std::snprintf(tmp, sizeof(tmp), "%s \"c%u\": %llu", first ? "" : ",", i,
+                              static_cast<unsigned long long>(val));
+                out += tmp;
+                first = false;
+            }
+        }
+    }
+    out += " },\n  \"events\": [\n";
+    if (f) {
+        const uint64_t total_seq = lv_diag_atomic_load_u64_relaxed(&f->header.write_seq);
+        const uint64_t max_events = 512ULL;  // Keep snapshot comfortably under 60 KiB single LVSP frame
+        const uint64_t cap = std::min<uint64_t>(LV_DIAG_RING_CAPACITY, max_events);
+        const uint64_t start_seq = (total_seq > cap) ? (total_seq - cap) : 0ULL;
+        bool first = true;
+        for (uint64_t s = start_seq; s < total_seq; ++s) {
+            const LvDiagRecord* r = &f->ring[s & LV_DIAG_RING_MASK];
+            if (out.size() > 60000u) break;
+            if (!first) out += ",\n";
+            std::snprintf(tmp, sizeof(tmp),
+                          "    {\"seq\":%llu,\"ns\":%llu,\"sid\":%u,\"dom\":%u,\"evt\":%u,\"a0\":%lld,\"a1\":%lld}",
+                          static_cast<unsigned long long>(s),
+                          static_cast<unsigned long long>(r->mono_ns),
+                          static_cast<unsigned int>(r->thread_or_stream_id),
+                          static_cast<unsigned int>(r->domain_id),
+                          static_cast<unsigned int>(r->event_id),
+                          static_cast<long long>(r->arg0),
+                          static_cast<long long>(r->arg1));
+            out += tmp;
+            first = false;
+        }
+        if (!first) out.push_back('\n');
+    }
+    out += "  ]\n}\n";
+    return out;
+}
 
 void pack_start_cmd(const LV_UllcStartCmd& c, uint8_t out[kWireStartBytes]) noexcept {
     std::memset(out, 0, kWireStartBytes);
@@ -1186,6 +1333,12 @@ void UllcCamServer::set_color_ctrl_callback(LV_UllcOnCameraColorCtrlCallback on_
     color_ctrl_cb_user_ = user_data;
 }
 
+void UllcCamServer::set_tally_update_callback(LV_UllcOnTallyUpdateCallback on_tally, void* user_data) {
+    std::lock_guard<std::mutex> lk(cb_mu_);
+    on_tally_      = on_tally;
+    tally_cb_user_ = user_data;
+}
+
 void UllcCamServer::update_state(uint8_t tally_state, const LV_UllcEpochInfo* latest_epoch) {
     std::lock_guard<std::mutex> lk(state_mu_);
     tally_state_ = tally_state;
@@ -1430,6 +1583,35 @@ void UllcCamServer::handle_client_socket(intptr_t raw_sock) {
             std::memcpy(wire + 120u, codecs_.c_str(), std::min<size_t>(47u, codecs_.size()));
             std::memcpy(wire + 168u, os_.c_str(),     std::min<size_t>(15u, os_.size()));
             (void)send_lvsp_frame(s, kMsgCameraInfo, wire, kWireCamInfoBytes, 200);
+        } else if (mtype == kMsgTallyUpdate) {
+            LV_UllcTallyUpdateCmd tcmd{};
+            if (unpack_tally_update(pay, tcmd)) {
+                if (tcmd.stream_id == 0u) tcmd.stream_id = stream_id_;
+                bool accepted = false;
+                {
+                    std::lock_guard<std::mutex> lk(state_mu_);
+                    if (tcmd.lease_epoch == 0u || tcmd.lease_epoch >= tally_lease_epoch_) {
+                        tally_state_       = tcmd.tally_state;
+                        tally_lease_epoch_ = tcmd.lease_epoch;
+                        accepted           = true;
+                    }
+                }
+                if (accepted) {
+                    LV_UllcOnTallyUpdateCallback cb = nullptr;
+                    void* ud = nullptr;
+                    {
+                        std::lock_guard<std::mutex> lk(cb_mu_);
+                        cb = on_tally_;
+                        ud = tally_cb_user_;
+                    }
+                    if (cb) cb(&tcmd, ud);
+                }
+            }
+        } else if (mtype == kMsgDiagPullSnapshot) {
+            const std::string snap = build_sanitized_diag_snapshot_json(name_);
+            const uint16_t send_len = static_cast<uint16_t>(std::min<size_t>(snap.size(), 65535u));
+            (void)send_lvsp_frame(s, kMsgDiagPullSnapshot,
+                                  reinterpret_cast<const uint8_t*>(snap.data()), send_len, 800);
         }
     }
 
@@ -1726,6 +1908,53 @@ int UllcPcClient::query_phys_color_direct(const char* camera_ip,
             mtype == kMsgUllcPhysColorState &&
             unpack_phys_color(pay, *out_state)) {
             got = true;
+        }
+    }
+    close_sock(s);
+    return got ? LV_OK : LV_ERR_SOCKET;
+}
+
+int UllcPcClient::send_tally_update(const LV_UllcTallyUpdateCmd& cmd) {
+    std::lock_guard<std::mutex> lk(mu_);
+    SockT s = from_raw(sock_);
+    if (s == kBadSock) return LV_ERR_NOT_RUNNING;
+    uint8_t wire[kWireTallyUpdateBytes]{};
+    pack_tally_update(cmd, wire);
+    return send_lvsp_frame(s, kMsgTallyUpdate, wire, kWireTallyUpdateBytes, 200) ? LV_OK : LV_ERR_SOCKET;
+}
+
+int UllcPcClient::send_tally_update_direct(const char* camera_ip,
+                                           uint16_t lvsp_port,
+                                           const LV_UllcTallyUpdateCmd& cmd,
+                                           int timeout_ms) {
+    if (!camera_ip || !*camera_ip) return LV_ERR_INVALID_ARG;
+    const uint16_t port = (lvsp_port > 0u) ? lvsp_port : uint16_t(LV_DEFAULT_LVSP_CTRL_PORT);
+    SockT s = connect_tcp_timeout(camera_ip, port, timeout_ms, nullptr);
+    if (s == kBadSock) return LV_ERR_SOCKET;
+    uint8_t wire[kWireTallyUpdateBytes]{};
+    pack_tally_update(cmd, wire);
+    const bool ok = send_lvsp_frame(s, kMsgTallyUpdate, wire, kWireTallyUpdateBytes, timeout_ms);
+    close_sock(s);
+    return ok ? LV_OK : LV_ERR_SOCKET;
+}
+
+int UllcPcClient::diag_pull_peer_snapshot(const char* host,
+                                          uint16_t port,
+                                          std::string& out_json,
+                                          int timeout_ms) {
+    out_json.clear();
+    if (!host || !*host) return LV_ERR_INVALID_ARG;
+    const uint16_t p = (port > 0u) ? port : uint16_t(LV_DEFAULT_LVSP_CTRL_PORT);
+    SockT s = connect_tcp_timeout(host, p, timeout_ms, nullptr);
+    if (s == kBadSock) return LV_ERR_SOCKET;
+    bool got = false;
+    if (send_lvsp_frame(s, kMsgDiagPullSnapshot, nullptr, 0u, timeout_ms)) {
+        uint8_t mtype = 0u;
+        std::vector<uint8_t> pay;
+        if (recv_lvsp_frame_blocking(s, mtype, pay, std::max(150, timeout_ms)) &&
+            mtype == kMsgDiagPullSnapshot) {
+            out_json.assign(reinterpret_cast<const char*>(pay.data()), pay.size());
+            got = !out_json.empty();
         }
     }
     close_sock(s);

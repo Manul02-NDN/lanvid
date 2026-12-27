@@ -146,6 +146,10 @@ public:
     void set_preview_slot(int slot) { preview_slot_.store(slot, std::memory_order_relaxed); }
     int preview_slot() const { return preview_slot_.load(std::memory_order_relaxed); }
 
+    // Symmetric Return 3-State Tally directly over bound media receive socket (:5006 / sequential).
+    bool set_stream_tally(uint16_t stream_id, uint8_t tally_state, uint32_t lease_epoch, uint8_t flags = 0);
+    bool set_slot_tally(uint32_t slot, uint8_t tally_state, uint32_t lease_epoch, uint8_t flags = 0);
+
     // ---- ISO recording ----
     bool rec_start_all(const IsoSessionConfig& session);
     void rec_stop_all();

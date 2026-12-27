@@ -260,12 +260,12 @@ void nv12_to_packed_rgb_avx2_impl(const uint8_t* src_y, int y_stride, const uint
     constexpr int cB = kBGRA ? 0 : 2;
     const __m256i v16 = _mm256_set1_epi16(16);
     const __m256i v128 = _mm256_set1_epi16(128);
-    // Q15 half-scale coefficients for mulhrs(val << 1, coeff_h) == round(val * coeff).
+    // Q15 half-scale BT.709 Studio coefficients for mulhrs(val << 1, coeff_h) == round(val * coeff).
     const __m256i ky = _mm256_set1_epi16(q15_half(298.0 / 256.0));
-    const __m256i kr_e = _mm256_set1_epi16(q15_half(409.0 / 256.0));
-    const __m256i kg_d = _mm256_set1_epi16(q15_half(-100.0 / 256.0));
-    const __m256i kg_e = _mm256_set1_epi16(q15_half(-208.0 / 256.0));
-    const __m256i kb_rem = _mm256_set1_epi16(q15_half(4.0 / 256.0));  // 516/256 = 2 + 4/256
+    const __m256i kr_e = _mm256_set1_epi16(q15_half(459.0 / 256.0));
+    const __m256i kg_d = _mm256_set1_epi16(q15_half(-55.0 / 256.0));
+    const __m256i kg_e = _mm256_set1_epi16(q15_half(-136.0 / 256.0));
+    const __m256i kb_rem = _mm256_set1_epi16(q15_half(29.0 / 256.0));  // 541/256 = 2 + 29/256
     const __m128i alpha = _mm_set1_epi8(char(0xFF));
     const __m128i shuf_u = _mm_setr_epi8(0, 0, 2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14);
     const __m128i shuf_v = _mm_setr_epi8(1, 1, 3, 3, 5, 5, 7, 7, 9, 9, 11, 11, 13, 13, 15, 15);
@@ -314,9 +314,9 @@ void nv12_to_packed_rgb_avx2_impl(const uint8_t* src_y, int y_stride, const uint
             const int d = int(uvp[x & ~1]) - 128;
             const int e = int(uvp[(x & ~1) + 1]) - 128;
             const int c = 298 * (int(yp[x]) - 16);
-            dp[x * 4 + cR] = clamp_u8((c + 409 * e + 128) >> 8);
-            dp[x * 4 + 1] = clamp_u8((c - 100 * d - 208 * e + 128) >> 8);
-            dp[x * 4 + cB] = clamp_u8((c + 516 * d + 128) >> 8);
+            dp[x * 4 + cR] = clamp_u8((c + 459 * e + 128) >> 8);
+            dp[x * 4 + 1] = clamp_u8((c - 55 * d - 136 * e + 128) >> 8);
+            dp[x * 4 + cB] = clamp_u8((c + 541 * d + 128) >> 8);
             dp[x * 4 + 3] = 255;
         }
     }
@@ -327,18 +327,18 @@ void packed_rgb_to_nv12_avx2_impl(const uint8_t* src, size_t src_stride, int wid
                                   uint8_t* dst_y, int y_stride, uint8_t* dst_uv, int uv_stride) {
     constexpr int cR = kBGRA ? 2 : 0;
     constexpr int cB = kBGRA ? 0 : 2;
-    const __m256i v66 = _mm256_set1_epi16(66);
-    const __m256i v129 = _mm256_set1_epi16(129);
-    const __m256i v25 = _mm256_set1_epi16(25);
+    const __m256i v66 = _mm256_set1_epi16(47);
+    const __m256i v129 = _mm256_set1_epi16(157);
+    const __m256i v25 = _mm256_set1_epi16(16);
     const __m256i v128 = _mm256_set1_epi16(128);
     const __m256i v16 = _mm256_set1_epi16(16);
     const __m256i v_ones = _mm256_set1_epi16(1);
-    const __m128i c_ur = _mm_set1_epi16(-38);
-    const __m128i c_ug = _mm_set1_epi16(-74);
+    const __m128i c_ur = _mm_set1_epi16(-26);
+    const __m128i c_ug = _mm_set1_epi16(-87);
     const __m128i c_ub = _mm_set1_epi16(112);
     const __m128i c_vr = _mm_set1_epi16(112);
-    const __m128i c_vg = _mm_set1_epi16(-94);
-    const __m128i c_vb = _mm_set1_epi16(-18);
+    const __m128i c_vg = _mm_set1_epi16(-102);
+    const __m128i c_vb = _mm_set1_epi16(-10);
     const __m128i c128_16 = _mm_set1_epi16(128);
 
     const int h2 = height & ~1;
@@ -404,15 +404,15 @@ void packed_rgb_to_nv12_avx2_impl(const uint8_t* src, size_t src_stride, int wid
             const int r01 = p01[cR], g01 = p01[1], b01 = p01[cB];
             const int r10 = p10[cR], g10 = p10[1], b10 = p10[cB];
             const int r11 = p11[cR], g11 = p11[1], b11 = p11[cB];
-            y0[x] = uint8_t(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
-            y0[x + 1] = uint8_t(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
-            y1[x] = uint8_t(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
-            y1[x + 1] = uint8_t(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+            y0[x] = uint8_t(((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16);
+            y0[x + 1] = uint8_t(((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16);
+            y1[x] = uint8_t(((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16);
+            y1[x + 1] = uint8_t(((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16);
             const int ra = (r00 + r01 + r10 + r11 + 2) >> 2;
             const int ga = (g00 + g01 + g10 + g11 + 2) >> 2;
             const int ba = (b00 + b01 + b10 + b11 + 2) >> 2;
-            uv[x] = uint8_t(((-38 * ra - 74 * ga + 112 * ba + 128) >> 8) + 128);
-            uv[x + 1] = uint8_t(((112 * ra - 94 * ga - 18 * ba + 128) >> 8) + 128);
+            uv[x] = uint8_t(((-26 * ra - 87 * ga + 112 * ba + 128) >> 8) + 128);
+            uv[x + 1] = uint8_t(((112 * ra - 102 * ga - 10 * ba + 128) >> 8) + 128);
         }
     }
 }
@@ -439,6 +439,31 @@ void packed_rgb_to_nv12_avx2(const uint8_t* src, size_t src_stride, int width, i
     else
         packed_rgb_to_nv12_avx2_impl<false>(src, src_stride, width, height, dst_y, y_stride, dst_uv,
                                             uv_stride);
+}
+
+void temporal_blend_row_avx2(uint8_t* cur, uint8_t* prev, int count, uint8_t motion_thresh) {
+    const __m256i v_thresh = _mm256_set1_epi8(static_cast<char>(motion_thresh));
+    const __m256i v_zero = _mm256_setzero_si256();
+    int x = 0;
+    for (; x + 32 <= count; x += 32) {
+        const __m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cur + x));
+        const __m256i vp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(prev + x));
+        const __m256i diff = _mm256_sub_epi8(_mm256_max_epu8(vc, vp), _mm256_min_epu8(vc, vp));
+        const __m256i is_static = _mm256_cmpeq_epi8(_mm256_subs_epu8(diff, v_thresh), v_zero);
+        const __m256i avg1 = _mm256_avg_epu8(vp, vc);
+        const __m256i avg2 = _mm256_avg_epu8(vp, avg1);  // ~75% prev + 25% cur
+        const __m256i out = _mm256_blendv_epi8(vc, avg2, is_static);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(cur + x), out);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(prev + x), out);
+    }
+    for (; x < count; ++x) {
+        const int c = cur[x];
+        const int p = prev[x];
+        const int d = c > p ? (c - p) : (p - c);
+        const uint8_t out = (d <= int(motion_thresh)) ? uint8_t((3 * p + c + 2) >> 2) : uint8_t(c);
+        cur[x] = out;
+        prev[x] = out;
+    }
 }
 
 }  // namespace lv

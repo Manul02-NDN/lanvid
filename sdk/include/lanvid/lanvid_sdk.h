@@ -111,6 +111,16 @@ LV_API int lv_sender_list_destinations(LvSenderHandle* handle, LV_Endpoint* out_
 
 LV_API int lv_sender_get_stream_stats(LvSenderHandle* handle, LV_StreamStats* out);
 
+/* Symmetric Return 3-State Tally polled from the media TX UDP socket (no :5022 needed).
+ * Returns 1 if a tally packet has been received, 0 if none yet, or negative LV_ErrorCode. */
+LV_API int lv_sender_get_tally_state(LvSenderHandle* handle, uint8_t* out_tally_state,
+                                     uint64_t* out_age_ms);
+
+/* Live camera capture telemetry & image profile forwarding (LowLightClean=0 / StudioSharp=1 / Hevc=2). */
+LV_API int lv_sender_set_capture_telemetry(LvSenderHandle* handle, uint8_t image_profile,
+                                           uint8_t color_range, uint32_t sensor_iso,
+                                           double actual_fps);
+
 /* ---- Receiver Lifecycle, Zero-Copy Callbacks & Stereo Audio Pull ---- */
 LV_API LvReceiverHandle* lv_receiver_create(void);
 LV_API void lv_receiver_destroy(LvReceiverHandle* handle);
@@ -144,6 +154,10 @@ LV_API void lv_receiver_set_concealment(LvReceiverHandle* handle, int mode);
 LV_API int lv_receiver_save_screenshot(LvReceiverHandle* handle, const char* ppm_path);
 LV_API int lv_receiver_get_stream_stats(LvReceiverHandle* handle, LV_StreamStats* out);
 LV_API int lv_receiver_request_keyframe(LvReceiverHandle* handle);
+
+/* Symmetric Return 3-State Tally directly from the bound media receive socket back to sender. */
+LV_API int lv_receiver_set_tally_state(LvReceiverHandle* handle, uint8_t tally_state,
+                                       uint32_t lease_epoch, uint8_t flags);
 
 /* ---- Tally (Standby / Preview / Program ON AIR) & Full-Duplex Intercom (Director <-> Camera) ---- */
 typedef struct LvTallyIntercomHandle LvTallyIntercomHandle;
@@ -442,6 +456,10 @@ typedef struct LV_MultiCamSessionInfo {
 } LV_MultiCamSessionInfo;
 
 LV_API int lv_multicam_set_preview(LvMultiCamHandle* mc, int slot);
+LV_API int lv_multicam_set_stream_tally(LvMultiCamHandle* mc, uint16_t stream_id,
+                                        uint8_t tally_state, uint32_t lease_epoch);
+LV_API int lv_multicam_set_slot_tally(LvMultiCamHandle* mc, uint32_t slot,
+                                      uint8_t tally_state, uint32_t lease_epoch);
 LV_API int lv_multicam_sync_tally_telemetry(LvMultiCamHandle* mc, LvTallyIntercomHandle* studio);
 LV_API int lv_multicam_get_slot_ext(LvMultiCamHandle* mc, uint32_t slot, LV_MultiCamSlotExt* out);
 LV_API int lv_multicam_get_session_info(LvMultiCamHandle* mc, const char* disk_path, LV_MultiCamSessionInfo* out);
@@ -475,6 +493,7 @@ typedef void (*LV_UllcOnReconfigCallback)(const LV_UllcReconfigCmd* cmd, void* u
 typedef void (*LV_UllcOnStopCallback)(const LV_UllcStopCmd* cmd, void* user_data);
 typedef void (*LV_UllcOnCameraCtrlCallback)(const LV_UllcCameraCtrlCmd* cmd, void* user_data);
 typedef void (*LV_UllcOnCameraColorCtrlCallback)(const LV_UllcCameraColorCtrlCmd* cmd, void* user_data);
+typedef void (*LV_UllcOnTallyUpdateCallback)(const LV_UllcTallyUpdateCmd* cmd, void* user_data);
 
 /* Deterministic 16-bit canonical stream_id = fnv1a_16_nonzero(camera_uuid) in [1..65535]. */
 LV_API uint16_t lv_ullc_stream_id_from_uuid(const char* camera_uuid);
@@ -497,6 +516,9 @@ LV_API void     lv_ullc_cam_server_set_camera_ctrl_callback(LvUllcCamServerHandl
 LV_API void     lv_ullc_cam_server_set_color_ctrl_callback(LvUllcCamServerHandle*           srv,
                                                            LV_UllcOnCameraColorCtrlCallback on_color_ctrl,
                                                            void*                            user_data);
+LV_API void     lv_ullc_cam_server_set_tally_callback(LvUllcCamServerHandle*       srv,
+                                                      LV_UllcOnTallyUpdateCallback on_tally,
+                                                      void*                        user_data);
 LV_API void     lv_ullc_cam_server_update_state(LvUllcCamServerHandle*   srv,
                                                 uint8_t                  tally_state,
                                                 const LV_UllcEpochInfo*  latest_epoch);
@@ -553,6 +575,23 @@ LV_API int  lv_ullc_pc_client_query_phys_color_direct(const char*               
                                                       uint16_t                   lvsp_port,
                                                       LV_UllcPhysColorTelemetry* out_state,
                                                       int                        timeout_ms);
+
+/* LVSP 0x5E: Direct stateless 3-state Tally update over TCP (:5029..5037). */
+LV_API int  lv_ullc_pc_client_send_tally_update(LvUllcPcClientHandle*       cli,
+                                                const LV_UllcTallyUpdateCmd* cmd);
+LV_API int  lv_ullc_pc_client_send_tally_update_direct(const char*                  camera_ip,
+                                                       uint16_t                     lvsp_port,
+                                                       const LV_UllcTallyUpdateCmd* cmd,
+                                                       int                          timeout_ms);
+
+/* LVSP 0x5F: Pull sanitized lv_diag_export_report JSON snapshot from a LAN/loopback peer.
+ * Caller must free *out_json using lv_free_string(). Returns LV_OK (0) or negative LV_ErrorCode. */
+LV_API int  lv_diag_pull_peer_snapshot(const char* host, uint16_t port, char** out_json);
+
+/* Optional embedded LAN/loopback LVSP diagnostics responder (serves 0x5F on preferred_port). */
+LV_API int      lv_diag_responder_start(uint16_t preferred_port);
+LV_API void     lv_diag_responder_stop(void);
+LV_API uint16_t lv_diag_responder_port(void);
 
 /* Discovers Standby/Active LanVid Cameras via _lanvid._tcp mDNS/DNS-SD + UDP camera probe. */
 LV_API int  lv_camera_discover(int timeout_ms, LV_DiscoveredCamera* out_cams, int max_cams);

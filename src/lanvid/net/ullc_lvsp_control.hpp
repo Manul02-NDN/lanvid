@@ -32,6 +32,7 @@ public:
                        void* user_data);
     void set_camera_ctrl_callback(LV_UllcOnCameraCtrlCallback on_cam_ctrl, void* user_data);
     void set_color_ctrl_callback(LV_UllcOnCameraColorCtrlCallback on_color_ctrl, void* user_data);
+    void set_tally_update_callback(LV_UllcOnTallyUpdateCallback on_tally, void* user_data);
 
     void update_state(uint8_t tally_state, const LV_UllcEpochInfo* latest_epoch);
     int update_phys_color_state(const LV_UllcPhysColorTelemetry& state, bool broadcast_now);
@@ -64,9 +65,12 @@ private:
     void*                            cam_ctrl_cb_user_   = nullptr;
     LV_UllcOnCameraColorCtrlCallback on_color_ctrl_      = nullptr;
     void*                            color_ctrl_cb_user_ = nullptr;
+    LV_UllcOnTallyUpdateCallback     on_tally_           = nullptr;
+    void*                            tally_cb_user_      = nullptr;
 
     std::mutex                state_mu_;
-    uint8_t                   tally_state_    = 0u;
+    uint8_t                   tally_state_       = 0u;
+    uint32_t                  tally_lease_epoch_ = 0u;
     LV_UllcEpochInfo          latest_epoch_{};
     bool                      has_epoch_      = false;
     LV_UllcPhysColorTelemetry latest_phys_color_{};
@@ -96,6 +100,7 @@ public:
     int send_reconfig(const LV_UllcReconfigCmd& cmd);
     int send_camera_ctrl(const LV_UllcCameraCtrlCmd& cmd);
     int send_color_ctrl(const LV_UllcCameraColorCtrlCmd& cmd);
+    int send_tally_update(const LV_UllcTallyUpdateCmd& cmd);
     int poll_epoch_info(LV_UllcEpochInfo& out_info);
     int poll_phys_color_state(LV_UllcPhysColorTelemetry& out_state);
     bool is_connected() const noexcept;
@@ -117,6 +122,14 @@ public:
     static int query_phys_color_direct(const char* camera_ip,
                                        uint16_t lvsp_port,
                                        LV_UllcPhysColorTelemetry* out_state,
+                                       int timeout_ms);
+    static int send_tally_update_direct(const char* camera_ip,
+                                        uint16_t lvsp_port,
+                                        const LV_UllcTallyUpdateCmd& cmd,
+                                        int timeout_ms);
+    static int diag_pull_peer_snapshot(const char* host,
+                                       uint16_t port,
+                                       std::string& out_json,
                                        int timeout_ms);
 
 private:

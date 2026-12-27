@@ -185,8 +185,11 @@ struct TallyStatePayload {
     uint8_t flags = 0;            // TallyFlags
     uint8_t battery_pct = 100;    // 0..100% (camera telemetry)
     int8_t temp_c = 30;           // Celsius (camera telemetry)
-    uint32_t revision = 0;        // monotonic revision
-    uint32_t reserved = 0;
+    uint32_t revision = 0;        // monotonic revision / lease_epoch (v2)
+    uint32_t reserved = 0;        // v2 wire-packed: bytes 12..13=stream_id, 14=slot_idx, 15=v2_ver(2)
+    uint16_t stream_id = 0;       // v2: LVSP stream_id (1..127 / canonical)
+    uint8_t slot_idx = 0;         // v2: MultiCam / Sender slot index (0..15)
+    uint8_t v2_ver = 0;           // 0 = legacy v1, 2 = Symmetric Return v2
     char camera_label[24] = {};   // e.g. "CAM 1 - Wide"
 };
 

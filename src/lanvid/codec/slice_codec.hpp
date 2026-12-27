@@ -13,8 +13,10 @@ namespace lv {
 // Per-thread working memory; reuse it across slices to avoid allocations in the hot path.
 struct SliceScratch {
     std::vector<uint8_t> y, cb, cr;
-    QuantTables qt;  // decoder-side cache, rebuilt when quality changes
+    std::vector<uint8_t> tmp_cb, tmp_cr;
+    QuantTables qt;  // decoder-side cache, rebuilt when quality or shadow flag changes
     bool qt_valid = false;
+    bool qt_shadow = false;
 
     void ensure(size_t y_bytes, size_t c_bytes) {
         if (y.size() < y_bytes) y.resize(y_bytes);
@@ -23,6 +25,16 @@ struct SliceScratch {
             cr.resize(c_bytes);
         }
     }
+};
+
+// Optional causal previous-clean frame view for 0-frame-latency SIMD low-light temporal prefiltering.
+struct TemporalRefSliceView {
+    uint8_t* prev_y = nullptr;
+    uint8_t* prev_cb = nullptr;
+    uint8_t* prev_cr = nullptr;
+    int y_stride = 0;
+    int c_stride = 0;
+    bool valid = false;  // false on frame 0 (initializes prev_* from current slice)
 };
 
 // Direct YUV_420_888 input view (supports planar I420 with uv_pixel_stride=1 and Android Camera2/CameraX
@@ -41,12 +53,13 @@ struct Yuv420View {
 // `out` must hold max_slice_bytes(g). Returns bytes written (header + bitstream).
 size_t encode_slice(const uint8_t* rgba, size_t stride, const CodecParams& p, const Geometry& g,
                     const QuantTables& qt, int slice_id, SliceScratch& s, uint8_t* out, size_t cap,
-                    PixelOrder order = PixelOrder::kRGBA);
+                    PixelOrder order = PixelOrder::kRGBA,
+                    const TemporalRefSliceView* tref = nullptr);
 
 // Encodes slice `slice_id` directly from YUV_420_888 planes (forces 4:2:0 encoding with zero RGB roundtrip).
 size_t encode_slice_yuv420(const Yuv420View& yuv, const CodecParams& p, const Geometry& g,
                            const QuantTables& qt, int slice_id, SliceScratch& s, uint8_t* out,
-                           size_t cap);
+                           size_t cap, const TemporalRefSliceView* tref = nullptr);
 
 enum class DecodeStatus { kOk, kBadHeader, kSizeMismatch, kTruncated, kCorrupt };
 const char* to_string(DecodeStatus s);

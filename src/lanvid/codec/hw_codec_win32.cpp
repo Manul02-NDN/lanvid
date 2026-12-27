@@ -280,7 +280,7 @@ public:
     static constexpr int kPoolSize = 4;
 
     bool init(ID3D11Device* dev, ID3D11DeviceContext* ctx, int width, int height,
-              PixelOrder order) {
+              PixelOrder order, uint32_t fps_num = 60) {
         reset();
         if (!dev || !ctx || width < 64 || height < 64) return false;
 
@@ -292,15 +292,16 @@ public:
         width_ = width;
         height_ = height;
         order_ = order;
+        const UINT safe_fps = fps_num >= 1u && fps_num <= 240u ? UINT(fps_num) : 60u;
         const DXGI_FORMAT rgb_fmt =
             (order == PixelOrder::kBGRA) ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
 
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc{};
         cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        cdesc.InputFrameRate = {60, 1};
+        cdesc.InputFrameRate = {safe_fps, 1};
         cdesc.InputWidth = UINT(width_);
         cdesc.InputHeight = UINT(height_);
-        cdesc.OutputFrameRate = {60, 1};
+        cdesc.OutputFrameRate = {safe_fps, 1};
         cdesc.OutputWidth = UINT(width_);
         cdesc.OutputHeight = UINT(height_);
         cdesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
@@ -324,19 +325,19 @@ public:
             vctx1->VideoProcessorSetStreamColorSpace1(vp_.Get(), 0,
                                                       DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
             vctx1->VideoProcessorSetOutputColorSpace1(vp_.Get(),
-                                                      DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601);
+                                                      DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
         } else {
             D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
             in_cs.Usage = 0;
             in_cs.RGB_Range = 0;  // Full range [0..255]
-            in_cs.YCbCr_Matrix = 0;  // BT.601
+            in_cs.YCbCr_Matrix = 1;  // BT.709
             in_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
             vctx_->VideoProcessorSetStreamColorSpace(vp_.Get(), 0, &in_cs);
 
             D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
             out_cs.Usage = 0;
             out_cs.RGB_Range = 0;
-            out_cs.YCbCr_Matrix = 0;  // BT.601
+            out_cs.YCbCr_Matrix = 1;  // BT.709
             out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
             vctx_->VideoProcessorSetOutputColorSpace(vp_.Get(), &out_cs);
         }
@@ -687,21 +688,21 @@ private:
         ComPtr<ID3D11VideoContext1> vctx1;
         if (SUCCEEDED(vctx_.As(&vctx1)) && vctx1) {
             vctx1->VideoProcessorSetStreamColorSpace1(vp_.Get(), 0,
-                                                      DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601);
+                                                      DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
             vctx1->VideoProcessorSetOutputColorSpace1(vp_.Get(),
                                                       DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         } else {
             D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
             in_cs.Usage = 0;
             in_cs.RGB_Range = 0;
-            in_cs.YCbCr_Matrix = 0;  // BT.601
+            in_cs.YCbCr_Matrix = 1;  // BT.709
             in_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
             vctx_->VideoProcessorSetStreamColorSpace(vp_.Get(), 0, &in_cs);
 
             D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
             out_cs.Usage = 0;
             out_cs.RGB_Range = 0;  // Full [0..255]
-            out_cs.YCbCr_Matrix = 0;
+            out_cs.YCbCr_Matrix = 1;  // BT.709
             out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
             vctx_->VideoProcessorSetOutputColorSpace(vp_.Get(), &out_cs);
         }
@@ -811,7 +812,7 @@ public:
         // Fast Path: GPU D3D11 Video Processor (BGRA/RGBA -> NV12) + MFCreateDXGISurfaceBuffer!
         if (use_d3d_surfaces_ && d3d_dev_ && d3d_ctx_) {
             if (!rgb_to_nv12_.ready()) {
-                rgb_to_nv12_.init(d3d_dev_.Get(), d3d_ctx_.Get(), width_, height_, img.order);
+                rgb_to_nv12_.init(d3d_dev_.Get(), d3d_ctx_.Get(), width_, height_, img.order, fps_num_);
             }
             if (ID3D11Texture2D* nv12_tex = rgb_to_nv12_.convert(img)) {
                 ComPtr<IMFSample> sample;
@@ -945,6 +946,9 @@ private:
         out_type->SetGUID(MF_MT_SUBTYPE, codec_subtype(codec_));
         out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_kbps_ * 1000u);
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        out_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        out_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        out_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
         MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, UINT32(width_), UINT32(height_));
         MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, fps_num_, 1);
         MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
@@ -968,7 +972,9 @@ private:
         in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
         in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         in_type->SetUINT32(MF_MT_DEFAULT_STRIDE, UINT32(width_));
-        in_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601);
+        in_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        in_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        in_type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
         in_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
         MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, UINT32(width_), UINT32(height_));
         MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, fps_num_, 1);
@@ -1020,7 +1026,7 @@ private:
         use_d3d_surfaces_ = false;
         if (d3d_bound && d3d_dev_ && d3d_ctx_) {
             if (rgb_to_nv12_.init(d3d_dev_.Get(), d3d_ctx_.Get(), width_, height_,
-                                  PixelOrder::kBGRA)) {
+                                  PixelOrder::kBGRA, fps_num_)) {
                 use_d3d_surfaces_ = true;
             }
         }

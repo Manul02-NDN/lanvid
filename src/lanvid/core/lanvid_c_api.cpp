@@ -101,6 +101,8 @@ void lv_copy_str(char (&dst)[N], const std::string& s) {
 }
 
 std::atomic<int> g_init_refs{0};
+std::mutex g_diag_resp_mu;
+std::unique_ptr<lv::UllcCamServer> g_diag_resp_srv;
 
 }  // namespace
 
@@ -116,6 +118,10 @@ struct LvSenderHandle {
 
     lv::CodecParams codec_params{};
     std::atomic<int> override_quality{0};
+    std::atomic<uint8_t> image_profile{LV_IMAGE_PROFILE_LOW_LIGHT_CLEAN};
+    std::atomic<uint8_t> color_range{LV_COLOR_RANGE_FULL};
+    std::atomic<uint32_t> sensor_iso{0};
+    std::atomic<double> capture_actual_fps{0.0};
     std::atomic<bool> adaptive_enabled{false};
     std::atomic<uint32_t> ext_frame_id{0};
     std::atomic<uint32_t> ext_audio_seq{0};
@@ -699,6 +705,10 @@ int lv_sender_push_packed_frame(LvSenderHandle* handle, const uint8_t* data, int
     cp.width = width;
     cp.height = height;
     cp.quality = handle->resolve_quality();
+    cp.is_narrow_range = (handle->color_range.load(std::memory_order_relaxed) == LV_COLOR_RANGE_LIMITED);
+    cp.low_light_prefilter =
+        (handle->image_profile.load(std::memory_order_relaxed) == LV_IMAGE_PROFILE_LOW_LIGHT_CLEAN) &&
+        (handle->sensor_iso.load(std::memory_order_relaxed) >= 400u);
 
     const uint32_t fid = handle->ext_frame_id.load(std::memory_order_relaxed);
     const uint32_t ts = timestamp_us ? timestamp_us : lv::now_us32();
@@ -767,6 +777,10 @@ int lv_sender_push_yuv_planes_ex(LvSenderHandle* handle, const LV_YuvPlanes* pla
     cp.height = out_h;
     cp.chroma = lv::ChromaFormat::k420;
     cp.quality = handle->resolve_quality();
+    cp.is_narrow_range = (handle->color_range.load(std::memory_order_relaxed) == LV_COLOR_RANGE_LIMITED);
+    cp.low_light_prefilter =
+        (handle->image_profile.load(std::memory_order_relaxed) == LV_IMAGE_PROFILE_LOW_LIGHT_CLEAN) &&
+        (handle->sensor_iso.load(std::memory_order_relaxed) >= 400u);
 
     const uint32_t fid = handle->ext_frame_id.load(std::memory_order_relaxed);
     const uint32_t ts = timestamp_us ? timestamp_us : lv::now_us32();
@@ -1006,6 +1020,36 @@ int lv_sender_get_stream_stats(LvSenderHandle* handle, LV_StreamStats* out) {
     out->target_bitrate_kbps = st.active_bitrate_kbps;
     std::snprintf(out->codec_backend, sizeof(out->codec_backend), "%s",
                   handle->sender->encoder_backend_name().c_str());
+    return LV_OK;
+}
+
+int lv_sender_get_tally_state(LvSenderHandle* handle, uint8_t* out_tally_state,
+                              uint64_t* out_age_ms) {
+    if (!handle) return LV_ERR_INVALID_ARG;
+    LV_LIVE_LOCK(handle);
+    if (!handle->sender) {
+        if (out_tally_state) *out_tally_state = 0u;
+        if (out_age_ms) *out_age_ms = 0u;
+        return 0;
+    }
+    uint8_t st = 0u;
+    uint64_t age = 0u;
+    const bool valid = handle->sender->get_tally_state(st, age);
+    if (out_tally_state) *out_tally_state = st;
+    if (out_age_ms) *out_age_ms = age;
+    return valid ? 1 : 0;
+}
+
+int lv_sender_set_capture_telemetry(LvSenderHandle* handle, uint8_t image_profile,
+                                    uint8_t color_range, uint32_t sensor_iso,
+                                    double actual_fps) {
+    if (!handle) return LV_ERR_INVALID_ARG;
+    handle->image_profile.store(image_profile <= 2u ? image_profile : 0u, std::memory_order_relaxed);
+    handle->color_range.store(color_range <= 1u ? color_range : 0u, std::memory_order_relaxed);
+    handle->sensor_iso.store(sensor_iso, std::memory_order_relaxed);
+    if (actual_fps >= 1.0 && actual_fps <= 240.0) {
+        handle->capture_actual_fps.store(actual_fps, std::memory_order_relaxed);
+    }
     return LV_OK;
 }
 
@@ -1847,6 +1891,18 @@ int lv_multicam_set_preview(LvMultiCamHandle* mc, int slot) {
     return LV_OK;
 }
 
+int lv_multicam_set_stream_tally(LvMultiCamHandle* mc, uint16_t stream_id,
+                                 uint8_t tally_state, uint32_t lease_epoch) {
+    if (!mc || stream_id == 0u) return LV_ERR_INVALID_ARG;
+    return mc->mgr.set_stream_tally(stream_id, tally_state, lease_epoch) ? LV_OK : LV_ERR_NOT_RUNNING;
+}
+
+int lv_multicam_set_slot_tally(LvMultiCamHandle* mc, uint32_t slot,
+                               uint8_t tally_state, uint32_t lease_epoch) {
+    if (!mc) return LV_ERR_INVALID_ARG;
+    return mc->mgr.set_slot_tally(slot, tally_state, lease_epoch) ? LV_OK : LV_ERR_INVALID_ARG;
+}
+
 int lv_multicam_sync_tally_telemetry(LvMultiCamHandle* mc, LvTallyIntercomHandle* studio) {
     if (!mc || !studio || !studio->eng) return LV_ERR_INVALID_ARG;
     mc->mgr.update_camera_telemetry(studio->eng->studio_cameras());
@@ -1938,6 +1994,15 @@ int lv_receiver_request_keyframe(LvReceiverHandle* handle) {
     LV_LIVE_LOCK(handle);
     if (!handle->receiver) return LV_ERR_NOT_RUNNING;
     handle->receiver->request_keyframe();
+    return LV_OK;
+}
+
+int lv_receiver_set_tally_state(LvReceiverHandle* handle, uint8_t tally_state,
+                                uint32_t lease_epoch, uint8_t flags) {
+    if (!handle) return LV_ERR_INVALID_ARG;
+    LV_LIVE_LOCK(handle);
+    if (!handle->receiver) return LV_ERR_NOT_RUNNING;
+    handle->receiver->set_tally_state(tally_state, lease_epoch, flags);
     return LV_OK;
 }
 
@@ -2097,6 +2162,12 @@ void lv_ullc_cam_server_set_color_ctrl_callback(LvUllcCamServerHandle*          
     if (srv) srv->srv.set_color_ctrl_callback(on_color_ctrl, user_data);
 }
 
+void lv_ullc_cam_server_set_tally_callback(LvUllcCamServerHandle*       srv,
+                                           LV_UllcOnTallyUpdateCallback on_tally,
+                                           void*                        user_data) {
+    if (srv) srv->srv.set_tally_update_callback(on_tally, user_data);
+}
+
 void lv_ullc_cam_server_update_state(LvUllcCamServerHandle*  srv,
                                      uint8_t                 tally_state,
                                      const LV_UllcEpochInfo* latest_epoch) {
@@ -2207,6 +2278,56 @@ int lv_ullc_pc_client_query_phys_color_direct(const char*                camera_
                                               int                        timeout_ms) {
     if (!out_state) return LV_ERR_INVALID_ARG;
     return lv::UllcPcClient::query_phys_color_direct(camera_ip, lvsp_port, out_state, timeout_ms);
+}
+
+int lv_ullc_pc_client_send_tally_update(LvUllcPcClientHandle*        cli,
+                                        const LV_UllcTallyUpdateCmd* cmd) {
+    if (!cli || !cmd) return LV_ERR_INVALID_ARG;
+    return cli->cli.send_tally_update(*cmd);
+}
+
+int lv_ullc_pc_client_send_tally_update_direct(const char*                  camera_ip,
+                                               uint16_t                     lvsp_port,
+                                               const LV_UllcTallyUpdateCmd* cmd,
+                                               int                          timeout_ms) {
+    if (!cmd) return LV_ERR_INVALID_ARG;
+    return lv::UllcPcClient::send_tally_update_direct(camera_ip, lvsp_port, *cmd, timeout_ms);
+}
+
+int lv_diag_pull_peer_snapshot(const char* host, uint16_t port, char** out_json) {
+    if (!host || !*host || !out_json) return LV_ERR_INVALID_ARG;
+    *out_json = nullptr;
+    std::string json;
+    const int rc = lv::UllcPcClient::diag_pull_peer_snapshot(host, port, json, 1500);
+    if (rc != LV_OK) return rc;
+    char* copy = static_cast<char*>(std::malloc(json.size() + 1u));
+    if (!copy) return LV_ERR_INTERNAL;
+    std::memcpy(copy, json.data(), json.size());
+    copy[json.size()] = '\0';
+    *out_json = copy;
+    return LV_OK;
+}
+
+int lv_diag_responder_start(uint16_t preferred_port) {
+    std::lock_guard<std::mutex> lk(g_diag_resp_mu);
+    if (g_diag_resp_srv && g_diag_resp_srv->is_running()) return LV_OK;
+    g_diag_resp_srv = std::make_unique<lv::UllcCamServer>(
+        "lanvid-diag-responder", "LanVid Diagnostics", "diag", preferred_port);
+    if (!g_diag_resp_srv->is_running()) {
+        g_diag_resp_srv.reset();
+        return LV_ERR_SOCKET;
+    }
+    return LV_OK;
+}
+
+void lv_diag_responder_stop(void) {
+    std::lock_guard<std::mutex> lk(g_diag_resp_mu);
+    g_diag_resp_srv.reset();
+}
+
+uint16_t lv_diag_responder_port(void) {
+    std::lock_guard<std::mutex> lk(g_diag_resp_mu);
+    return (g_diag_resp_srv && g_diag_resp_srv->is_running()) ? g_diag_resp_srv->bound_port() : 0u;
 }
 
 int lv_camera_discover(int timeout_ms, LV_DiscoveredCamera* out_cams, int max_cams) {

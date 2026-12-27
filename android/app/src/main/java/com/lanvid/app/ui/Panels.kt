@@ -48,6 +48,17 @@ enum class VideoCodecOption(val id: Int, val title: String, val shortLabel: Stri
     DCT(0, "LanVid DCT", "DCT")
 }
 
+enum class ImageProfileOption(val id: Int, val labelUa: String, val labelEn: String) {
+    LOW_LIGHT_CLEAN(0, "Чиста картинка / Слабке світло (Auto 3DNR)", "Low-Light Clean (Auto 3DNR)"),
+    STUDIO_SHARP(1, "Студія / Макс. різкість", "Studio / Max Sharpness"),
+    HARDWARE_HEVC(2, "Апаратний HEVC", "Hardware HEVC");
+
+    fun displayLabel(): String {
+        val lang = java.util.Locale.getDefault().language
+        return if (lang.equals("uk", ignoreCase = true) || lang.equals("ua", ignoreCase = true)) labelUa else labelEn
+    }
+}
+
 enum class UllcBitrateProfile(val title: String, val shortLabel: String, val onAirMbps: Int, val autoTally: Boolean) {
     AUTO_TALLY("Авто Tally (40 / 12 Мбіт/с)", "Авто", 40, true),
     MBPS_6("6 Мбіт/с (Економ Wi-Fi)", "6M", 6, false),
@@ -96,6 +107,7 @@ data class HudUiState(
     val resolution: ResolutionPreset = ResolutionPreset.FHD_1080,
     val audioSource: AudioSourceOption = AudioSourceOption.MIC,
     val codec: VideoCodecOption = VideoCodecOption.ULLC,
+    val imageProfile: ImageProfileOption = ImageProfileOption.LOW_LIGHT_CLEAN,
     val ullcProfile: UllcBitrateProfile = UllcBitrateProfile.MBPS_40,
     val bitrateMbps: Double = 40.0,
     val quality: Int = 80,
@@ -526,6 +538,39 @@ fun ToolPanel(
                             AudioSourceOption.MIC
                         } else ui.audioSource
                         onUpdate(ui.copy(codec = chosen, resolution = nextRes, source = nextSrc, audioSource = nextAud))
+                    }
+                    SectionHeader(
+                        if (java.util.Locale.getDefault().language.equals("uk", ignoreCase = true)) {
+                            "Профіль зображення / ISP 3DNR"
+                        } else {
+                            "Image Profile / ISP 3DNR"
+                        }
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ImageProfileOption.entries.forEach { prof ->
+                            val sel = ui.imageProfile == prof
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .background(if (sel) Studio.accentSoft else Studio.surface2, RoundedCornerShape(11.dp))
+                                    .border(0.75.dp, if (sel) Studio.accent else Studio.border, RoundedCornerShape(11.dp))
+                                    .clickableNoRipple {
+                                        val nextCodec = if (prof == ImageProfileOption.HARDWARE_HEVC) {
+                                            VideoCodecOption.H265
+                                        } else ui.codec
+                                        onUpdate(ui.copy(imageProfile = prof, codec = nextCodec))
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    prof.displayLabel(),
+                                    style = Bm.sans(11.5.sp),
+                                    color = if (sel) Studio.text1 else Studio.text2
+                                )
+                            }
+                        }
                     }
                     if (ui.codec == VideoCodecOption.ULLC) {
                         SectionHeader("Роздільність та частота кадрів ULLC")

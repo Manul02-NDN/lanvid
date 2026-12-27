@@ -31,6 +31,25 @@ enum ProTallyState: Int, CaseIterable, Codable {
     }
 }
 
+enum ImageProfileMode: Int, CaseIterable, Identifiable, Codable {
+    case lowLightClean = 0
+    case studioSharp = 1
+    case hardwareHevc = 2
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .lowLightClean:
+            return tr("Чиста картинка / Слабке світло (Auto 3DNR)", "Low-Light Clean (Auto 3DNR)")
+        case .studioSharp:
+            return tr("Студія / Макс. різкість", "Studio / Max Sharpness")
+        case .hardwareHevc:
+            return tr("Апаратний HEVC", "Hardware HEVC")
+        }
+    }
+}
+
 enum CineLens: String, CaseIterable, Identifiable, Codable {
     case ultraWide = "0.5x"
     case wide = "1x"

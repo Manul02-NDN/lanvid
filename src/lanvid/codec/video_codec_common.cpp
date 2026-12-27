@@ -165,7 +165,7 @@ std::string json_esc(const std::string& in) {
 
 }  // namespace
 
-// ---------------------------------------------------------------- Color Conversions (BT.601 Studio)
+// ---------------------------------------------------------------- Color Conversions (BT.709 Studio)
 
 #if LV_HAVE_AVX2_TU
 void nv12_to_packed_rgb_avx2(const uint8_t* src_y, int y_stride, const uint8_t* src_uv,
@@ -213,17 +213,17 @@ void packed_rgb_to_nv12(const Image& src, uint8_t* dst_y, int y_stride, uint8_t*
             const int r10 = p10[r_idx], g10 = p10[g_idx], b10 = p10[b_idx];
             const int r11 = p11[r_idx], g11 = p11[g_idx], b11 = p11[b_idx];
 
-            y0[x]     = uint8_t(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
-            y0[x + 1] = uint8_t(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
-            y1[x]     = uint8_t(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
-            y1[x + 1] = uint8_t(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+            y0[x]     = uint8_t(((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16);
+            y0[x + 1] = uint8_t(((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16);
+            y1[x]     = uint8_t(((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16);
+            y1[x + 1] = uint8_t(((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16);
 
             const int r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
             const int g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
             const int b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
 
-            uv[x]     = uint8_t(((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128);
-            uv[x + 1] = uint8_t(((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128);
+            uv[x]     = uint8_t(((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128);
+            uv[x + 1] = uint8_t(((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128);
         }
     }
 }
@@ -423,9 +423,9 @@ void nv12_to_packed_rgb(const uint8_t* src_y, int y_stride, const uint8_t* src_u
         for (int x = 0; x < w2; x += 2) {
             const int d = int(uvp[x]) - 128;
             const int e = int(uvp[x + 1]) - 128;
-            const int r_add = 409 * e + 128;
-            const int g_add = -100 * d - 208 * e + 128;
-            const int b_add = 516 * d + 128;
+            const int r_add = 459 * e + 128;
+            const int g_add = -55 * d - 136 * e + 128;
+            const int b_add = 541 * d + 128;
 
             const int c0 = 298 * (int(yp[x]) - 16);
             dp[x * 4 + r_idx] = clamp_u8((c0 + r_add) >> 8);

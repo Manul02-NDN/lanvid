@@ -454,6 +454,26 @@ if(_ENABLE_LANVID)
                COMMAND test_multistream_9slots_same_ip_and_threads
                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lanvid/test_arch02cd_dct_tally_diag.cpp")
+      add_executable(test_arch02cd_dct_tally_diag
+        tests/lanvid/test_arch02cd_dct_tally_diag.cpp
+      )
+      target_include_directories(test_arch02cd_dct_tally_diag PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/lanvid
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+      )
+      target_compile_definitions(test_arch02cd_dct_tally_diag PRIVATE
+        NET_COMMON_NS=lv_sys
+        NET_COMMON_IMPORT_NS=lv
+      )
+      target_link_libraries(test_arch02cd_dct_tally_diag PRIVATE lanvid_core)
+      lanvid_set_flags(test_arch02cd_dct_tally_diag)
+      add_test(NAME test_arch02cd_dct_tally_diag
+               COMMAND test_arch02cd_dct_tally_diag
+               WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    endif()
   endif()
 
   # Isolated ULLC Lab target (raw 1080p60 capture + paced HW replay harness, disabled by default)
@@ -508,6 +528,21 @@ if(_ENABLE_LANVID)
       lanvid_set_flags(ullc_lab_tests)
       add_test(NAME ullc_lab_tests COMMAND ullc_lab_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     endif()
+  endif()
+
+  # Sovereign Diagnostics Flight Recorder CLI Inspector (`lvdiag_inspect`)
+  if(NOT ANDROID AND NOT IOS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/lvdiag_inspect.cpp")
+    add_executable(lvdiag_inspect tools/lvdiag_inspect.cpp)
+    target_include_directories(lvdiag_inspect PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    if(MSVC)
+      target_compile_options(lvdiag_inspect PRIVATE /W4 /WX)
+    else()
+      target_compile_options(lvdiag_inspect PRIVATE -Wall -Wextra -Werror)
+    endif()
+    install(TARGETS lvdiag_inspect
+      COMPONENT lanvid
+      RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
   endif()
 
   # LanVid CMake Install & pkg-config (COMPONENT lanvid)

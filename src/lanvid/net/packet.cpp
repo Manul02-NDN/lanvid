@@ -198,7 +198,14 @@ void write_tally_state(uint8_t* out, const TallyStatePayload& t) {
     out[6] = t.battery_pct;
     out[7] = uint8_t(t.temp_c);
     store_le32(out + 8, t.revision);
-    store_le32(out + 12, t.reserved);
+    if (t.v2_ver >= 2u || t.stream_id != 0u || t.slot_idx != 0u) {
+        const uint8_t ver = t.v2_ver >= 2u ? t.v2_ver : 2u;
+        store_le16(out + 12, t.stream_id);
+        out[14] = t.slot_idx;
+        out[15] = ver;
+    } else {
+        store_le32(out + 12, t.reserved);
+    }
     std::memcpy(out + 16, t.camera_label, 24);
     out[39] = '\0';
 }
@@ -213,6 +220,9 @@ bool parse_tally_state(const uint8_t* in, size_t len, TallyStatePayload& t) {
     t.temp_c = int8_t(in[7]);
     t.revision = load_le32(in + 8);
     t.reserved = load_le32(in + 12);
+    t.stream_id = load_le16(in + 12);
+    t.slot_idx = in[14];
+    t.v2_ver = in[15];
     std::memcpy(t.camera_label, in + 16, 24);
     t.camera_label[23] = '\0';
     return true;

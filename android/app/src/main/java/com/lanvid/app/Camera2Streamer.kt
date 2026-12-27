@@ -87,6 +87,19 @@ class Camera2Streamer(private val context: Context) {
     // Lock-free volatile mirrors so UI thread checks NEVER block on synchronized(cameraLock)
     @Volatile private var sessionOpenVolatile: Boolean = false
     @Volatile private var sessionIsHighSpeedVolatile: Boolean = false
+    @Volatile private var imageProfile: Int = 0 // 0=LowLightClean(Auto 3DNR), 1=StudioSharp, 2=HardwareHevc
+    @Volatile private var highSpeedLowLightFallback: Boolean = false
+    @Volatile private var highIsoStartMs: Long = 0L
+    @Volatile private var lastObservedIso: Int = 100
+    @Volatile private var lastTelemetryPushMs: Long = 0L
+    @Volatile private var lastDynamicEdgeOff: Boolean = false
+    @Volatile private var lastReqWidth: Int = 1920
+    @Volatile private var lastReqHeight: Int = 1080
+    @Volatile private var lastReqFront: Boolean = false
+    @Volatile private var lastReqFps: Int = 60
+    @Volatile private var lastReqRot: Int = Surface.ROTATION_0
+    @Volatile private var lastReqOnPreview: ((Int, Int, Int, Int, Int) -> Unit)? = null
+    @Volatile private var lastReqOnError: ((String) -> Unit)? = null
     @Volatile private var sessionOpenedUltraVolatile: Boolean = false
     @Volatile private var activeSensorZoomLowerVolatile: Float = 1.0f
     @Volatile private var activeSensorHasReg60Volatile: Boolean = true
@@ -430,6 +443,94 @@ class Camera2Streamer(private val context: Context) {
         }
     }
 
+    fun setImageProfile(profile: Int) {
+        val clamped = profile.coerceIn(0, 2)
+        val changed = (imageProfile != clamped)
+        imageProfile = clamped
+        if (clamped != 0) {
+            highSpeedLowLightFallback = false
+            highIsoStartMs = 0L
+        }
+        LanVidNative.nativeSetCaptureTelemetry(
+            imageProfile,
+            0, // Camera2 YUV_420_888 Full Range (0..255)
+            lastObservedIso,
+            lastReqFps.toDouble()
+        )
+        if (changed && sessionOpenVolatile && !isClosing.get()) {
+            // Re-apply edge/NR modes or seamlessly exit HighSpeed if dark + profile 0
+            if (clamped == 0 && sessionIsHighSpeedVolatile && lastObservedIso >= 500) {
+                highSpeedLowLightFallback = true
+                reopenCurrentSessionForLowLight()
+            } else {
+                cameraHandler?.post {
+                    synchronized(cameraLock) {
+                        val s = session ?: return@post
+                        val req = activeReqBuilder ?: return@post
+                        val chars = activeChars ?: return@post
+                        if (s !is CameraConstrainedHighSpeedCaptureSession) {
+                            applyIspNoiseAndEdgeModes(req, chars, lastObservedIso)
+                            try {
+                                s.setRepeatingRequest(req.build(), labCaptureCallback, cameraHandler)
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyIspNoiseAndEdgeModes(b: CaptureRequest.Builder, chars: CameraCharacteristics, iso: Int) {
+        val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
+        val preferMinimalNr = nrModeOverride.equals("minimal", ignoreCase = true)
+        when {
+            preferMinimalNr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) ->
+                b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
+            nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) ->
+                b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+            nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
+                b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) ->
+                b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
+            nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) ->
+                b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+        }
+        // Moderate sharpening (EDGE_MODE_FAST) — or OFF when ISO >= 800 in LowLightClean (profile 0).
+        // NEVER EDGE_MODE_HIGH_QUALITY (which amplifies dark shot grain!).
+        val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
+        val wantEdgeOff = (imageProfile == 0 && iso >= 800)
+        lastDynamicEdgeOff = wantEdgeOff
+        when {
+            wantEdgeOff && edgeModes.contains(CaptureRequest.EDGE_MODE_OFF) ->
+                b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+            edgeModes.contains(CaptureRequest.EDGE_MODE_FAST) ->
+                b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+            edgeModes.contains(CaptureRequest.EDGE_MODE_OFF) ->
+                b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+        }
+    }
+
+    private fun reopenCurrentSessionForLowLight() {
+        val errCb = lastReqOnError ?: {}
+        mainHandler.post {
+            if (!isClosing.get() && sessionOpenVolatile) {
+                start(
+                    width = lastReqWidth,
+                    height = lastReqHeight,
+                    frontFacing = lastReqFront,
+                    targetFps = lastReqFps,
+                    displayRotation = lastReqRot,
+                    previewSurface = lastPreviewSurface,
+                    streamEnabled = streamFramesEnabled,
+                    onPreviewConfigured = lastReqOnPreview,
+                    onError = errCb
+                )
+            }
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun start(
         width: Int,
@@ -442,6 +543,14 @@ class Camera2Streamer(private val context: Context) {
         onPreviewConfigured: ((bufW: Int, bufH: Int, orientedW: Int, orientedH: Int, rotDeg: Int) -> Unit)? = null,
         onError: (String) -> Unit
     ) {
+        lastReqWidth = width
+        lastReqHeight = height
+        lastReqFront = frontFacing
+        lastReqFps = targetFps
+        lastReqRot = displayRotation
+        lastReqOnPreview = onPreviewConfigured
+        lastReqOnError = onError
+        highIsoStartMs = 0L
         val gen = sessionGen.incrementAndGet()
         isClosing.set(false)
         lastStartMonoMs = SystemClock.elapsedRealtime()
@@ -573,6 +682,7 @@ class Camera2Streamer(private val context: Context) {
             // For 50 / 60 fps (`targetFps > 30`) on S21 (`!hasRegular60`), open ConstrainedHighSpeed 120 -> 60/50
             // when using >= 1.0x primary lens; fall back cleanly to regular 30 fps PRIVATE session for 0.5x Ultra-Wide.
             val chosenHsRange: Range<Int>? = if (useUllcPipeline &&
+                !highSpeedLowLightFallback &&
                 targetFps > 30 && !hasRegular60 && hsRanges.isNotEmpty() && currentZoomRatio >= 0.85f
             ) {
                 hsRanges.firstOrNull { it.lower == 120 && it.upper == 120 }
@@ -862,12 +972,9 @@ class Camera2Streamer(private val context: Context) {
                             return
                         }
 
-                        val templateType = if (useUllcPipeline && !useHs) {
-                            // Gate M5.1: TEMPLATE_PREVIEW bypasses Samsung OneUI TEMPLATE_RECORD 4-frame VDIS + MCTF lookahead (133.3 ms)!
-                            CameraDevice.TEMPLATE_PREVIEW
-                        } else {
-                            CameraDevice.TEMPLATE_RECORD
-                        }
+                        // ARCH-02CD: Always use TEMPLATE_RECORD for production streaming (30fps & 60fps)
+                        // so hardware ISP temporal 3DNR (NOISE_REDUCTION_MODE_HIGH_QUALITY) is active.
+                        val templateType = CameraDevice.TEMPLATE_RECORD
                         val aeRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
                         val clampedReqFps = targetFps.coerceIn(15, 60)
                         val hasExactFixedFpsRange = aeRanges.any { it.lower == clampedReqFps && it.upper == clampedReqFps }
@@ -889,39 +996,9 @@ class Camera2Streamer(private val context: Context) {
                                     b.set(CaptureRequest.STATISTICS_OIS_DATA_MODE, CameraMetadata.STATISTICS_OIS_DATA_MODE_ON)
                                 }
                             }
-                            // 2) Force-disable multi-frame temporal denoisers (MCTF), HQ edge, and HQ chromatic aberration buffers
-                            val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
-                            // Gate M9.8: Enable NOISE_REDUCTION_MODE_FAST by default on both Pixel and Samsung
-                            // to suppress raw ISO 1600+ chroma flashes in dark shadows (still single-frame spatial, 60 fps).
-                            // `adb shell am start ... --es ullc_nr fast|minimal` still overrides for A/B measurements.
-                            val preferMinimalNr = when {
-                                nrModeOverride.equals("fast", ignoreCase = true) -> false
-                                nrModeOverride.equals("minimal", ignoreCase = true) -> true
-                                else -> false
-                            }
-                            when {
-                                preferMinimalNr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-                                    nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) ->
-                                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
-                                nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
-                                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
-                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
-                                    nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) ->
-                                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)
-                                nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) ->
-                                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
-                            }
-                            // Unlock full optical ISP sharpness (HQ demosaic edge + HQ chromatic aberration + HQ tonemap)
-                            // while keeping electronic VDIS OFF (0 ms frame lookahead) and single-frame spatial NR (paired with Vulkan k0b!).
-                            val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
-                            when {
-                                edgeModes.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY) ->
-                                    b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
-                                edgeModes.contains(CaptureRequest.EDGE_MODE_FAST) ->
-                                    b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
-                                edgeModes.contains(CaptureRequest.EDGE_MODE_OFF) ->
-                                    b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-                            }
+                            // 2) Hardware ISP temporal 3DNR (NOISE_REDUCTION_MODE_HIGH_QUALITY, fallback FAST)
+                            // and moderate sharpening (EDGE_MODE_FAST, or OFF when ISO >= 800 in LowLightClean).
+                            applyIspNoiseAndEdgeModes(b, chars, lastObservedIso)
                             val abModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0)
                             when {
                                 abModes.contains(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY) ->
@@ -1781,6 +1858,55 @@ class Camera2Streamer(private val context: Context) {
                 (result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100)
             } else 100
             val effIso = sensorIso * (postBoost.toFloat() / 100f)
+            val isoInt = sensorIso.toInt().coerceAtLeast(0)
+            lastObservedIso = isoInt
+            val nowMs = SystemClock.elapsedRealtime()
+            if (nowMs - lastTelemetryPushMs >= 250L) {
+                lastTelemetryPushMs = nowMs
+                val frameDurNs = result.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L
+                val actualFps = if (frameDurNs > 1_000_000L) (1_000_000_000.0 / frameDurNs.toDouble()).coerceIn(1.0, 240.0)
+                                else lastReqFps.toDouble()
+                LanVidNative.nativeSetCaptureTelemetry(
+                    imageProfile,
+                    0, // Camera2 YUV_420_888 Full Range (0..255)
+                    isoInt,
+                    actualFps
+                )
+            }
+            // Monitor ConstrainedHighSpeed (120->60): if ISO >= 700 continuously for > 1.5 s
+            // (or LowLightClean profile 0 in dark ISO >= 500), seamlessly switch to TEMPLATE_RECORD with full ISP 3DNR!
+            if (sessionIsHighSpeedVolatile && !highSpeedLowLightFallback && !isClosing.get()) {
+                val darkThresh = if (imageProfile == 0) 500 else 700
+                if (isoInt >= darkThresh) {
+                    if (highIsoStartMs == 0L) {
+                        highIsoStartMs = nowMs
+                    } else if (nowMs - highIsoStartMs >= 1500L) {
+                        highSpeedLowLightFallback = true
+                        highIsoStartMs = 0L
+                        reopenCurrentSessionForLowLight()
+                    }
+                } else {
+                    highIsoStartMs = 0L
+                }
+            } else if (!sessionIsHighSpeedVolatile && imageProfile == 0) {
+                // Dynamically toggle EDGE_MODE_OFF when ISO >= 800 in LowLightCleanAuto3DNR (hysteresis 650..800)
+                val wantEdgeOff = if (lastDynamicEdgeOff) (isoInt >= 650) else (isoInt >= 800)
+                if (wantEdgeOff != lastDynamicEdgeOff) {
+                    cameraHandler?.post {
+                        synchronized(cameraLock) {
+                            val s = session ?: return@post
+                            val req = activeReqBuilder ?: return@post
+                            val chars = activeChars ?: return@post
+                            if (s !is CameraConstrainedHighSpeedCaptureSession) {
+                                applyIspNoiseAndEdgeModes(req, chars, isoInt)
+                                try {
+                                    s.setRepeatingRequest(req.build(), labCaptureCallback, cameraHandler)
+                                } catch (_: Exception) {}
+                            }
+                        }
+                    }
+                }
+            }
             val focus = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
             val focalMm = result.get(CaptureResult.LENS_FOCAL_LENGTH) ?: 0f
             val intr = result.get(CaptureResult.LENS_INTRINSIC_CALIBRATION)

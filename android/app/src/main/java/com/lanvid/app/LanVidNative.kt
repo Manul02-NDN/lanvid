@@ -301,6 +301,13 @@ object LanVidNative {
     @JvmStatic external fun nativeSetSenderBitrateKbps(bitrateKbps: Int)
     @JvmStatic external fun nativeSetSenderCodec(codec: Int)
     @JvmStatic external fun nativeSetSenderFps(fps: Int)
+    @JvmStatic external fun nativeSetCaptureTelemetry(
+        imageProfile: Int,
+        colorRange: Int,
+        sensorIso: Int,
+        actualFps: Double
+    )
+    @JvmStatic external fun nativeGetSenderTallyState(): Int
     @JvmStatic external fun nativeSetSenderFecGroup(fecGroup: Int)
     @JvmStatic external fun nativeSetSenderAdaptive(enabled: Boolean)
     @JvmStatic external fun nativeSendVideoConfigSync(

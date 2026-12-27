@@ -747,6 +747,29 @@ JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeSetSenderFps(JNIEn
     }
 }
 
+JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeSetCaptureTelemetry(
+    JNIEnv*, jclass, jint image_profile, jint color_range, jint sensor_iso, jdouble actual_fps) {
+    std::shared_lock<std::shared_mutex> lk(g_sender_mu);
+    if (g_sender) {
+        lv_sender_set_capture_telemetry(g_sender,
+                                        uint8_t(std::clamp(int(image_profile), 0, 2)),
+                                        uint8_t(std::clamp(int(color_range), 0, 1)),
+                                        uint32_t(std::max(0, int(sensor_iso))),
+                                        double(actual_fps));
+    }
+}
+
+JNIEXPORT jint JNICALL Java_com_lanvid_app_LanVidNative_nativeGetSenderTallyState(JNIEnv*, jclass) {
+    std::shared_lock<std::shared_mutex> lk(g_sender_mu);
+    if (!g_sender || !g_sender_running.load(std::memory_order_acquire)) return -1;
+    uint8_t state = 0u;
+    uint64_t age_ms = 0u;
+    if (lv_sender_get_tally_state(g_sender, &state, &age_ms) == 1 && age_ms < 3000ull) {
+        return jint(state);
+    }
+    return -1;
+}
+
 JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeSetSenderFecGroup(JNIEnv*, jclass, jint fec_group) {
     std::shared_lock<std::shared_mutex> lk(g_sender_mu);
     if (g_sender && g_sender_running.load(std::memory_order_acquire)) {

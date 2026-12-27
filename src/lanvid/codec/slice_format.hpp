@@ -15,6 +15,15 @@ struct CodecParams {
     ColorMatrix matrix = ColorMatrix::kBT601Full;
     int quality = 75;       // 1..100
     int slice_height = 16;  // luma rows, multiple of MCU height
+    bool is_narrow_range = false;      // true = 16..235 narrow/limited YUV -> 0..255 full range
+    bool low_light_prefilter = false;  // true = causal SIMD 3DNR + shadow quant + decode deblock
+};
+
+enum SliceEntropyFlags : uint8_t {
+    kSliceEntropyModeMask   = 0x0Fu,  // low nibble: 0 = static Annex K tables
+    kSliceFlagNarrowRange   = 0x10u,  // unexpanded narrow 16..235 YCbCr (decoder expands to 0..255)
+    kSliceFlagShadowProtect = 0x20u,  // shadow-protecting perceptual quant table (finer DC/low-AC)
+    kSliceFlagDeblock       = 0x40u,  // gentle 8x8 boundary deblocking + shadow micro-speckle filter
 };
 
 struct Geometry {

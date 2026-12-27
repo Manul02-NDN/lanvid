@@ -148,6 +148,11 @@ public:
 
     SenderStats stats() const;
 
+    // Symmetric Return 3-State Tally received on the media TX UDP socket.
+    // Returns true if at least one kTallyState packet has been received.
+    bool get_tally_state(uint8_t& out_tally_state, uint64_t& out_age_ms,
+                         uint32_t* out_epoch = nullptr, uint8_t* out_flags = nullptr);
+
 private:
     void service_control_locked();
     int send_with_failover(const uint8_t* dgram, size_t len, QosTrafficClass qos);
@@ -214,6 +219,15 @@ private:
     std::atomic<uint64_t> pongs_sent_{0};
     std::atomic<uint64_t> feedbacks_received_{0};
     std::atomic<uint64_t> pli_received_{0};
+
+    // Symmetric Return 3-State Tally state received on media TX socket
+    mutable std::mutex rx_tally_mu_;
+    bool rx_tally_valid_ = false;
+    uint8_t rx_tally_state_ = 0;
+    uint8_t rx_tally_flags_ = 0;
+    uint32_t rx_tally_epoch_ = 0;
+    uint64_t rx_tally_rx_us_ = 0;
+    std::atomic<uint64_t> tallies_received_{0};
 };
 
 using VideoSender = UdpSender;

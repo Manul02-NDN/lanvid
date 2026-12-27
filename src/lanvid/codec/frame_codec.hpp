@@ -58,11 +58,25 @@ private:
     };
 
     void ensure_workers(uint32_t slots);
-    const QuantTables& quant_for(int quality);
+    const QuantTables& quant_for(int quality, bool shadow_protect = false);
+    void ensure_temporal_ref(const CodecParams& params, const Geometry& g);
+    TemporalRefSliceView temporal_ref_for_slice(int slice_id, const Geometry& g);
 
     std::vector<WorkerBuf> workers_;
     QuantTables qt_;
     int qt_quality_ = -1;
+    bool qt_shadow_ = false;
+
+    // Causal 0-frame-latency temporal prefilter reference planes
+    std::vector<uint8_t> prev_y_;
+    std::vector<uint8_t> prev_cb_;
+    std::vector<uint8_t> prev_cr_;
+    int prev_w_ = 0;
+    int prev_h_ = 0;
+    int prev_ys_ = 0;
+    int prev_cs_ = 0;
+    ChromaFormat prev_chroma_ = ChromaFormat::k420;
+    bool prev_valid_ = false;
 };
 
 // Convenience stateless wrappers (allocate scratch per call; fine for tests/tools).

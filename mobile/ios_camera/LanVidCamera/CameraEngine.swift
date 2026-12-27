@@ -757,6 +757,26 @@ final class CameraEngine: NSObject, ObservableObject {
             }
         }
     }
+    @Published var imageProfile: ImageProfileMode = .lowLightClean {
+        didSet {
+            guard oldValue != imageProfile else { return }
+            imageProfileRaw = UInt8(imageProfile.rawValue)
+            if imageProfile == .hardwareHevc && codec != .hevc {
+                codec = .hevc
+            }
+            if let cam = primaryDevice {
+                let wantLowLightShutter = (imageProfile == .lowLightClean)
+                let curFps = fps.rawValue
+                sessionQueue.async {
+                    Self.applyFormatAndFrameRate(to: cam, format: nil, targetFps: curFps, hwZoom: nil,
+                                                 allowLowLight30Shutter: wantLowLightShutter)
+                }
+            }
+        }
+    }
+    private nonisolated(unsafe) var imageProfileRaw: UInt8 = 0
+    private nonisolated(unsafe) var lastCaptureTelemetryNs: UInt64 = 0
+
     @Published var codec: CineCodec = .hevc {
         didSet {
             guard oldValue != codec else { return }
@@ -4269,7 +4289,8 @@ final class CameraEngine: NSObject, ObservableObject {
         to dev: AVCaptureDevice,
         format: AVCaptureDevice.Format?,
         targetFps: Int,
-        hwZoom: CGFloat? = nil
+        hwZoom: CGFloat? = nil,
+        allowLowLight30Shutter: Bool = true
     ) {
         do {
             try dev.lockForConfiguration()
@@ -4294,7 +4315,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 dev.isVideoHDREnabled = false
             }
             if dev.isLowLightBoostSupported {
-                dev.automaticallyEnablesLowLightBoostWhenAvailable = false
+                dev.automaticallyEnablesLowLightBoostWhenAvailable = allowLowLight30Shutter
             }
             if dev.isGeometricDistortionCorrectionSupported && dev.isGeometricDistortionCorrectionEnabled {
                 dev.isGeometricDistortionCorrectionEnabled = false
@@ -4310,9 +4331,11 @@ final class CameraEngine: NSObject, ObservableObject {
             if dev.activeFormat.videoSupportedFrameRateRanges.contains(where: {
                 $0.minFrameRate <= desired + 0.01 && desired <= $0.maxFrameRate + 0.01
             }) {
-                let dur = CMTime(value: 1, timescale: CMTimeScale(targetFps))
-                dev.activeVideoMinFrameDuration = dur
-                dev.activeVideoMaxFrameDuration = dur
+                let minDur = CMTime(value: 1, timescale: CMTimeScale(targetFps))
+                let maxFpsForShutter = (allowLowLight30Shutter && targetFps > 30) ? 30 : targetFps
+                let maxDur = CMTime(value: 1, timescale: CMTimeScale(maxFpsForShutter))
+                dev.activeVideoMinFrameDuration = minDur
+                dev.activeVideoMaxFrameDuration = maxDur
             }
             if let hwZoom {
                 let clamped = max(dev.minAvailableVideoZoomFactor, min(dev.activeFormat.videoMaxZoomFactor, hwZoom))
@@ -5350,6 +5373,33 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         senderLock.lock()
         defer { senderLock.unlock() }
         guard let s = senderHandle else { return }
+
+        // Forward live color range (420v Limited vs 420f Full), ISO, exposure-derived actual FPS, and image profile (~4 Hz)
+        if cbHostNs >= lastCaptureTelemetryNs + 250_000_000 {
+            lastCaptureTelemetryNs = cbHostNs
+            let pixFmt = CVPixelBufferGetPixelFormatType(pb)
+            let isLimited: UInt8 = (pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+                ? UInt8(LV_COLOR_RANGE_LIMITED)
+                : UInt8(LV_COLOR_RANGE_FULL)
+            let isoU32: UInt32 = primaryDevice.map { UInt32(max(0, Int($0.iso.rounded()))) } ?? 0
+            let expSec: Double = primaryDevice.map { CMTimeGetSeconds($0.exposureDuration) } ?? 0.0
+            let actualFps: Double = (expSec.isFinite && expSec > 0.004)
+                ? min(Double(fps.rawValue), max(15.0, 1.0 / expSec))
+                : Double(fps.rawValue)
+            _ = lv_sender_set_capture_telemetry(s, imageProfileRaw, isLimited, isoU32, actualFps)
+
+            // Symmetric Return 3-State Tally polled from media TX socket (zero :5022 dependency)
+            var symTally: UInt8 = 0
+            var symAgeMs: UInt64 = 0
+            if lv_sender_get_tally_state(s, &symTally, &symAgeMs) == 1 && symAgeMs < 3000 {
+                let mapped = ProTallyState(rawValue: Int(symTally)) ?? .standby
+                Task { @MainActor [weak self] in
+                    if let self, self.tallyState != mapped {
+                        self.tallyState = mapped
+                    }
+                }
+            }
+        }
 
         let nativeRc = lv_sender_push_cvpixelbuffer(s, Unmanaged.passUnretained(pb).toOpaque(), w, h, tsUs)
         if nativeRc == LV_ERR_UNSUPPORTED.rawValue {
