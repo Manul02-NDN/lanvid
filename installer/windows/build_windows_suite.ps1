@@ -31,7 +31,7 @@ $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not $Version) {
-  $Version = "5.4.0"
+  $Version = "5.4.1"
 }
 if (-not $OutDir)       { $OutDir = Join-Path $Root "dist\suite" }
 if (-not $MonitorDir)   { $MonitorDir = Join-Path (Split-Path -Parent $Root) "LanVid-Monitor" }
