@@ -451,9 +451,7 @@ public:
         started_ = true;
         color_format_ = 21;  // assume semi-planar NV12 until output format reports otherwise
         backend_name_ = std::string("Android MediaCodec ") +
-                        (codec_ == VideoCodecId::kH265
-                             ? (hevc_main10_active_ ? "HEVC Main10" : "HEVC")
-                             : "H264") +
+                        (codec_ == VideoCodecId::kH265 ? "HEVC" : "H264") +
                         " (HW)";
         return true;
     }
