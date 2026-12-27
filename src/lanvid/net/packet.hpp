@@ -75,6 +75,7 @@ struct PacketHeader {
     uint32_t timestamp_us = 0;  // shared steady_clock/QPC microsecond timestamp for A/V sync
     uint16_t slice_id = 0;
     uint16_t total_slices = 0;
+    uint16_t stream_id = 0;     // 0 = legacy LVSP v1; 1..127 wire-packed in wire_ts bit15 + bits14..8
     uint16_t frag_index = 0;
     uint16_t frag_count = 0;
     uint16_t payload_size = 0;

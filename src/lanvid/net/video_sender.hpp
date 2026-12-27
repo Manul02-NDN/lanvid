@@ -38,6 +38,7 @@ struct SenderConfig {
     uint32_t bitrate_kbps = 8000;            // Target bitrate for H.264 / H.265
     uint32_t keyframe_interval_frames = 120; // IDR interval for H.264 / H.265
     double fps = 60.0;
+    uint16_t stream_id = 0;                  // 0 = legacy LVSP v1; 1..127 = multi-stream demux ID
     AdaptiveQualityConfig adaptive{};
 };
 
@@ -129,6 +130,10 @@ public:
     void set_bitrate_kbps(uint32_t bitrate_kbps);
     void set_codec(VideoCodecId codec);
     void set_fps(double fps);
+    void set_stream_id(uint16_t stream_id) {
+        stream_id_.store(stream_id <= 127u ? stream_id : 0u, std::memory_order_relaxed);
+    }
+    uint16_t stream_id() const { return stream_id_.load(std::memory_order_relaxed); }
     void force_keyframe() { force_idr_.store(true, std::memory_order_release); }
 
     int active_quality() const {
@@ -189,6 +194,7 @@ private:
     AdaptiveQualityController aq_;
     mutable std::mutex aq_mu_;
     std::atomic<uint16_t> seq_{0};
+    std::atomic<uint16_t> stream_id_{0};
     std::atomic<uint16_t> fec_group_size_{0};
     std::atomic<double> sim_loss_pct_{0.0};
 

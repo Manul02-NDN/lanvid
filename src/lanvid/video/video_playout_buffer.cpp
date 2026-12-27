@@ -106,6 +106,17 @@ void VideoPlayoutBuffer::set_idr_request_callback(std::function<void()> cb) {
     on_idr_req_ = std::move(cb);
 }
 
+void VideoPlayoutBuffer::set_external_sync_offset_us(int64_t offset_us, bool valid) {
+    std::lock_guard<std::mutex> lk(mu_);
+    ext_sync_offset_us_ = offset_us;
+    has_ext_sync_offset_ = valid;
+}
+
+void VideoPlayoutBuffer::set_group_horizon_us(uint64_t horizon_us) {
+    std::lock_guard<std::mutex> lk(mu_);
+    group_horizon_us_ = std::min<uint64_t>(horizon_us, 250'000ull);
+}
+
 void VideoPlayoutBuffer::reset() {
     std::lock_guard<std::mutex> lk(mu_);
     queue_.clear();
@@ -275,18 +286,28 @@ void VideoPlayoutBuffer::push_frame_shared(std::shared_ptr<const Image> img_ptr,
                 } else {
                     const uint64_t dt_us = arrival_us > last_arrival_us_ ? (arrival_us - last_arrival_us_) : 0;
                     // Gentle upward slew toward rolling minimum baseline (up to 4 ms/s when rolling_min shifted up,
-                    // <= 500 ppm otherwise) so real Wi-Fi RTT baseline shifts recover in seconds while bursts don't pull it.
+                    // <= 1500 ppm otherwise so 59.94 vs 60.00 fps (1001 ppm) & quartz drift track cleanly).
                     if (rolling_min > clock_offset_us_) {
                         const int64_t shift = rolling_min - clock_offset_us_;
                         const int64_t max_slew = std::max<int64_t>(1, int64_t(dt_us / 250));  // 4 ms/s
                         clock_offset_us_ += std::min(shift, max_slew);
                     } else {
-                        const int64_t max_drift = std::max<int64_t>(1, int64_t(dt_us / 2000));  // 500 ppm
+                        const int64_t max_drift = std::max<int64_t>(1, int64_t((dt_us * 3) / 2000));  // 1500 ppm
                         clock_offset_us_ += std::min<int64_t>(excess, max_drift);
                     }
 
                     // Inter-arrival jitter EMA
                     jitter_us_ = jitter_us_ * 0.875 + double(excess) * 0.125;
+                }
+                // Gently blend Min-RTT/2 sync_offset_us when available (bounded <= 1500 ppm slew).
+                if (has_ext_sync_offset_) {
+                    const int64_t minrtt_target = -ext_sync_offset_us_;
+                    const int64_t delta = minrtt_target - clock_offset_us_;
+                    if (std::abs(delta) < 250'000) {
+                        const uint64_t dt_us = arrival_us > last_arrival_us_ ? (arrival_us - last_arrival_us_) : 16'667;
+                        const int64_t cap = std::max<int64_t>(1, int64_t((dt_us * 3) / 2000));  // 1500 ppm
+                        clock_offset_us_ += std::clamp(delta, -cap, cap);
+                    }
                 }
             }
             last_arrival_us_ = arrival_us;
@@ -307,7 +328,10 @@ void VideoPlayoutBuffer::push_frame_shared(std::shared_ptr<const Image> img_ptr,
                 last_decay_us_ = arrival_us;
             }
 
-            const int64_t delay_us = int64_t(std::llround(effective_delay_ms_ * 1000.0));
+            const int64_t base_delay_us = int64_t(std::llround(effective_delay_ms_ * 1000.0));
+            const int64_t delay_us = (group_horizon_us_ > 0ull)
+                                         ? std::max<int64_t>(base_delay_us, int64_t(group_horizon_us_))
+                                         : base_delay_us;
             int64_t scheduled_base = int64_t(media_ts) + clock_offset_us_;
             int64_t due_signed = scheduled_base + delay_us;
 

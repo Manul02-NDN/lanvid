@@ -193,6 +193,7 @@ void UdpReceiver::handle_pong(const uint8_t* payload, size_t len, uint32_t t4_us
         sync_.offset_us = offset;
         sync_offset_pub_.store(offset, std::memory_order_relaxed);
         sync_synced_pub_.store(true, std::memory_order_release);
+        audio_buf_.set_sync_offset_us(offset);
     } else {
         sync_.min_rtt_us += 5;
     }

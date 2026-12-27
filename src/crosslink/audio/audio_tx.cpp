@@ -4,10 +4,6 @@
 #include <cmath>
 #include <cstring>
 
-#ifdef CL_HAVE_OPUS
-#include <opus.h>
-#endif
-
 #include "common/clock.hpp"
 
 namespace cl {
@@ -109,18 +105,6 @@ void decimate_box(const float* in, uint32_t n, uint32_t factor, std::vector<floa
         float sum = 0.0f;
         for (uint32_t j = s0; j < s1; ++j) sum += in[j];
         dec[k] = sum / float(std::max<uint32_t>(1u, s1 - s0));
-    }
-}
-
-int opus_bitrate_bps_for_profile(AudioCodecProfile prof) {
-    switch (prof) {
-        case AudioCodecProfile::kBitrate256: return 256000;
-        case AudioCodecProfile::kOpusAdpcm:
-        case AudioCodecProfile::kBitrate192: return 192000;
-        case AudioCodecProfile::kBitrate128: return 128000;
-        case AudioCodecProfile::kBitrate96:  return 96000;
-        case AudioCodecProfile::kBitrate64:  return 64000;
-        default: return 0;
     }
 }
 
@@ -227,50 +211,6 @@ struct AudioTxEngine::Stream {
     std::vector<uint64_t> member_ts;           // ts of the first member of each column
     std::vector<uint32_t> member_seq;
     uint16_t channel = 0;
-
-#ifdef CL_HAVE_OPUS
-    OpusEncoder* opus_enc = nullptr;
-    int opus_bitrate_bps = 0;
-    bool opus_cbr = false;
-
-    ~Stream() {
-        if (opus_enc) {
-            opus_encoder_destroy(opus_enc);
-            opus_enc = nullptr;
-        }
-    }
-
-    bool ensure_opus_encoder(uint32_t sample_rate, int target_bps, bool use_cbr) {
-        if (sample_rate != 48000) return false;
-        if (!opus_enc) {
-            int err = OPUS_OK;
-            opus_enc = opus_encoder_create(48000, 1, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err);
-            if (!opus_enc || err != OPUS_OK) {
-                opus_enc = nullptr;
-                return false;
-            }
-            opus_encoder_ctl(opus_enc, OPUS_SET_COMPLEXITY(5));
-            opus_encoder_ctl(opus_enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
-            opus_encoder_ctl(opus_enc, OPUS_SET_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
-            opus_encoder_ctl(opus_enc, OPUS_SET_LSB_DEPTH(24));
-            opus_encoder_ctl(opus_enc, OPUS_SET_INBAND_FEC(1));         // honoured when the mode allows (LBRR)
-            opus_encoder_ctl(opus_enc, OPUS_SET_PACKET_LOSS_PERC(5));  // expected Wi-Fi loss: tunes CELT stability
-            opus_encoder_ctl(opus_enc, OPUS_SET_VBR(use_cbr ? 0 : 1));
-            opus_encoder_ctl(opus_enc, OPUS_SET_VBR_CONSTRAINT(1));  // constrained VBR when VBR enabled
-            opus_cbr = use_cbr;
-            opus_bitrate_bps = 0;
-        }
-        if (opus_cbr != use_cbr) {
-            opus_encoder_ctl(opus_enc, OPUS_SET_VBR(use_cbr ? 0 : 1));
-            opus_cbr = use_cbr;
-        }
-        if (opus_bitrate_bps != target_bps) {
-            opus_encoder_ctl(opus_enc, OPUS_SET_BITRATE(target_bps));
-            opus_bitrate_bps = target_bps;
-        }
-        return true;
-    }
-#endif
 };
 
 AudioTxEngine::AudioTxEngine(uint32_t sample_rate, size_t mtu, SendFn send)
@@ -452,31 +392,9 @@ void AudioTxEngine::emit_data(Stream& s, uint16_t ch, const uint8_t* samples, ui
     if (fmt == AudioFormat2::kFloat32) {
         const AudioCodecProfile cp = codec_profile();
         if (cp != AudioCodecProfile::kPcm32F) {
-            bool opus_encoded = false;
-#ifdef CL_HAVE_OPUS
-            const int target_bps = opus_bitrate_bps_for_profile(cp);
-            const bool want_cbr = prof.fec_k > 1 && !wifi_redundancy_.load(std::memory_order_relaxed) &&
-                                  !has_secondary_send_.load(std::memory_order_relaxed);
-            if (target_bps > 0 && rate_ == 48000 &&
-                (n == 120 || n == 240 || n == 480 || n == 960) &&
-                s.ensure_opus_encoder(rate_, target_bps, want_cbr)) {
-                encoded.resize(512);
-                const int nb = opus_encode_float(s.opus_enc, reinterpret_cast<const float*>(samples),
-                                                 int(n), encoded.data(), int(encoded.size()));
-                if (nb > 0) {
-                    encoded.resize(size_t(nb));
-                    wire_fmt = AudioFormat2::kOpus;
-                    wire_bytes = encoded.data();
-                    body = encoded.size();
-                    opus_encoded = true;
-                }
-            }
-#endif
-            if (!opus_encoded) {
-                encode_float32_wire(cp, reinterpret_cast<const float*>(samples), n, wire_fmt, encoded);
-                wire_bytes = encoded.data();
-                body = encoded.size();
-            }
+            encode_float32_wire(cp, reinterpret_cast<const float*>(samples), n, wire_fmt, encoded);
+            wire_bytes = encoded.data();
+            body = encoded.size();
         }
     }
 
@@ -569,20 +487,6 @@ void AudioTxEngine::emit_parity(Stream& s, uint16_t ch, uint32_t col, AudioForma
 
 void AudioTxEngine::flush_stream(Stream& s, uint16_t ch, uint32_t wallclock_us) {
     if (s.stage_samples == 0) return;
-#ifdef CL_HAVE_OPUS
-    if (s.fmt == AudioFormat2::kFloat32 && rate_ == 48000 &&
-        opus_bitrate_bps_for_profile(codec_profile()) > 0 &&
-        s.stage_samples != 120 && s.stage_samples != 240 &&
-        s.stage_samples != 480 && s.stage_samples != 960) {
-        // Zero-pad tail to the nearest valid Opus CELT frame size (120 / 240 / 480 / 960)
-        uint32_t pad_to = 120;
-        if (s.stage_samples > 480) pad_to = 960;
-        else if (s.stage_samples > 240) pad_to = 480;
-        else if (s.stage_samples > 120) pad_to = 240;
-        s.stage.resize(size_t(pad_to) * 4, 0);
-        s.stage_samples = pad_to;
-    }
-#endif
     emit_data(s, ch, s.stage.data(), s.stage_samples, s.fmt, s.stage_ts, wallclock_us, s.prof);
     s.stage_samples = 0;
     s.stage.clear();
@@ -617,17 +521,6 @@ int AudioTxEngine::push_channel(uint16_t channel, const void* samples, uint32_t 
 
     const size_t bps = audio2_bytes_per_sample(fmt);
     uint32_t target_chunk = s.prof.chunk_samples;
-#ifdef CL_HAVE_OPUS
-    if (fmt == AudioFormat2::kFloat32 && rate_ == 48000) {
-        const int target_bps = opus_bitrate_bps_for_profile(codec_profile());
-        if (target_bps > 0) {
-            // Opus CELT-only low-delay framing (<= 5 ms guarantees pure CELT Fullband 20 Hz-20 kHz, never SILK):
-            //   - 2.5 ms (120 samples) when latency budget <= 10 ms (ultra-low deterministic 5..10 ms mode)
-            //   - 5.0 ms (240 samples) at standard 11..2000 ms latency (fullband even at 64 kbps, half Wi-Fi pkt rate)
-            target_chunk = (lat <= 10) ? 120u : 240u;
-        }
-    }
-#endif
     if (s.stage_samples > target_chunk) flush_stream(s, channel, wallclock_us);
     const uint8_t* src = static_cast<const uint8_t*>(samples);
     uint64_t ts = media_ts;

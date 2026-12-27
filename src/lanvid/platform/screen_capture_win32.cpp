@@ -78,11 +78,15 @@ struct ScreenCapture::Impl {
     CaptureBackend requested = CaptureBackend::kAuto;
     bool using_dxgi = false;
 
-    // DXGI Desktop Duplication state
+    // DXGI Desktop Duplication state (3-slot non-blocking staging ring)
+    static constexpr int kStagingRing = 3;
     ID3D11Device* device = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
     IDXGIOutputDuplication* dupl = nullptr;
-    ID3D11Texture2D* staging = nullptr;
+    ID3D11Texture2D* staging[kStagingRing]{};
+    bool staging_in_flight[kStagingRing]{};
+    int staging_write_idx = 0;
+    int staging_read_idx = 0;
     bool has_cached_frame = false;
     Image cached_native;  // holds last DXGI frame for DXGI_ERROR_WAIT_TIMEOUT (static screen)
 
@@ -96,7 +100,12 @@ struct ScreenCapture::Impl {
     uint8_t* dib_bits = nullptr;
 
     void release_dxgi() {
-        safe_release(staging);
+        for (int i = 0; i < kStagingRing; ++i) {
+            safe_release(staging[i]);
+            staging_in_flight[i] = false;
+        }
+        staging_write_idx = 0;
+        staging_read_idx = 0;
         safe_release(dupl);
         safe_release(ctx);
         safe_release(device);
@@ -273,11 +282,16 @@ struct ScreenCapture::Impl {
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_STAGING;
         td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        hr = device->CreateTexture2D(&td, nullptr, &staging);
-        if (FAILED(hr)) {
-            release_dxgi();
-            return false;
+        for (int i = 0; i < kStagingRing; ++i) {
+            hr = device->CreateTexture2D(&td, nullptr, &staging[i]);
+            if (FAILED(hr)) {
+                release_dxgi();
+                return false;
+            }
+            staging_in_flight[i] = false;
         }
+        staging_write_idx = 0;
+        staging_read_idx = 0;
 
         using_dxgi = true;
         return true;
@@ -330,11 +344,30 @@ struct ScreenCapture::Impl {
             return false;
         }
 
-        ctx->CopyResource(staging, tex);
+        const int wslot = staging_write_idx;
+        ctx->CopyResource(staging[wslot], tex);
         tex->Release();
+        staging_in_flight[wslot] = true;
+        staging_write_idx = (wslot + 1) % kStagingRing;
 
+        // Poll oldest in-flight staging texture via D3D11_MAP_FLAG_DO_NOT_WAIT (zero GPU pipeline stall).
+        int rslot = staging_read_idx;
+        if (!staging_in_flight[rslot]) rslot = wslot;
         D3D11_MAPPED_SUBRESOURCE map{};
-        const HRESULT mhr = ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map);
+        HRESULT mhr = ctx->Map(staging[rslot], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+        if (mhr == DXGI_ERROR_WAS_STILL_DRAWING) {
+            // If we already have a cached frame and the ring isn't full, return immediately with 0 stall!
+            const bool ring_full = staging_in_flight[staging_write_idx];
+            if (has_cached_frame && !ring_full) {
+                dupl->ReleaseFrame();
+                out.order = PixelOrder::kBGRA;
+                resize_bilinear_32bpp(cached_native.data.data(), cached_native.width, cached_native.height,
+                                      ptrdiff_t(cached_native.stride), out);
+                return true;
+            }
+            // First frame or ring full drain: wait once for oldest slot.
+            mhr = ctx->Map(staging[rslot], 0, D3D11_MAP_READ, 0, &map);
+        }
         if (SUCCEEDED(mhr)) {
             if (cached_native.width != mon.width || cached_native.height != mon.height) {
                 cached_native.allocate(mon.width, mon.height, PixelOrder::kBGRA);
@@ -344,7 +377,9 @@ struct ScreenCapture::Impl {
                 std::memcpy(cached_native.row(y), src + size_t(y) * map.RowPitch, size_t(mon.width) * 4);
             }
             has_cached_frame = true;
-            ctx->Unmap(staging, 0);
+            ctx->Unmap(staging[rslot], 0);
+            staging_in_flight[rslot] = false;
+            staging_read_idx = (rslot + 1) % kStagingRing;
 
             out.order = PixelOrder::kBGRA;
             resize_bilinear_32bpp(cached_native.data.data(), mon.width, mon.height,

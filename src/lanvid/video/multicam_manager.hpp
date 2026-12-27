@@ -29,6 +29,7 @@
 #include "video/iso_recorder.hpp"
 #include "video/video_bus.hpp"
 #include "video/video_playout_buffer.hpp"
+#include "lanvid/lv_chronosync_shm.h"
 
 namespace lv {
 
@@ -60,6 +61,7 @@ struct MultiCamSlotInfo {
     std::string source_name;           // phone name (Tally hello label / sender IP)
     std::string sender_ip;
     std::string pinned_ip;             // slot reserved for this phone ("" = any)
+    uint16_t stream_id = 0;            // LVSP wire stream_id (0 = legacy, 1..127 = multi-stream)
     uint16_t listen_port = 0;
     bool bound = false;                // a phone is assigned to this slot
     bool streaming = false;            // frames within the last second
@@ -202,7 +204,7 @@ public:
 private:
     Slot* slot_ptr(uint32_t i) const;
     std::shared_ptr<UdpReceiver> slot_rx_snapshot(const Slot* s) const;
-    int slot_for_sender(uint32_t ip_be, uint16_t port, bool allow_assign);
+    int slot_for_sender(uint32_t ip_be, uint16_t port, uint16_t stream_id, bool allow_assign);
     bool ensure_receiver(uint32_t i);
     void demux_loop();
     void on_frame(uint32_t i, const struct CompletedFrame& cf);
@@ -261,6 +263,7 @@ private:
     mutable VideoBus bus_;
     mutable std::vector<uint8_t> nv12_scratch_;
     mutable std::mutex bus_mu_;
+    LvChronoSyncHandle csync_shm_{};
 };
 
 }  // namespace lv

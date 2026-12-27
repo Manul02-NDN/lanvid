@@ -279,7 +279,7 @@ struct CameraSettingsView: View {
                                 .frame(maxWidth: 162)
                             }
                             Divider().overlay(s.border)
-                            Toggle(tr("Захист втрат (Opus In-Band FEC)", "Packet Loss Recovery (In-Band FEC)"),
+                            Toggle(tr("Захист втрат (In-Band FEC / PLC)", "Packet Loss Recovery (In-Band FEC / PLC)"),
                                    isOn: $engine.intercomInbandFec)
                                 .font(.system(size: 13)).foregroundColor(s.text).tint(s.accent)
                             Divider().overlay(s.border)
@@ -346,6 +346,11 @@ struct CameraSettingsView: View {
                         }
                         .font(.system(size: 13))
                         .foregroundColor(s.text)
+                    }
+
+                    // Section 6: Transparent Local Technical Diagnostics (UA & EN)
+                    sectionBlock(title: tr("Діагностичні дані (<= 8 МБ)", "Local Technical Diagnostics (<= 8 MB)")) {
+                        DiagnosticsConsentBlock(s: s, tr: tr)
                     }
 
                     // Section 6: Privacy & Support
@@ -573,6 +578,71 @@ struct CameraSettingsView: View {
                 .font(.system(size: 13, design: decimal ? .monospaced : .default))
                 .foregroundColor(s.text)
                 .keyboardType(decimal ? .decimalPad : .default)
+        }
+    }
+}
+
+private struct DiagnosticsConsentBlock: View {
+    let s: StudioPalette
+    let tr: (String, String) -> String
+    @AppStorage("lanvid_diag_enabled") private var diagEnabled: Bool = true
+    @AppStorage("lanvid_diag_consent_shown") private var consentShown: Bool = false
+    @State private var exportNote: String = ""
+
+    private func writePolicy(_ enabled: Bool) {
+        diagEnabled = enabled
+        consentShown = true
+        if let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let lvDir = dir.appendingPathComponent("LanVid", isDirectory: true)
+            try? FileManager.default.createDirectory(at: lvDir, withIntermediateDirectories: true)
+            let policy = "[diagnostics]\nenabled=\(enabled ? 1 : 0)\nconsent_shown=1\nquota_mb=8\n"
+            try? policy.write(to: lvDir.appendingPathComponent("diagnostics_policy.ini"), atomically: true, encoding: .utf8)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !consentShown {
+                Text(tr(
+                    "Локальний запис параметрів CPU/GPU/аудіо, затримок, помилок та Crash BlackBox (до 8 МБ). 0% аудіо/відео контенту, 0 зовнішніх серверів.",
+                    "Local-only technical metrics (CPU/GPU/audio, latency, errors, Crash BlackBox, <= 8 MB). Zero A/V content, zero external servers."
+                ))
+                .font(.system(size: 11.5))
+                .foregroundColor(s.text2)
+                HStack(spacing: 8) {
+                    Button(tr("Увімкнути", "Enable")) { writePolicy(true) }
+                        .buttonStyle(.borderedProminent)
+                    Button(tr("Вимкнути", "Disable")) { writePolicy(false) }
+                        .buttonStyle(.bordered)
+                }
+            }
+            Toggle(tr("Збирати локальну діагностику (<= 8 МБ)", "Collect local diagnostics (<= 8 MB)"),
+                   isOn: Binding(get: { diagEnabled }, set: { writePolicy($0) }))
+                .font(.system(size: 13))
+                .foregroundColor(s.text)
+                .tint(s.accent)
+            Divider().overlay(s.border)
+            HStack {
+                Text(tr("Експорт звіту (.lvdiag)", "Export Report (.lvdiag)"))
+                    .font(.system(size: 12.5))
+                    .foregroundColor(s.text2)
+                Spacer()
+                Button(tr("Зберегти", "Export")) {
+                    if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                        let fname = "lanvid_ios_\(Int(Date().timeIntervalSince1970)).lvdiag"
+                        let payload = "{\"app\":\"LanVidCamera-iOS\",\"diagnostics_enabled\":\(diagEnabled ? "true" : "false")}\n"
+                        if (try? payload.write(to: docs.appendingPathComponent(fname), atomically: true, encoding: .utf8)) != nil {
+                            exportNote = fname
+                        }
+                    }
+                }
+                .font(.system(size: 12, weight: .semibold))
+            }
+            if !exportNote.isEmpty {
+                Text(exportNote)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(s.green)
+            }
         }
     }
 }

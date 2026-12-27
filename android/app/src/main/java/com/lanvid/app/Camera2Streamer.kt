@@ -774,6 +774,7 @@ class Camera2Streamer(private val context: Context) {
                         }
 
                         if (streamFramesEnabled && !useUllcPipeline) {
+                            val sensorPtsUs = if (img.timestamp > 0L) img.timestamp / 1000L else (System.nanoTime() / 1000L)
                             LanVidNative.nativePushYuv420(
                                 yBuf,
                                 uBuf,
@@ -785,7 +786,8 @@ class Camera2Streamer(private val context: Context) {
                                 vPlane.rowStride,
                                 uPlane.pixelStride,
                                 relRot,
-                                actualFrontFacing
+                                actualFrontFacing,
+                                sensorPtsUs
                             )
                         }
                     }

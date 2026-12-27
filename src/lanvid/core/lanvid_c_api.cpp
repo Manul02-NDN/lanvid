@@ -952,6 +952,14 @@ int lv_sender_set_fps(LvSenderHandle* handle, double fps) {
     return LV_OK;
 }
 
+int lv_sender_set_stream_id(LvSenderHandle* handle, uint16_t stream_id) {
+    if (!handle || stream_id > 127u) return LV_ERR_INVALID_ARG;
+    LV_LIVE_LOCK(handle);
+    if (!handle->sender) return LV_ERR_NOT_RUNNING;
+    handle->sender->set_stream_id(stream_id);
+    return LV_OK;
+}
+
 int lv_sender_get_stream_stats(LvSenderHandle* handle, LV_StreamStats* out) {
     if (!handle || !out) return LV_ERR_INVALID_ARG;
     std::memset(out, 0, sizeof(*out));

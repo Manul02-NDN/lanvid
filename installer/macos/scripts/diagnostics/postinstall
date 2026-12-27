@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# LanVid Optional Local Technical Diagnostics Policy Writer (macOS)
+set -euo pipefail
+
+CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || echo "${USER:-root}")"
+USER_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || echo "/Users/$CONSOLE_USER")"
+POLICY_DIR="$USER_HOME/Library/Application Support/LanVid"
+
+mkdir -p "$POLICY_DIR"
+cat > "$POLICY_DIR/diagnostics_policy.ini" <<'EOF'
+[diagnostics]
+enabled=1
+consent_shown=1
+quota_mb=8
+EOF
+
+if [ "$CONSOLE_USER" != "root" ]; then
+  chown -R "$CONSOLE_USER:staff" "$POLICY_DIR" 2>/dev/null || true
+fi
+exit 0

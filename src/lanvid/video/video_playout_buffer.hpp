@@ -50,6 +50,8 @@ public:
     void set_config(const VideoPlayoutConfig& cfg);
     void set_delay(uint32_t delay_ms, bool fixed_mode);
     void set_idr_request_callback(std::function<void()> cb);
+    void set_external_sync_offset_us(int64_t offset_us, bool valid);
+    void set_group_horizon_us(uint64_t horizon_us);
     void reset();
 
     // Enqueues a decoded frame stamped with sender `media_ts_us32` and local `arrival_us`.
@@ -110,6 +112,9 @@ private:
     uint32_t last_raw_ts32_ = 0;
     uint64_t unwrapped_media_us_ = 0;
     int64_t clock_offset_us_ = 0;
+    int64_t ext_sync_offset_us_ = 0;
+    bool has_ext_sync_offset_ = false;
+    uint64_t group_horizon_us_ = 0;
     uint64_t offset_win_start_us_ = 0;
     int64_t cur_win_min_offset_us_ = 0;
     int64_t prev_win_min_offset_us_ = 0;

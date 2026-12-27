@@ -76,6 +76,7 @@ Name: "desktopicon"; Description: "Create Desktop shortcuts (Створити я
 Name: "firewall";    Description: "Automatically configure QoS (DSCP 46 EF / 48 CS6) and Windows Firewall ports (50209-50221, 50300, 50305, 51220-51235, 5000-5099, 5353)"; GroupDescription: "Zero-Config Network:"; Components: sysconfig
 Name: "addpath";     Description: "Add LanVid CLI tools & lanvid-doctor to system PATH"; GroupDescription: "Zero-Config Environment:"; Components: sysconfig
 Name: "envsdk";      Description: "Set LANVID_SDK_DIR and CROSSLINK_SDK_DIR environment variables"; GroupDescription: "Developer SDK:"; Components: sdk
+Name: "diagnostics"; Description: "Збирати локальні технічні діагностичні дані (до 8 МБ, без впливу на продуктивність) / Collect local technical diagnostics (<= 8 MB, zero RT impact)"; GroupDescription: "Діагностичні дані та покращення стабільності / Diagnostics & Stability Improvement:"
 
 [InstallDelete]
 ; Clean obsolete legacy 64-ch binaries and legacy DSP server from previous Suite installs
@@ -248,6 +249,42 @@ Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanV
 const
   EnvKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
 
+var
+  DiagConsentPage: TInputOptionWizardPage;
+
+procedure InitializeWizard();
+begin
+  DiagConsentPage := CreateInputOptionPage(
+    wpSelectTasks,
+    'Діагностичні дані та покращення стабільності / Diagnostics & Stability Improvement',
+    'Прозорий локальний запис технічної діагностики (0% аудіо/відео контенту, 0 зовнішніх серверів)',
+    'LanVid та ChronoOS можуть вести локальний кільцевий буфер діагностики (до 8 МБ): параметри CPU/GPU/аудіо, статистику затримок, XRUN, помилки та Crash BlackBox.' + #13#10 +
+    'Жоден аудіо- чи відеоконтент, паролі або персональні дані НІКОЛИ не записуються і не надсилаються на зовнішні сервери. Звіт (.lvdiag) експортується лише вручну.' + #13#10#13#10 +
+    'LanVid & ChronoOS can record local technical diagnostics (up to 8 MB): CPU/GPU/audio hardware parameters, latency stats, XRUNs, errors, and Crash BlackBox. Zero audio/video content, zero passwords, zero external servers.',
+    False, False);
+  DiagConsentPage.Add('Збирати локальні технічні діагностичні дані (до 8 МБ, без впливу на продуктивність) / Collect local technical diagnostics (<= 8 MB, zero performance impact)');
+  DiagConsentPage.Values[0] := True;
+end;
+
+procedure WriteDiagnosticsPolicy();
+var
+  PolicyDir, PolicyFile, EnabledVal, Content: String;
+begin
+  PolicyDir := ExpandConstant('{localappdata}\LanVid');
+  ForceDirectories(PolicyDir);
+  PolicyFile := PolicyDir + '\diagnostics_policy.ini';
+  if (DiagConsentPage <> nil) and DiagConsentPage.Values[0] and WizardIsTaskSelected('diagnostics') then
+    EnabledVal := '1'
+  else
+    EnabledVal := '0';
+  Content :=
+    '[diagnostics]' + #13#10 +
+    'enabled=' + EnabledVal + #13#10 +
+    'consent_shown=1' + #13#10 +
+    'quota_mb=8' + #13#10;
+  SaveStringToFile(PolicyFile, Content, False);
+end;
+
 function NeedsVCRedist(): Boolean;
 var
   Installed: Cardinal;
@@ -315,6 +352,7 @@ begin
   begin
     if WizardIsTaskSelected('addpath') then
       AddToSystemPath(ExpandConstant('{app}\Bin'));
+    WriteDiagnosticsPolicy();
     LaunchRequestedApp();
   end;
 end;

@@ -50,6 +50,17 @@ public:
     // Runtime target buffering delay (5..60 ms) for stereo audio playout; thread-safe.
     void set_target_ms(double target_ms);
 
+    // Min-RTT/2 clock offset & ChronoSync group playout horizon alignment (thread-safe).
+    void set_sync_offset_us(int64_t offset_us) {
+        sync_offset_us_.store(offset_us, std::memory_order_relaxed);
+    }
+    int64_t sync_offset_us() const { return sync_offset_us_.load(std::memory_order_relaxed); }
+    void set_group_horizon_ms(double horizon_ms) {
+        if (horizon_ms > 0.0) {
+            set_target_ms(std::clamp(horizon_ms, 5.0, 250.0));
+        }
+    }
+
     uint32_t sample_rate() const { return sample_rate_; }
     size_t available_frames() const;
     // Returns true when popping `num_frames` will return real buffered audio (not prebuffer silence).
@@ -94,6 +105,7 @@ private:
     std::atomic<uint64_t> drift_drops_{0};
     std::atomic<uint64_t> drift_dups_{0};
     std::atomic<float> volume_{1.0f};
+    std::atomic<int64_t> sync_offset_us_{0};
 };
 
 }  // namespace lv

@@ -108,36 +108,8 @@ elseif(APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
   set(LV_IS_X86 TRUE)
 endif()
 
-# ---------------------------------------------------------------- libopus (CELT 2.5 ms low-latency)
-# Used by CrossLink for compressed AoIP/Monitor modes, and by LanVid strictly for Intercom VOIP.
-set(_OPUS_FROM_FETCHCONTENT OFF)
-find_package(Opus QUIET)
-if(NOT Opus_FOUND)
-  set(_OPUS_FROM_FETCHCONTENT ON)
-  set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
-  set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
-  set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
-  set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
-  set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
-  FetchContent_Declare(
-    opus
-    GIT_REPOSITORY https://github.com/xiph/opus.git
-    GIT_TAG        v1.5.2
-    GIT_SHALLOW    TRUE
-  )
-  FetchContent_MakeAvailable(opus)
-  if(TARGET opus AND NOT TARGET Opus::opus)
-    add_library(Opus::opus ALIAS opus)
-  endif()
-  if(TARGET opus)
-    # PIC required for linking into shared SDK libraries; hidden C visibility ensures
-    # neither liblanvid_core nor libcrosslink_core leaks opus_* symbols dynamically.
-    set_target_properties(opus PROPERTIES
-      POSITION_INDEPENDENT_CODE ON
-      C_VISIBILITY_PRESET hidden
-    )
-  endif()
-endif()
+# ---------------------------------------------------------------- Sovereign Audio Codecs
+# 100% MIT sovereign integer IMA-ADPCM / PCM16 / PCM24 / Float32 (zero libopus / zero FFmpeg).
 
 # ---------------------------------------------------------------- Protocol-neutral common primitives
 # Compiled independently into each protocol library under isolated namespaces
@@ -251,7 +223,6 @@ if(_ENABLE_LANVID)
     LANVID_VERSION_MINOR=${LANVID_SDK_VER_MINOR}
     LANVID_VERSION_PATCH=${LANVID_SDK_VER_PATCH}
     LANVID_VERSION_STRING="${LANVID_SDK_VERSION}"
-    LV_HAVE_OPUS=1
   )
   if(APPLE AND NOT IOS)
     list(APPEND LV_PRIVATE_DEFS LANVID_VIDEO_BUS_NAME="${LANVID_MACOS_APP_GROUP}/vbus1")
@@ -335,19 +306,7 @@ if(_ENABLE_LANVID)
       list(APPEND LV_PLATFORM_LIBS log mediandk)
     else()
       list(APPEND LV_CORE_SOURCES src/lanvid/codec/hw_codec_linux.cpp)
-      find_package(PkgConfig QUIET)
-      if(PkgConfig_FOUND)
-        pkg_check_modules(LIBAV QUIET libavcodec libavutil)
-        if(LIBAV_FOUND)
-          message(STATUS "lanvid: FFmpeg libavcodec found -> enabling Linux H.264/H.265 codec backend")
-          list(APPEND LV_PRIVATE_DEFS LV_HAVE_FFMPEG=1)
-          list(APPEND LV_PLATFORM_INCLUDES ${LIBAV_INCLUDE_DIRS})
-          list(APPEND LV_PLATFORM_LIBS ${LIBAV_LIBRARIES})
-          string(APPEND LANVID_PKGCONFIG_PRIVATE_LIBS " -lavcodec -lavutil")
-        else()
-          message(STATUS "lanvid: FFmpeg libavcodec not found -> Linux H.264/H.265 disabled (LanVid DCT active)")
-        endif()
-      endif()
+      message(STATUS "lanvid: Linux native V4L2 M2M probe + sovereign DCT active (zero FFmpeg)")
     endif()
     if(NOT LANVID_SDK_CORE_ONLY)
       list(APPEND LV_CORE_SOURCES src/lanvid/platform/platform_stubs_unix.cpp)
@@ -370,12 +329,13 @@ if(_ENABLE_LANVID)
     target_include_directories(lanvid_core_objs PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/sdk/include
       ${CMAKE_CURRENT_SOURCE_DIR}/sdk/cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
       ${CMAKE_CURRENT_SOURCE_DIR}/src/lanvid
       ${CMAKE_CURRENT_SOURCE_DIR}/src
       ${LV_PLATFORM_INCLUDES}
     )
     target_compile_definitions(lanvid_core_objs PRIVATE ${LV_PRIVATE_DEFS})
-    target_link_libraries(lanvid_core_objs PRIVATE ${LV_PLATFORM_LIBS} Opus::opus)
+    target_link_libraries(lanvid_core_objs PRIVATE ${LV_PLATFORM_LIBS})
     lanvid_set_flags(lanvid_core_objs)
     set(_LV_LIB_SOURCES $<TARGET_OBJECTS:lanvid_core_objs>)
   endif()
@@ -388,6 +348,7 @@ if(_ENABLE_LANVID)
     PUBLIC
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/sdk/include>
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/sdk/cpp>
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
       $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src/lanvid
@@ -397,7 +358,6 @@ if(_ENABLE_LANVID)
   target_compile_definitions(lanvid_core PRIVATE ${LV_PRIVATE_DEFS})
   target_link_libraries(lanvid_core PUBLIC
     ${LV_PLATFORM_LIBS}
-    $<BUILD_INTERFACE:Opus::opus>
     $<$<BOOL:${_LV_HAS_APPLE_ULLC_TX}>:$<BUILD_INTERFACE:lanvid_ullc_ios>>
   )
   lanvid_set_flags(lanvid_core)
@@ -415,9 +375,7 @@ if(_ENABLE_LANVID)
       OBJCXX_VISIBILITY_PRESET hidden
       VISIBILITY_INLINES_HIDDEN ON
     )
-    if(APPLE)
-      target_link_options(lanvid_core_shared PRIVATE "LINKER:-unexported_symbol,_opus_*")
-    elseif(UNIX)
+    if(UNIX AND NOT APPLE)
       target_link_options(lanvid_core_shared PRIVATE "LINKER:--exclude-libs,ALL")
     endif()
     if(WIN32)
@@ -427,6 +385,7 @@ if(_ENABLE_LANVID)
       PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/sdk/include>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/sdk/cpp>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
       PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/lanvid
@@ -439,7 +398,6 @@ if(_ENABLE_LANVID)
     )
     target_link_libraries(lanvid_core_shared PRIVATE
       ${LV_PLATFORM_LIBS}
-      $<BUILD_INTERFACE:Opus::opus>
       $<$<BOOL:${_LV_HAS_APPLE_ULLC_TX}>:$<BUILD_INTERFACE:lanvid_ullc_ios>>
     )
     lanvid_set_flags(lanvid_core_shared)
@@ -476,6 +434,26 @@ if(_ENABLE_LANVID)
     target_link_libraries(lanvid_tests PRIVATE lanvid_core)
     lanvid_set_flags(lanvid_tests)
     add_test(NAME lanvid_tests COMMAND lanvid_tests WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lanvid/test_multistream_9slots_same_ip_and_threads.cpp")
+      add_executable(test_multistream_9slots_same_ip_and_threads
+        tests/lanvid/test_multistream_9slots_same_ip_and_threads.cpp
+      )
+      target_include_directories(test_multistream_9slots_same_ip_and_threads PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/lanvid
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+      )
+      target_compile_definitions(test_multistream_9slots_same_ip_and_threads PRIVATE
+        NET_COMMON_NS=lv_sys
+        NET_COMMON_IMPORT_NS=lv
+      )
+      target_link_libraries(test_multistream_9slots_same_ip_and_threads PRIVATE lanvid_core)
+      lanvid_set_flags(test_multistream_9slots_same_ip_and_threads)
+      add_test(NAME test_multistream_9slots_same_ip_and_threads
+               COMMAND test_multistream_9slots_same_ip_and_threads
+               WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    endif()
   endif()
 
   # Isolated ULLC Lab target (raw 1080p60 capture + paced HW replay harness, disabled by default)
@@ -546,12 +524,6 @@ if(_ENABLE_LANVID)
       LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
       ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     )
-    if(_OPUS_FROM_FETCHCONTENT AND TARGET opus)
-      install(FILES $<TARGET_FILE:opus>
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        COMPONENT lanvid
-      )
-    endif()
 
     install(DIRECTORY sdk/include/lanvid
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
@@ -634,7 +606,6 @@ if(_ENABLE_CROSSLINK)
     CROSSLINK_VERSION_MINOR=${CROSSLINK_SDK_VER_MINOR}
     CROSSLINK_VERSION_PATCH=${CROSSLINK_SDK_VER_PATCH}
     CROSSLINK_VERSION_STRING="${CROSSLINK_SDK_VERSION}"
-    CL_HAVE_OPUS=1
   )
 
   # Desktop-only: CrossLinkAudioBus_v1 shared-memory virtual device bridge
@@ -696,7 +667,7 @@ if(_ENABLE_CROSSLINK)
       ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
     target_compile_definitions(crosslink_core_objs PRIVATE ${CL_PRIVATE_DEFS})
-    target_link_libraries(crosslink_core_objs PRIVATE ${CL_PLATFORM_LIBS} Opus::opus)
+    target_link_libraries(crosslink_core_objs PRIVATE ${CL_PLATFORM_LIBS})
     lanvid_set_flags(crosslink_core_objs)
     set(_CL_LIB_SOURCES $<TARGET_OBJECTS:crosslink_core_objs>)
   endif()
@@ -715,7 +686,7 @@ if(_ENABLE_CROSSLINK)
       ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
   target_compile_definitions(crosslink_core PRIVATE ${CL_PRIVATE_DEFS})
-  target_link_libraries(crosslink_core PUBLIC ${CL_PLATFORM_LIBS} $<BUILD_INTERFACE:Opus::opus>)
+  target_link_libraries(crosslink_core PUBLIC ${CL_PLATFORM_LIBS})
   lanvid_set_flags(crosslink_core)
 
   # Shared CrossLink C ABI SDK library (DLL/.so/.dylib)
@@ -731,9 +702,7 @@ if(_ENABLE_CROSSLINK)
       OBJCXX_VISIBILITY_PRESET hidden
       VISIBILITY_INLINES_HIDDEN ON
     )
-    if(APPLE)
-      target_link_options(crosslink_core_shared PRIVATE "LINKER:-unexported_symbol,_opus_*")
-    elseif(UNIX)
+    if(UNIX AND NOT APPLE)
       target_link_options(crosslink_core_shared PRIVATE "LINKER:--exclude-libs,ALL")
     endif()
     if(WIN32)
@@ -752,7 +721,7 @@ if(_ENABLE_CROSSLINK)
       PRIVATE CROSSLINK_BUILD_SHARED ${CL_PRIVATE_DEFS}
       INTERFACE CROSSLINK_USE_SHARED=1
     )
-    target_link_libraries(crosslink_core_shared PRIVATE ${CL_PLATFORM_LIBS} $<BUILD_INTERFACE:Opus::opus>)
+    target_link_libraries(crosslink_core_shared PRIVATE ${CL_PLATFORM_LIBS})
     lanvid_set_flags(crosslink_core_shared)
   endif()
 
@@ -807,12 +776,6 @@ if(_ENABLE_CROSSLINK)
       LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
       ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     )
-    if(_OPUS_FROM_FETCHCONTENT AND TARGET opus)
-      install(FILES $<TARGET_FILE:opus>
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        COMPONENT crosslink
-      )
-    endif()
 
     install(DIRECTORY sdk/include/crosslink
       DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}

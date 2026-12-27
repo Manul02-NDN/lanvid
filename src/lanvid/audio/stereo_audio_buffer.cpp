@@ -24,7 +24,7 @@ AudioJitterBuffer::AudioJitterBuffer(uint32_t sample_rate, double target_ms)
 }
 
 void AudioJitterBuffer::set_target_ms(double target_ms) {
-    target_ms = std::clamp(target_ms, 5.0, 60.0);
+    target_ms = std::clamp(target_ms, 5.0, 250.0);
     const size_t tf = std::max<size_t>(120, size_t(double(sample_rate_) * target_ms / 1000.0));
     const size_t mf = std::min<size_t>(kCapacityFrames - 256, tf * 3);
     target_frames_.store(tf, std::memory_order_relaxed);

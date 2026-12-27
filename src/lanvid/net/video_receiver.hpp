@@ -80,6 +80,8 @@ public:
     std::string decoder_backend_name() const { return assembler_.decoder_backend_name(); }
     bool decoder_is_hardware() const { return assembler_.decoder_is_hardware(); }
     ClockSyncInfo clock_sync() const { return sync_; }
+    int64_t sync_offset_us() const { return sync_offset_pub_.load(std::memory_order_relaxed); }
+    bool has_sync_offset() const { return sync_synced_pub_.load(std::memory_order_acquire); }
     uint64_t feedbacks_sent() const { return feedbacks_sent_.load(std::memory_order_relaxed); }
     uint64_t plis_sent() const { return plis_sent_.load(std::memory_order_relaxed); }
     uint32_t jitter_us() const {

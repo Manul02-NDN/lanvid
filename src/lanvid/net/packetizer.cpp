@@ -72,6 +72,7 @@ uint16_t packetize_slice(uint32_t frame_id, uint32_t timestamp_us, uint16_t slic
         ph.timestamp_us = timestamp_us;
         ph.slice_id = slice_id;
         ph.total_slices = total_slices;
+        ph.stream_id = cfg.stream_id;
         ph.frag_index = uint16_t(frag_count + group_idx);
         ph.frag_count = frag_count;
         ph.payload_size = uint16_t(kFecHeaderSize + group_max_len);
@@ -98,6 +99,7 @@ uint16_t packetize_slice(uint32_t frame_id, uint32_t timestamp_us, uint16_t slic
         h.timestamp_us = timestamp_us;
         h.slice_id = slice_id;
         h.total_slices = total_slices;
+        h.stream_id = cfg.stream_id;
         h.frag_index = fi;
         h.frag_count = frag_count;
         h.payload_size = uint16_t(chunk);

@@ -571,6 +571,36 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published var isIntercomActive = false
     @Published var intercomDeskConfirmed = false
     @Published var tallyState: ProTallyState = .standby
+    private struct TallySourceReg {
+        var state: ProTallyState = .standby
+        var lastRxMonoNs: UInt64 = 0
+    }
+    private var tallySrcUllc = TallySourceReg()
+    private var tallySrcStudio5022 = TallySourceReg()
+    private var tallySrcIntercom5024 = TallySourceReg()
+    private let tallyStaleTimeoutNs: UInt64 = 3_000_000_000
+
+    private func resolveArbitratedTally(nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> ProTallyState {
+        func isFresh(_ r: TallySourceReg) -> Bool {
+            r.lastRxMonoNs != 0 && nowNs >= r.lastRxMonoNs && (nowNs - r.lastRxMonoNs) <= tallyStaleTimeoutNs
+        }
+        let fUllc = isFresh(tallySrcUllc)
+        let fStudio = isFresh(tallySrcStudio5022)
+        let fIntercom = isFresh(tallySrcIntercom5024)
+        let uV = fUllc ? tallySrcUllc.state.rawValue : 0
+        let sV = fStudio ? tallySrcStudio5022.state.rawValue : 0
+        let iV = fIntercom ? tallySrcIntercom5024.state.rawValue : 0
+        let resolvedRaw: Int
+        if fStudio || fUllc {
+            // Studio video (:5022 / ULLC) takes supremacy over :5024 Intercom (capped at PVW).
+            resolvedRaw = max(max(sV, uV), min(iV, ProTallyState.preview.rawValue))
+        } else if fIntercom {
+            resolvedRaw = iV
+        } else {
+            resolvedRaw = ProTallyState.standby.rawValue
+        }
+        return ProTallyState(rawValue: resolvedRaw) ?? .standby
+    }
     @Published var studioMatchRole: Int = 0
     private var lastAppliedColorCtrlSeq: UInt32 = 0
     @Published var remoteRec = false
@@ -1115,6 +1145,7 @@ final class CameraEngine: NSObject, ObservableObject {
             guard let self else { return }
             if self.ullcTxLock.try() {
                 if let aud = self.ullcAudioSenderHandle {
+                    let audioPtsUs = UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1000)
                     _ = lv_sender_push_audio_chunk(
                         aud,
                         UnsafeRawPointer(ptr),
@@ -1122,7 +1153,7 @@ final class CameraEngine: NSObject, ObservableObject {
                         48_000,
                         1,
                         Int32(LV_AUDIO_FORMAT_F32.rawValue),
-                        0
+                        audioPtsUs
                     )
                 }
                 self.ullcTxLock.unlock()
@@ -2215,24 +2246,51 @@ final class CameraEngine: NSObject, ObservableObject {
 
     private func attachControlAndIntercomCallbacks(to h: OpaquePointer, includeCameraControl: Bool) {
         let ctx = Unmanaged.passUnretained(self).toOpaque()
-        lv_camera_set_tally_callback(h, { statePtr, userData in
-            guard let statePtr, let userData else { return }
-            let st = statePtr.pointee
-            let engine = Unmanaged<CameraEngine>.fromOpaque(userData).takeUnretainedValue()
-            let nextTally = ProTallyState(rawValue: Int(st.tally_state)) ?? .standby
-            let nextRec = (st.flags & 0x01) != 0
-            let lbl = withUnsafePointer(to: st.camera_label) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: 24) { String(cString: $0) }
-            }
-            Task { @MainActor in
-                engine.intercomDeskConfirmed = true
-                if engine.tallyState != nextTally { engine.tallyState = nextTally }
-                if engine.remoteRec != nextRec { engine.remoteRec = nextRec }
-                if !lbl.isEmpty && engine.assignedCamTag.isEmpty {
-                    engine.cameraLabel = lbl
+        if includeCameraControl {
+            lv_camera_set_tally_callback(h, { statePtr, userData in
+                guard let statePtr, let userData else { return }
+                let st = statePtr.pointee
+                let engine = Unmanaged<CameraEngine>.fromOpaque(userData).takeUnretainedValue()
+                let nextTally = ProTallyState(rawValue: Int(st.tally_state)) ?? .standby
+                let nextRec = (st.flags & 0x01) != 0
+                let lbl = withUnsafePointer(to: st.camera_label) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: 24) { String(cString: $0) }
                 }
-            }
-        }, ctx)
+                Task { @MainActor in
+                    engine.intercomDeskConfirmed = true
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    engine.tallySrcStudio5022 = TallySourceReg(state: nextTally, lastRxMonoNs: nowNs)
+                    let arbitrated = engine.resolveArbitratedTally(nowNs: nowNs)
+                    if engine.tallyState != arbitrated { engine.tallyState = arbitrated }
+                    if engine.remoteRec != nextRec { engine.remoteRec = nextRec }
+                    if !lbl.isEmpty && engine.assignedCamTag.isEmpty {
+                        engine.cameraLabel = lbl
+                    }
+                }
+            }, ctx)
+        } else {
+            lv_camera_set_tally_callback(h, { statePtr, userData in
+                guard let statePtr, let userData else { return }
+                let st = statePtr.pointee
+                let engine = Unmanaged<CameraEngine>.fromOpaque(userData).takeUnretainedValue()
+                let nextTally = ProTallyState(rawValue: Int(st.tally_state)) ?? .standby
+                let nextRec = (st.flags & 0x01) != 0
+                let lbl = withUnsafePointer(to: st.camera_label) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: 24) { String(cString: $0) }
+                }
+                Task { @MainActor in
+                    engine.intercomDeskConfirmed = true
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    engine.tallySrcIntercom5024 = TallySourceReg(state: nextTally, lastRxMonoNs: nowNs)
+                    let arbitrated = engine.resolveArbitratedTally(nowNs: nowNs)
+                    if engine.tallyState != arbitrated { engine.tallyState = arbitrated }
+                    if engine.remoteRec != nextRec { engine.remoteRec = nextRec }
+                    if !lbl.isEmpty && engine.assignedCamTag.isEmpty {
+                        engine.cameraLabel = lbl
+                    }
+                }
+            }, ctx)
+        }
 
         if includeCameraControl {
             lv_camera_set_control_callback(h, { ctrlPtr, userData in
@@ -4799,8 +4857,11 @@ final class CameraEngine: NSObject, ObservableObject {
 
         if gotUllcStats {
             let newTally: ProTallyState = (ust.last_tally_on_air != 0) ? .program : .preview
-            if isStreaming && tallyState != newTally {
-                tallyState = newTally
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            tallySrcUllc = TallySourceReg(state: newTally, lastRxMonoNs: nowNs)
+            let arbitrated = resolveArbitratedTally(nowNs: nowNs)
+            if isStreaming && tallyState != arbitrated {
+                tallyState = arbitrated
             }
             let localMs = ust.t_hal_p50_ms + ust.avg_b0_ready_ms
             next.bitrateMbps = ust.inst_bitrate_mbps
@@ -5274,9 +5335,17 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
 
         let w = Int32(CVPixelBufferGetWidth(pb))
         let h = Int32(CVPixelBufferGetHeight(pb))
-        // Pass timestamp_us = 0 (identical to Android JNI) so LanVidCore stamps lv::now_us32()
-        // in the exact same steady_clock domain as Ping/Pong RTT sync and VideoPlayoutBuffer!
-        let tsUs: UInt32 = 0
+        // Convert hardware CMSampleBuffer PTS (or host monotonic clock) to monotonic microseconds.
+        let ptsMonoUs: UInt64 = {
+            if CMTIME_IS_NUMERIC(pts) {
+                let sec = CMTimeGetSeconds(pts)
+                if sec.isFinite && sec > 0.0 {
+                    return UInt64(sec * 1_000_000.0)
+                }
+            }
+            return cbHostNs > 0 ? (cbHostNs / 1000) : (DispatchTime.now().uptimeNanoseconds / 1000)
+        }()
+        let tsUs = UInt32(truncatingIfNeeded: ptsMonoUs)
 
         senderLock.lock()
         defer { senderLock.unlock() }

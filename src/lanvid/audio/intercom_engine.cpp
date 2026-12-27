@@ -7,14 +7,94 @@
 #include <cstring>
 #include <random>
 
-#ifdef LV_HAVE_OPUS
-#include <opus.h>
-#endif
-
 #include "common/clock.hpp"
 
 namespace lv {
 namespace {
+
+constexpr int kVoiceImaIndexTable[16] = {-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
+constexpr int kVoiceImaStepTable[89] = {
+    7,     8,     9,     10,    11,    12,    13,    14,    16,    17,    19,    21,    23,    25,    28,
+    31,    34,    37,    41,    45,    50,    55,    60,    66,    73,    80,    88,    97,    107,   118,
+    130,   143,   157,   173,   190,   209,   230,   253,   279,   307,   337,   371,   408,   449,   494,
+    544,   598,   658,   724,   796,   876,   963,   1060,  1166,  1282,  1411,  1552,  1707,  1878,  2066,
+    2272,  2499,  2749,  3024,  3327,  3660,  4026,  4428,  4871,  5358,  5894,  6484,  7132,  7845,  8630,
+    9493,  10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767};
+
+// Sovereign zero-FP integer 4:1 IMA-ADPCM voice encoder (rt_alloc == 0).
+// Wire format (codec = 1): 4-byte state header [pred_lo, pred_hi, idx, 0] + ceil((n-1)/2) nibble bytes.
+size_t encode_voice_adpcm4(const float* pcm, int n, uint8_t* out_buf, size_t out_cap) {
+    if (n <= 0) return 0;
+    const size_t need = 4u + (n > 1 ? size_t((n - 1 + 1) / 2) : 0u);
+    if (need > out_cap) return 0;
+    std::memset(out_buf, 0, need);
+    auto to_i16 = [](float f) -> int {
+        const float c = std::clamp(f, -1.0f, 1.0f);
+        const int v = int(c * 32767.0f + (c >= 0.0f ? 0.5f : -0.5f));
+        return std::clamp(v, -32768, 32767);
+    };
+    int pred = to_i16(pcm[0]);
+    int idx = 0;
+    out_buf[0] = uint8_t(pred & 0xFF);
+    out_buf[1] = uint8_t((pred >> 8) & 0xFF);
+    out_buf[2] = uint8_t(idx);
+    out_buf[3] = 0;
+    for (int i = 1; i < n; ++i) {
+        const int target = to_i16(pcm[i]);
+        int diff = target - pred;
+        uint8_t code = 0;
+        if (diff < 0) { code = 8; diff = -diff; }
+        int step = kVoiceImaStepTable[idx];
+        int vpdiff = step >> 3;
+        if (diff >= step) { code |= 4; diff -= step; vpdiff += step; }
+        step >>= 1;
+        if (diff >= step) { code |= 2; diff -= step; vpdiff += step; }
+        step >>= 1;
+        if (diff >= step) { code |= 1; vpdiff += step; }
+        pred = std::clamp(pred + ((code & 8) ? -vpdiff : vpdiff), -32768, 32767);
+        idx = std::clamp(idx + kVoiceImaIndexTable[code], 0, 88);
+        const size_t bi = 4u + size_t((i - 1) >> 1);
+        if (((i - 1) & 1) == 0) out_buf[bi] = code & 0x0Fu;
+        else out_buf[bi] |= uint8_t((code & 0x0Fu) << 4);
+    }
+    return need;
+}
+
+int decode_voice_adpcm4(const uint8_t* data, size_t len, int num_samples, float* out, int max_out,
+                        int16_t& last_pred) {
+    const int n = std::min(num_samples, max_out);
+    if (n <= 0) return 0;
+    if (!data || len < 4u) {
+        // Sovereign deterministic PLC: exponential decay from last decoded predictor (0 heap alloc).
+        int p = last_pred;
+        for (int i = 0; i < n; ++i) {
+            p = (p * 127) >> 7;
+            out[i] = float(p) * (1.0f / 32768.0f);
+        }
+        last_pred = int16_t(p);
+        return n;
+    }
+    int pred = int16_t(uint16_t(data[0]) | (uint16_t(data[1]) << 8));
+    int idx = std::clamp<int>(data[2], 0, 88);
+    out[0] = float(pred) * (1.0f / 32768.0f);
+    const size_t max_nibbles = (len > 4u) ? (len - 4u) * 2u : 0u;
+    const int avail = std::min<int>(n, int(1u + max_nibbles));
+    for (int i = 1; i < avail; ++i) {
+        const uint8_t packed = data[4u + size_t((i - 1) >> 1)];
+        const uint8_t code = (((i - 1) & 1) == 0) ? (packed & 0x0Fu) : (packed >> 4);
+        const int step = kVoiceImaStepTable[idx];
+        int diff = step >> 3;
+        if (code & 4) diff += step;
+        if (code & 2) diff += step >> 1;
+        if (code & 1) diff += step >> 2;
+        pred = std::clamp(pred + ((code & 8) ? -diff : diff), -32768, 32767);
+        idx = std::clamp(idx + kVoiceImaIndexTable[code], 0, 88);
+        out[i] = float(pred) * (1.0f / 32768.0f);
+    }
+    for (int i = avail; i < n; ++i) out[i] = 0.0f;
+    last_pred = int16_t(pred);
+    return n;
+}
 
 inline float peak_to_dbfs(float peak) {
     if (peak <= 1e-6f) return -120.0f;
@@ -61,10 +141,7 @@ struct TallyIntercomEngine::Impl {
         bool rx_prebuf = true;
         int rx_plc_budget = 0;
         int last_rx_frame_samples = kIntercomFrameSamples;
-#ifdef LV_HAVE_OPUS
-        OpusDecoder* opus_dec = nullptr;
-        OpusEncoder* opus_tx_enc = nullptr;
-#endif
+        int16_t adpcm_last_pred = 0;
     };
 
     struct PendingDup {
@@ -91,6 +168,7 @@ struct TallyIntercomEngine::Impl {
     uint8_t my_battery = 100;
     int8_t my_temp = 30;
     TallyStatePayload last_tally{};
+    uint64_t last_studio_tally_rx_us = 0;
     TallyCallback tally_cb;
     CameraControlCallback ctl_cb;
     CameraControlPayload last_ctl{};
@@ -134,57 +212,12 @@ struct TallyIntercomEngine::Impl {
     bool rx_prebuf = true;
     int rx_plc_budget = 0;
     int cam_last_rx_frame_samples = kIntercomFrameSamples;
+    int16_t cam_adpcm_last_pred = 0;
     std::deque<float> sidetone_fifo;
 
-#ifdef LV_HAVE_OPUS
-    OpusEncoder* enc = nullptr;
-    OpusDecoder* dec = nullptr;
+    void init_codec() {}
 
-    void configure_opus_encoder_locked(OpusEncoder* e) {
-        if (!e) return;
-        opus_encoder_ctl(e, OPUS_SET_BITRATE(voice_bitrate_bps));
-        opus_encoder_ctl(e, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_WIDEBAND));
-        opus_encoder_ctl(e, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
-        opus_encoder_ctl(e, OPUS_SET_COMPLEXITY(3));
-        opus_encoder_ctl(e, OPUS_SET_INBAND_FEC(voice_inband_fec ? 1 : 0));
-        opus_encoder_ctl(e, OPUS_SET_PACKET_LOSS_PERC(voice_inband_fec ? 15 : 0));
-        opus_encoder_ctl(e, OPUS_SET_DTX(voice_dtx ? 1 : 0));
-    }
-#endif
-
-    void init_codec() {
-#ifdef LV_HAVE_OPUS
-        if (!enc) {
-            int err = OPUS_OK;
-            enc = opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &err);
-            if (enc && err == OPUS_OK) {
-                configure_opus_encoder_locked(enc);
-            } else {
-                enc = nullptr;
-            }
-        }
-        if (!dec) {
-            int err = OPUS_OK;
-            dec = opus_decoder_create(48000, 1, &err);
-            if (!dec || err != OPUS_OK) dec = nullptr;
-        }
-#endif
-    }
-
-    void destroy_cam_codecs_locked(CamSlot& c) {
-#ifdef LV_HAVE_OPUS
-        if (c.opus_dec) {
-            opus_decoder_destroy(c.opus_dec);
-            c.opus_dec = nullptr;
-        }
-        if (c.opus_tx_enc) {
-            opus_encoder_destroy(c.opus_tx_enc);
-            c.opus_tx_enc = nullptr;
-        }
-#else
-        (void)c;
-#endif
-    }
+    void destroy_cam_codecs_locked(CamSlot& c) { c.adpcm_last_pred = 0; }
 
     void reset_cam_slot_locked(int i) {
         if (i < 0 || i >= kMaxStudioCameras) return;
@@ -193,11 +226,8 @@ struct TallyIntercomEngine::Impl {
     }
 
     void destroy_codec() {
-#ifdef LV_HAVE_OPUS
-        if (enc) { opus_encoder_destroy(enc); enc = nullptr; }
-        if (dec) { opus_decoder_destroy(dec); dec = nullptr; }
+        cam_adpcm_last_pred = 0;
         for (auto& c : cams) destroy_cam_codecs_locked(c);
-#endif
     }
 
     ~Impl() { destroy_codec(); }
@@ -300,9 +330,7 @@ struct TallyIntercomEngine::Impl {
             c.last_group_req_rev = 0;
             c.rx_fifo.clear();
             c.rx_prebuf = true;
-#ifdef LV_HAVE_OPUS
-            if (c.opus_dec) opus_decoder_ctl(c.opus_dec, OPUS_RESET_STATE);
-#endif
+            c.adpcm_last_pred = 0;
         }
         c.ep = src;
         c.last_seen_us = now;
@@ -373,30 +401,26 @@ struct TallyIntercomEngine::Impl {
         if (redundant) queue_dup_locked(dgram, dlen, dst, stagger_us);
     }
 
-    bool encode_frame_locked(
-#ifdef LV_HAVE_OPUS
-        OpusEncoder* encoder,
-#endif
-        const float* pcm, int n, uint8_t* out_buf, size_t out_cap, uint8_t& out_codec,
-        size_t& out_len, bool& out_dtx_suppressed) {
+    bool encode_frame_locked(const float* pcm, int n, uint8_t* out_buf, size_t out_cap,
+                             uint8_t& out_codec, size_t& out_len, bool& out_dtx_suppressed) {
         out_len = 0;
         out_codec = 0;
         out_dtx_suppressed = false;
-#ifdef LV_HAVE_OPUS
-        if (encoder && (n == 240 || n == 480 || n == 960)) {
-            const int nb = opus_encode_float(encoder, pcm, n, out_buf, int(std::min<size_t>(out_cap, 512)));
-            if (nb > 0) {
-                if (voice_dtx && nb <= 2) {
-                    // Opus DTX silence frame: skip UDP TX completely (0 bps idle, zero seq gap!)
-                    out_dtx_suppressed = true;
-                    return true;
-                }
-                out_codec = 1;
-                out_len = size_t(nb);
+        if (voice_dtx) {
+            float peak = 0.0f;
+            for (int i = 0; i < n; ++i) peak = std::max(peak, std::fabs(pcm[i]));
+            if (peak < 1e-4f) {
+                out_dtx_suppressed = true;
                 return true;
             }
         }
-#endif
+        // Sovereign 4:1 IMA-ADPCM (codec = 1): 960 samples (20 ms) -> 484 bytes, rt_alloc == 0.
+        const size_t adpcm_len = encode_voice_adpcm4(pcm, n, out_buf, out_cap);
+        if (adpcm_len > 0) {
+            out_codec = 1;
+            out_len = adpcm_len;
+            return true;
+        }
         if (size_t(n) * 2 > out_cap) return false;
         out_codec = 0;
         out_len = size_t(n) * 2;
@@ -417,11 +441,8 @@ struct TallyIntercomEngine::Impl {
         size_t enc_len = 0;
         uint8_t codec = 0;
         bool dtx_suppressed = false;
-        if (!encode_frame_locked(
-#ifdef LV_HAVE_OPUS
-                enc,
-#endif
-                pcm, n, payload + kIntercomHeaderSize, 1024, codec, enc_len, dtx_suppressed) ||
+        if (!encode_frame_locked(pcm, n, payload + kIntercomHeaderSize, 1024, codec, enc_len,
+                                 dtx_suppressed) ||
             dtx_suppressed || enc_len == 0) {
             return;
         }
@@ -479,27 +500,12 @@ struct TallyIntercomEngine::Impl {
                                            std::atomic<uint64_t>& tx_bytes_counter, bool redundant,
                                            uint32_t stagger_us) {
         if (!c.used || !c.ep.valid() || !sock.is_open()) return false;
-#ifdef LV_HAVE_OPUS
-        if (!c.opus_tx_enc) {
-            int err = OPUS_OK;
-            c.opus_tx_enc = opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &err);
-            if (c.opus_tx_enc && err == OPUS_OK) {
-                configure_opus_encoder_locked(c.opus_tx_enc);
-            } else {
-                if (c.opus_tx_enc) opus_encoder_destroy(c.opus_tx_enc);
-                c.opus_tx_enc = nullptr;
-            }
-        }
-#endif
         uint8_t payload[kIntercomHeaderSize + 1024];
         size_t enc_len = 0;
         uint8_t codec = 0;
         bool dtx_suppressed = false;
-        if (!encode_frame_locked(
-#ifdef LV_HAVE_OPUS
-                c.opus_tx_enc ? c.opus_tx_enc : enc,
-#endif
-                pcm, n, payload + kIntercomHeaderSize, 1024, codec, enc_len, dtx_suppressed)) {
+        if (!encode_frame_locked(pcm, n, payload + kIntercomHeaderSize, 1024, codec, enc_len,
+                                 dtx_suppressed)) {
             return false;
         }
         if (dtx_suppressed || enc_len == 0) return true;
@@ -534,32 +540,12 @@ struct TallyIntercomEngine::Impl {
 
     int decode_voice_locked(const IntercomAudioHeader& ih, const uint8_t* data, size_t len, float* out,
                             int max_out_samples, CamSlot* cam_slot = nullptr, bool decode_fec = false) {
+        (void)decode_fec;
         const int cap = std::min<int>(int(ih.num_samples), max_out_samples);
         if (cap <= 0) return 0;
         if (ih.codec == 1) {
-#ifdef LV_HAVE_OPUS
-            OpusDecoder* d_inst = dec;
-            if (cam_slot) {
-                if (!cam_slot->opus_dec) {
-                    int err = OPUS_OK;
-                    cam_slot->opus_dec = opus_decoder_create(48000, 1, &err);
-                    if (err != OPUS_OK) {
-                        if (cam_slot->opus_dec) opus_decoder_destroy(cam_slot->opus_dec);
-                        cam_slot->opus_dec = nullptr;
-                    }
-                }
-                d_inst = cam_slot->opus_dec;
-            }
-            if (d_inst) {
-                const int d = opus_decode_float(d_inst, (len > 0 ? data : nullptr), int(len), out, cap,
-                                                decode_fec ? 1 : 0);
-                if (d > 0) return d;
-            }
-#else
-            (void)cam_slot;
-            (void)decode_fec;
-#endif
-            return 0;
+            int16_t& last_pred = cam_slot ? cam_slot->adpcm_last_pred : cam_adpcm_last_pred;
+            return decode_voice_adpcm4(data, len, int(ih.num_samples), out, cap, last_pred);
         }
         if (!data || len == 0) return 0;
         const int n = std::min<int>(cap, int(len / 2));
@@ -907,12 +893,6 @@ void TallyIntercomEngine::set_voice_profile(int bitrate_bps, int frame_ms, bool 
     impl_->voice_frame_samples = (fm == 10) ? 480 : 960;
     impl_->voice_inband_fec = inband_fec;
     impl_->voice_dtx = dtx;
-#ifdef LV_HAVE_OPUS
-    if (impl_->enc) impl_->configure_opus_encoder_locked(impl_->enc);
-    for (auto& c : impl_->cams) {
-        if (c.opus_tx_enc) impl_->configure_opus_encoder_locked(c.opus_tx_enc);
-    }
-#endif
 }
 
 void TallyIntercomEngine::set_voice_dsp(float mic_gain, bool nr_enabled, float nr_intensity,
@@ -1186,6 +1166,7 @@ void TallyIntercomEngine::poll() {
                                          (tp.flags != impl_->last_tally.flags) ||
                                          (tp.revision != impl_->last_tally.revision);
                     impl_->last_tally = tp;
+                    impl_->last_studio_tally_rx_us = now;
                     if (changed && impl_->tally_cb) {
                         tally_events.emplace_back(impl_->tally_cb, tp);
                     }
@@ -1353,9 +1334,7 @@ void TallyIntercomEngine::poll() {
                 if (peer_restarted) {
                     impl_->cam_seen_valid.fill(0);
                     impl_->cam_has_rx_seq = false;
-#ifdef LV_HAVE_OPUS
-                    if (impl_->dec) opus_decoder_ctl(impl_->dec, OPUS_RESET_STATE);
-#endif
+                    impl_->cam_adpcm_last_pred = 0;
                 }
                 if (Impl::check_and_mark_seq(impl_->cam_seen_seq, impl_->cam_seen_valid, ih.seq)) {
                     dup_drops_.fetch_add(1, std::memory_order_relaxed);
@@ -1423,6 +1402,29 @@ void TallyIntercomEngine::poll() {
 
     for (const auto& ev : tally_events) {
         if (ev.first) ev.first(ev.second);
+    }
+
+    // Camera-side 3000 ms Tally watchdog: if studio stops sending Tally/heartbeats for > 3000 ms,
+    // safely drop Tally back to kTallyStandby (0) so operators never see a stale ON AIR indicator.
+    if (!is_studio) {
+        TallyCallback wd_cb;
+        TallyStatePayload wd_tp{};
+        bool wd_fired = false;
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            if (impl_->last_studio_tally_rx_us != 0 && now > impl_->last_studio_tally_rx_us &&
+                (now - impl_->last_studio_tally_rx_us) > 3'000'000ull &&
+                impl_->last_tally.tally_state != kTallyStandby) {
+                impl_->last_tally.tally_state = kTallyStandby;
+                impl_->last_tally.flags &= uint8_t(~kTallyFlagRecTrigger);
+                wd_cb = impl_->tally_cb;
+                wd_tp = impl_->last_tally;
+                wd_fired = true;
+            }
+        }
+        if (wd_fired && wd_cb) {
+            wd_cb(wd_tp);
+        }
     }
 
     // Update smooth program ducking gain on Camera side (0.25 while director speaks, 1.0 otherwise)

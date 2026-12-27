@@ -21,6 +21,7 @@
         <line choice="choice_broadcastdaw" />
         <line choice="choice_haldriver" />
         <line choice="choice_obsplugin" />
+        <line choice="choice_diagnostics" />
     </choices-outline>
 
     <choice id="choice_core"
@@ -63,9 +64,18 @@
         <pkg-ref id="com.lanvid.pkg.obsplugin" />
     </choice>
 
+    <choice id="choice_diagnostics"
+            title="Діагностичні дані (до 8 МБ) / Local Technical Diagnostics (&lt;= 8 MB)"
+            description="Локальний кільцевий буфер діагностики (CPU/GPU/аудіо, затримки, XRUN, Crash BlackBox). Жодного аудіо/відео контенту, паролів чи зовнішніх серверів. / Local flight recorder only — zero A/V content, zero passwords, zero external servers."
+            start_selected="true"
+            enabled="true">
+        <pkg-ref id="com.lanvid.pkg.diagnostics" />
+    </choice>
+
     <pkg-ref id="com.lanvid.pkg.core" version="3.4.0" onConclusion="none">lanvid-core.pkg</pkg-ref>
     <pkg-ref id="com.lanvid.pkg.crosslink" version="1.6.1" onConclusion="none">lanvid-crosslink.pkg</pkg-ref>
     <pkg-ref id="com.lanvid.pkg.broadcastdaw" version="6.5.0" onConclusion="none">lanvid-broadcastdaw.pkg</pkg-ref>
     <pkg-ref id="com.lanvid.pkg.haldriver" version="1.6.1" onConclusion="none">lanvid-haldriver.pkg</pkg-ref>
     <pkg-ref id="com.lanvid.pkg.obsplugin" version="2.5.0" onConclusion="none">lanvid-obsplugin.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.pkg.diagnostics" version="3.4.0" onConclusion="none">lanvid-diagnostics.pkg</pkg-ref>
 </installer-gui-script>

@@ -313,7 +313,7 @@ JNIEXPORT void JNICALL Java_com_lanvid_app_LanVidNative_nativeStopSender(JNIEnv*
 JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativePushYuv420(
     JNIEnv* env, jclass, jobject y_buf, jobject u_buf, jobject v_buf, jint width, jint height,
     jint y_stride, jint u_stride, jint v_stride, jint uv_pixel_stride, jint rotation_deg,
-    jboolean mirror_h) {
+    jboolean mirror_h, jlong timestamp_us) {
     if (!g_sender_running.load(std::memory_order_acquire) || !y_buf || !u_buf || !v_buf ||
         width <= 0 || height <= 0 || y_stride < width || u_stride <= 0 || v_stride <= 0)
         return JNI_FALSE;
@@ -341,8 +341,9 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativePushYuv420(
 
     std::shared_lock<std::shared_mutex> lk(g_sender_mu);
     if (!g_sender || !g_sender_running.load(std::memory_order_acquire)) return JNI_FALSE;
+    const uint32_t pts_us = (timestamp_us > 0) ? uint32_t(uint64_t(timestamp_us) & 0xFFFFFFFFull) : 0u;
     return lv_sender_push_yuv_planes_ex(g_sender, &yp, width, height, rotation_deg,
-                                        mirror_h ? 1 : 0, 0) == LV_OK
+                                        mirror_h ? 1 : 0, pts_us) == LV_OK
                ? JNI_TRUE
                : JNI_FALSE;
 }
@@ -367,19 +368,21 @@ JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativePushRgba(
 }
 
 JNIEXPORT jboolean JNICALL Java_com_lanvid_app_LanVidNative_nativePushAudioPcm16(
-    JNIEnv* env, jclass, jshortArray pcm, jint num_frames, jint sample_rate, jint channels) {
+    JNIEnv* env, jclass, jshortArray pcm, jint num_frames, jint sample_rate, jint channels,
+    jlong timestamp_us) {
     if (!g_sender_running.load(std::memory_order_acquire) || !pcm || num_frames <= 0 || channels <= 0)
         return JNI_FALSE;
     const jlong need = jlong(num_frames) * jlong(channels);
     if (need > env->GetArrayLength(pcm)) return JNI_FALSE;
     jshort* data = env->GetShortArrayElements(pcm, nullptr);
     if (!data) return JNI_FALSE;
+    const uint32_t pts_us = (timestamp_us > 0) ? uint32_t(uint64_t(timestamp_us) & 0xFFFFFFFFull) : 0u;
     int ok = 0;
     {
         std::shared_lock<std::shared_mutex> lk(g_sender_mu);
         if (g_sender && g_sender_running.load(std::memory_order_acquire)) {
             ok = lv_sender_push_audio_chunk(g_sender, data, num_frames, sample_rate, channels,
-                                            LV_AUDIO_FORMAT_PCM16, 0) == LV_OK
+                                            LV_AUDIO_FORMAT_PCM16, pts_us) == LV_OK
                      ? 1
                      : 0;
         }
@@ -480,7 +483,55 @@ namespace {
 std::recursive_mutex g_ti_mu;  // recursive: lv_tally_intercom_poll synchronously invokes on_android_tally
 LvTallyIntercomHandle* g_ti = nullptr;
 LvTallyIntercomHandle* g_intercom = nullptr;
+struct TallySourceReg {
+    LV_TallyState state{};
+    uint64_t last_rx_us = 0;
+};
+constexpr uint64_t kMobileTallyStaleUs = 3'000'000ull;  // 3000 ms watchdog
+TallySourceReg g_tally_src_ullc{};
+TallySourceReg g_tally_src_studio_5022{};
+TallySourceReg g_tally_src_intercom_5024{};
 LV_TallyState g_last_tally{};
+
+static uint64_t jni_mono_us() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1'000'000ull + uint64_t(ts.tv_nsec) / 1000ull;
+}
+
+static LV_TallyState resolve_android_tally_locked(uint64_t now_us) {
+    auto is_fresh = [&](const TallySourceReg& r) {
+        return r.last_rx_us != 0 && now_us >= r.last_rx_us &&
+               (now_us - r.last_rx_us) <= kMobileTallyStaleUs;
+    };
+    const bool f_ullc = is_fresh(g_tally_src_ullc);
+    const bool f_st   = is_fresh(g_tally_src_studio_5022);
+    const bool f_ic   = is_fresh(g_tally_src_intercom_5024);
+
+    LV_TallyState out{};
+    // Preserve latest label / flags metadata from freshest source
+    if (f_st) out = g_tally_src_studio_5022.state;
+    else if (f_ullc) out = g_tally_src_ullc.state;
+    else if (f_ic) out = g_tally_src_intercom_5024.state;
+
+    // Deterministic PGM(2) > PVW(1) > STBY(0) arbitration:
+    // Studio video (:5022 / ULLC) takes supremacy over :5024 Intercom (which caps at PVW when studio is fresh).
+    const uint8_t ullc_v = f_ullc ? std::min<uint8_t>(g_tally_src_ullc.state.tally_state, 2u) : 0u;
+    const uint8_t st_v   = f_st   ? std::min<uint8_t>(g_tally_src_studio_5022.state.tally_state, 2u) : 0u;
+    const uint8_t ic_v   = f_ic   ? std::min<uint8_t>(g_tally_src_intercom_5024.state.tally_state, 2u) : 0u;
+
+    if (f_st || f_ullc) {
+        const uint8_t studio_max = std::max(st_v, ullc_v);
+        const uint8_t ic_capped = std::min<uint8_t>(ic_v, 1u);
+        out.tally_state = std::max(studio_max, ic_capped);
+    } else if (f_ic) {
+        out.tally_state = ic_v;
+    } else {
+        out.tally_state = 0u;
+    }
+    g_last_tally = out;
+    return out;
+}
 LV_VideoConfigSync g_last_vcfg{};
 bool g_has_vcfg = false;
 uint64_t g_vcfg_tx_rev = 0;
@@ -516,10 +567,20 @@ void apply_intercom_config_locked(LvTallyIntercomHandle* h) {
 static void on_android_tally(const LV_TallyState* st, void* user_data) {
     if (!st) return;
     std::lock_guard<std::recursive_mutex> lk(g_ti_mu);
-    g_last_tally = *st;
-    if (user_data != nullptr || g_intercom == nullptr) {
+    const uint64_t now = jni_mono_us();
+    const bool from_intercom = (user_data != nullptr);
+    if (from_intercom) {
+        g_tally_src_intercom_5024.state = *st;
+        g_tally_src_intercom_5024.last_rx_us = now;
         g_intercom_desk_confirmed = true;
+    } else {
+        g_tally_src_studio_5022.state = *st;
+        g_tally_src_studio_5022.last_rx_us = now;
+        if (g_intercom == nullptr) {
+            g_intercom_desk_confirmed = true;
+        }
     }
+    (void)resolve_android_tally_locked(now);
 }
 
 static void on_android_video_config_sync(const LV_VideoConfigSync* cfg, void* user_data) {
@@ -747,7 +808,7 @@ JNIEXPORT jstring JNICALL Java_com_lanvid_app_LanVidNative_nativeTallyPollJson(
             lv_tally_intercom_poll(g_intercom);
         }
         if (g_ti || g_intercom) {
-            st = g_last_tally;
+            st = resolve_android_tally_locked(jni_mono_us());
             vc = g_last_vcfg;
             has_vc = g_has_vcfg;
             gs = g_last_group_sync;

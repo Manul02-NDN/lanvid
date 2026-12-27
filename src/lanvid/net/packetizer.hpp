@@ -15,6 +15,7 @@ struct PacketizerConfig {
     bool enable_crc = true;
     uint16_t fec_group_size = 0; // 0 = FEC disabled; >0 (e.g. 6 or 8) = 1 XOR parity per group
     uint8_t extra_flags = 0;     // optional codec_id bits + kFlagKeyFrame / kFlagCodecConfig
+    uint16_t stream_id = 0;      // 0 = legacy LVSP v1; 1..127 = multi-stream demux ID
 };
 
 // Emits data packets (and XOR FEC parity packets when fec_group_size > 0) for `slice_data`.

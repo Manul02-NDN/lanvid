@@ -155,7 +155,8 @@ object LanVidNative {
         vStride: Int,
         uvPixelStride: Int,
         rotationDeg: Int,
-        mirrorH: Boolean
+        mirrorH: Boolean,
+        timestampUs: Long = 0L
     ): Boolean
 
     @JvmStatic external fun nativePushRgba(
@@ -169,7 +170,8 @@ object LanVidNative {
         pcm: ShortArray,
         numFrames: Int,
         sampleRate: Int,
-        channels: Int
+        channels: Int,
+        timestampUs: Long = 0L
     ): Boolean
 
     // Gate M5.2 Production ULLC v12.2 LVSP Server & Live Transmitter

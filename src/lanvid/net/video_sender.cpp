@@ -26,6 +26,7 @@ UdpSender::UdpSender(const SenderConfig& cfg)
       user_max_bitrate_kbps_(cfg.bitrate_kbps > 0 ? cfg.bitrate_kbps : 8000u),
       enc_backend_name_(std::string("LanVid DCT (") + dct_kernels_best().name + ")"),
       aq_(cfg.adaptive),
+      stream_id_(cfg.stream_id <= 127u ? cfg.stream_id : 0u),
       fec_group_size_(cfg.fec_group_size),
       sim_loss_pct_(cfg.sim_loss_pct) {
     if (cfg_.bitrate_kbps > 0) {
@@ -201,6 +202,7 @@ void UdpSender::send_encoded_slice(uint32_t frame_id, uint32_t capture_ts_us, in
     }
     pcfg.fec_group_size = fec_g;
     pcfg.extra_flags = extra_flags;
+    pcfg.stream_id = stream_id_.load(std::memory_order_relaxed);
 
     const bool is_loopback = (reinterpret_cast<const uint8_t*>(&dst_.ipv4_be)[0] == 127u);
     const size_t est_frags = (size + 1300) / 1300;
@@ -475,6 +477,7 @@ bool UdpSender::send_audio_raw(uint32_t audio_seq_id, uint32_t timestamp_us, con
     h.flags = cfg_.enable_crc ? kFlagHasCrc : 0;
     h.frame_id = audio_seq_id;
     h.timestamp_us = timestamp_us;
+    h.stream_id = stream_id_.load(std::memory_order_relaxed);
     h.seq = uint16_t(audio_seq_id);
     h.payload_size = uint16_t(payload_len);
 

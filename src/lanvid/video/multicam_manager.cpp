@@ -16,6 +16,7 @@
 #include "net/packet.hpp"
 #include "net/video_receiver.hpp"
 #include "common/udp_socket.hpp"
+#include "lanvid/lv_chronosync_shm.h"
 
 namespace lv {
 
@@ -35,12 +36,15 @@ struct MultiCamManager::Slot {
     bool bound = false;
     uint32_t ip_be = 0;
     uint16_t port = 0;
+    uint16_t stream_id = 0;            // LVSP wire stream_id (0 = legacy, 1..127 = multi-stream)
     uint64_t last_pkt_us = 0;          // last datagram from the bound sender (demux thread)
     std::string pinned_ip;
     uint16_t listen_port = 0;
     std::vector<Endpoint> relay_dsts;  // raw UDP fan-out targets (zero-transcode mirror to other apps)
+    std::mutex ingest_mu;              // per-slot ingest/service lock (keeps heavy CRC/FEC/assembly off slots_mu_)
     std::atomic<bool> bound_atomic{false};
     std::atomic<uint32_t> ip_be_atomic{0};
+    std::atomic<uint16_t> stream_id_atomic{0};
     std::atomic<uint64_t> rx_bytes_atomic{0};
     std::atomic<bool> has_audio_atomic{false};
     std::atomic<double> audio_target_ms{40.0};
@@ -185,6 +189,7 @@ bool MultiCamManager::start(const MultiCamConfig& cfg) {
             bus_.heartbeat();
         }
     }
+    (void)lv_chronosync_open(&csync_shm_, 1);
     if (cfg_.port_mode == MultiCamPortMode::kSingleDemux) {
         demux_sock_ = std::make_unique<UdpSocket>();
         if (!demux_sock_->open() || !demux_sock_->bind(cfg_.bind_ip, cfg_.base_port)) {
@@ -229,8 +234,10 @@ void MultiCamManager::stop() {
         for (auto& s : slots_) {
             if (!s) continue;
             s->bound = false;
+            s->stream_id = 0;
             s->bound_atomic.store(false, std::memory_order_release);
             s->ip_be_atomic.store(0, std::memory_order_release);
+            s->stream_id_atomic.store(0, std::memory_order_release);
             s->has_audio_atomic.store(false, std::memory_order_release);
             std::lock_guard<std::mutex> rlk(s->rx_mu);
             if (s->rx) {
@@ -257,6 +264,7 @@ void MultiCamManager::stop() {
             bus_.close();
         }
     }
+    lv_chronosync_close(&csync_shm_);
     running_.store(false, std::memory_order_release);
 }
 
@@ -314,25 +322,93 @@ bool MultiCamManager::ensure_receiver(uint32_t i) {
     return true;
 }
 
-int MultiCamManager::slot_for_sender(uint32_t ip_be, uint16_t port, bool allow_assign) {
-    // exact match (same phone, same socket)
-    for (auto& s : slots_)
-        if (s->bound && s->ip_be == ip_be && s->port == port) return int(s->index);
-    // same phone reconnected from a new source port (its old stream has been silent > 500 ms), or a slot
-    // pinned to this IP. Several active cameras behind one IP (NAT, emulators, tests) keep separate slots.
+inline uint16_t peek_lvsp_stream_id(const uint8_t* data, size_t len) {
+    if (!data || len < kPacketHeaderSize) return 0u;
+    if (data[0] != kMagic0 || data[1] != kMagic1) return 0u;
+    const uint16_t raw_ts = uint16_t(data[14]) | (uint16_t(data[15]) << 8u);
+    if ((raw_ts & 0x8000u) != 0u) {
+        return uint16_t((raw_ts >> 8u) & 0x7Fu);
+    }
+    return 0u;
+}
+
+int MultiCamManager::slot_for_sender(uint32_t ip_be, uint16_t port, uint16_t stream_id, bool allow_assign) {
     const std::string ip = ip_string(ip_be);
     const uint64_t now = now_us();
+
+    // 1. Explicit LVSP stream_id (1..127): key strictly on (ip_be, stream_id).
+    // NEVER fall back to IP-only or hijack/merge another stream_id from the same IP after silence!
+    if (stream_id != 0u) {
+        for (auto& s : slots_) {
+            if (s->bound && s->ip_be == ip_be && s->stream_id == stream_id) {
+                if (s->port != port) {
+                    s->port = port;
+                    if (auto rx = slot_rx_snapshot(s.get())) rx->reset_stream();
+                    {
+                        std::lock_guard<std::mutex> plk(s->pub_mu);
+                        s->playout.reset();
+                        s->playout_pub_seq = 0;
+                    }
+                }
+                s->last_pkt_us = now;
+                return int(s->index);
+            }
+        }
+        if (!allow_assign || !cfg_.auto_assign) return -1;
+        // Prefer an unbound slot pinned to this IP, otherwise the first free unpinned slot.
+        for (auto& s : slots_) {
+            if (!s->bound && !s->pinned_ip.empty() && s->pinned_ip == ip) {
+                s->bound = true;
+                s->ip_be = ip_be;
+                s->port = port;
+                s->stream_id = stream_id;
+                s->last_pkt_us = now;
+                s->ip_be_atomic.store(ip_be, std::memory_order_release);
+                s->stream_id_atomic.store(stream_id, std::memory_order_release);
+                s->bound_atomic.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(s->info_mu);
+                    if (s->source_name.empty()) s->source_name = ip + "#" + std::to_string(stream_id);
+                }
+                return int(s->index);
+            }
+        }
+        for (auto& s : slots_) {
+            if (!s->bound && s->pinned_ip.empty()) {
+                s->bound = true;
+                s->ip_be = ip_be;
+                s->port = port;
+                s->stream_id = stream_id;
+                s->last_pkt_us = now;
+                s->ip_be_atomic.store(ip_be, std::memory_order_release);
+                s->stream_id_atomic.store(stream_id, std::memory_order_release);
+                s->bound_atomic.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(s->info_mu);
+                    if (s->source_name.empty()) s->source_name = ip + "#" + std::to_string(stream_id);
+                }
+                return int(s->index);
+            }
+        }
+        return -1;
+    }
+
+    // 2. Legacy LVSP v1 (stream_id == 0): exact match on (ip_be, port, stream_id == 0).
+    for (auto& s : slots_)
+        if (s->bound && s->stream_id == 0u && s->ip_be == ip_be && s->port == port) return int(s->index);
+    // Legacy reconnect only onto slots that also have stream_id == 0.
     for (auto& s : slots_) {
-        const bool reconnect = s->bound && s->ip_be == ip_be && age_us(now, s->last_pkt_us) > 500'000;
+        const bool reconnect = s->bound && s->stream_id == 0u && s->ip_be == ip_be &&
+                               age_us(now, s->last_pkt_us) > 500'000;
         if (reconnect || (!s->bound && !s->pinned_ip.empty() && s->pinned_ip == ip)) {
             s->bound = true;
             s->ip_be = ip_be;
             s->port = port;
+            s->stream_id = 0u;
             s->last_pkt_us = now;
             s->ip_be_atomic.store(ip_be, std::memory_order_release);
+            s->stream_id_atomic.store(0u, std::memory_order_release);
             s->bound_atomic.store(true, std::memory_order_release);
-            // Reset receiver assembler / audio seq / playout clock so a restarted sender (frame_id=0)
-            // locks on immediately instead of dropping every packet as "late"!
             if (auto rx = slot_rx_snapshot(s.get())) rx->reset_stream();
             {
                 std::lock_guard<std::mutex> plk(s->pub_mu);
@@ -348,7 +424,10 @@ int MultiCamManager::slot_for_sender(uint32_t ip_be, uint16_t port, bool allow_a
             s->bound = true;
             s->ip_be = ip_be;
             s->port = port;
+            s->stream_id = 0u;
+            s->last_pkt_us = now;
             s->ip_be_atomic.store(ip_be, std::memory_order_release);
+            s->stream_id_atomic.store(0u, std::memory_order_release);
             s->bound_atomic.store(true, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lk(s->info_mu);
@@ -361,16 +440,27 @@ int MultiCamManager::slot_for_sender(uint32_t ip_be, uint16_t port, bool allow_a
 }
 
 void MultiCamManager::inject_datagram(const uint8_t* data, size_t len, uint32_t src_ip_be, uint16_t src_port) {
-    std::lock_guard<std::mutex> lk(slots_mu_);
     if (cfg_.port_mode != MultiCamPortMode::kSingleDemux) return;
-    const int si = slot_for_sender(src_ip_be, src_port, true);
-    if (si < 0 || !ensure_receiver(uint32_t(si))) return;
-    Endpoint ep;
-    ep.ipv4_be = src_ip_be;
-    ep.port = src_port;
-    slots_[si]->last_pkt_us = now_us();
-    slots_[si]->rx_bytes_atomic.fetch_add(uint64_t(len), std::memory_order_relaxed);
-    slots_[si]->rx->ingest_datagram(data, len, ep, now_us());
+    const uint16_t sid = peek_lvsp_stream_id(data, len);
+    Slot* slot = nullptr;
+    std::shared_ptr<UdpReceiver> rx;
+    const uint64_t now = now_us();
+    {
+        std::lock_guard<std::mutex> lk(slots_mu_);
+        const int si = slot_for_sender(src_ip_be, src_port, sid, true);
+        if (si < 0 || !ensure_receiver(uint32_t(si))) return;
+        slot = slots_[si].get();
+        slot->last_pkt_us = now;
+        slot->rx_bytes_atomic.fetch_add(uint64_t(len), std::memory_order_relaxed);
+        rx = slot_rx_snapshot(slot);
+    }
+    if (slot && rx) {
+        Endpoint ep;
+        ep.ipv4_be = src_ip_be;
+        ep.port = src_port;
+        std::lock_guard<std::mutex> ilk(slot->ingest_mu);
+        rx->ingest_datagram(data, len, ep, now);
+    }
 }
 
 void MultiCamManager::demux_loop() {
@@ -378,38 +468,63 @@ void MultiCamManager::demux_loop() {
     constexpr int kBatch = 128;
     std::vector<uint8_t> storage(size_t(kBatch) * 2048);
     RecvDatagram batch[kBatch];
+    struct RoutedPkt {
+        int slot_idx = -1;
+        std::shared_ptr<UdpReceiver> rx;
+        std::vector<Endpoint> relays;
+    };
+    RoutedPkt routed[kBatch];
     uint64_t next_house = 0;
     while (!stop_.load(std::memory_order_acquire)) {
         uint64_t now = 0;
         if (demux_sock_) {
-            // Drain up to 4 full batches (512 datagrams) back-to-back during multi-cam IDR bursts
-            // so macOS/Windows UDP recv buffers never overflow while publishing playout frames.
+            // Drain up to 4 full batches (512 datagrams) back-to-back during multi-cam IDR bursts.
+            // Resolve slot bindings under slots_mu_ only; perform heavy CRC/FEC/assembly outside slots_mu_!
             for (int burst = 0; burst < 4; ++burst) {
                 for (int k = 0; k < kBatch; ++k) batch[k] = {storage.data() + size_t(k) * 2048, 2048, 0, {}};
                 const int got = demux_sock_->recv_batch(batch, kBatch);
                 now = now_us();
                 if (got > 0) {
-                    std::lock_guard<std::mutex> lk(slots_mu_);
-                    for (int k = 0; k < got; ++k) {
-                        if (!batch[k].len) continue;
-                        const int si = slot_for_sender(batch[k].src.ipv4_be, batch[k].src.port, true);
-                        if (si < 0 || !ensure_receiver(uint32_t(si))) continue;
-                        slots_[si]->last_pkt_us = now;
-                        slots_[si]->rx_bytes_atomic.fetch_add(uint64_t(batch[k].len), std::memory_order_relaxed);
-                        if (!slots_[si]->relay_dsts.empty()) {
-                            for (const auto& rdst : slots_[si]->relay_dsts) {
-                                (void)demux_sock_->send_to(batch[k].data, batch[k].len, rdst);
-                            }
+                    {
+                        std::lock_guard<std::mutex> lk(slots_mu_);
+                        for (int k = 0; k < got; ++k) {
+                            routed[k].slot_idx = -1;
+                            routed[k].rx.reset();
+                            routed[k].relays.clear();
+                            if (!batch[k].len) continue;
+                            const uint16_t sid = peek_lvsp_stream_id(batch[k].data, batch[k].len);
+                            const int si = slot_for_sender(batch[k].src.ipv4_be, batch[k].src.port, sid, true);
+                            if (si < 0 || !ensure_receiver(uint32_t(si))) continue;
+                            Slot* s = slots_[si].get();
+                            s->last_pkt_us = now;
+                            s->rx_bytes_atomic.fetch_add(uint64_t(batch[k].len), std::memory_order_relaxed);
+                            routed[k].slot_idx = si;
+                            routed[k].rx = slot_rx_snapshot(s);
+                            if (!s->relay_dsts.empty()) routed[k].relays = s->relay_dsts;
                         }
-                        slots_[si]->rx->ingest_datagram(batch[k].data, batch[k].len, batch[k].src, now);
+                    }
+                    // Heavy CRC/FEC/frame assembly & relay fan-out happen strictly outside slots_mu_!
+                    for (int k = 0; k < got; ++k) {
+                        if (routed[k].slot_idx < 0 || !routed[k].rx) continue;
+                        for (const auto& rdst : routed[k].relays) {
+                            (void)demux_sock_->send_to(batch[k].data, batch[k].len, rdst);
+                        }
+                        Slot* s = slots_[size_t(routed[k].slot_idx)].get();
+                        std::lock_guard<std::mutex> ilk(s->ingest_mu);
+                        routed[k].rx->ingest_datagram(batch[k].data, batch[k].len, batch[k].src, now);
+                        routed[k].rx.reset();
                     }
                 }
                 if (got < kBatch) break;
             }
-            {
-                std::lock_guard<std::mutex> lk(slots_mu_);
-                for (auto& s : slots_)
-                    if (s->rx) s->rx->service(now);
+            // Service per-slot timers / FEC / feedback strictly outside slots_mu_.
+            for (size_t i = 0; i < slots_.size(); ++i) {
+                Slot* s = slots_[i].get();
+                if (!s) continue;
+                if (auto rx = slot_rx_snapshot(s)) {
+                    std::lock_guard<std::mutex> ilk(s->ingest_mu);
+                    rx->service(now);
+                }
             }
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
@@ -476,21 +591,24 @@ void MultiCamManager::publish_slot_playout(uint32_t i, uint64_t now) const {
     const bool to_vcam = bus_.is_open() && i < kVideoBusCameraSlots && i < vcam_n;
     const bool to_pgm = bus_.is_open() && int(i) == program_slot();
     if (to_vcam || to_pgm) {
-        std::lock_guard<std::mutex> lk(bus_mu_);
         const uint32_t w = uint32_t(out->width), h = uint32_t(out->height);
         const uint32_t fps100 = uint32_t(cur_fps * 100.0);
         if (w * h <= 1920u * 1080u) {
+            std::lock_guard<std::mutex> lk(bus_mu_);
             if (to_vcam) bus_.publish(i, VideoBusFormat::kBGRA, w, h, out->data.data(), uint32_t(out->stride), now, fps100);
             if (to_pgm)
                 bus_.publish(kVideoBusProgramSlot, VideoBusFormat::kBGRA, w, h, out->data.data(), uint32_t(out->stride), now,
                              fps100);
         } else {
+            // Convert BGRA -> NV12 strictly outside bus_mu_ / slots_mu_!
             const uint32_t ew = w & ~1u, eh = h & ~1u;
-            nv12_scratch_.resize(size_t(ew) * eh * 3 / 2);
-            video_bus_bgra_to_nv12(out->data.data(), ew, eh, uint32_t(out->stride), nv12_scratch_.data(), ew);
-            if (to_vcam) bus_.publish(i, VideoBusFormat::kNV12, ew, eh, nv12_scratch_.data(), ew, now, fps100);
+            static thread_local std::vector<uint8_t> tl_nv12;
+            tl_nv12.resize(size_t(ew) * eh * 3 / 2);
+            video_bus_bgra_to_nv12(out->data.data(), ew, eh, uint32_t(out->stride), tl_nv12.data(), ew);
+            std::lock_guard<std::mutex> lk(bus_mu_);
+            if (to_vcam) bus_.publish(i, VideoBusFormat::kNV12, ew, eh, tl_nv12.data(), ew, now, fps100);
             if (to_pgm)
-                bus_.publish(kVideoBusProgramSlot, VideoBusFormat::kNV12, ew, eh, nv12_scratch_.data(), ew, now, fps100);
+                bus_.publish(kVideoBusProgramSlot, VideoBusFormat::kNV12, ew, eh, tl_nv12.data(), ew, now, fps100);
         }
     }
 }
@@ -611,8 +729,33 @@ void MultiCamManager::on_frame(uint32_t i, const CompletedFrame& cf) {
             s->fps_t0 = now;
             s->fps_n = 0;
         }
-        if (UdpReceiver* r = s->rx_raw.load(std::memory_order_acquire))
+        if (UdpReceiver* r = s->rx_raw.load(std::memory_order_acquire)) {
             s->latency_ms = std::max(0.0, r->estimate_latency_ms(cf.complete_time_us, cf.sender_timestamp_us));
+            if (r->has_sync_offset()) {
+                s->playout.set_external_sync_offset_us(r->sync_offset_us(), true);
+            }
+            if (csync_shm_.view && i < LV_CHRONOSYNC_MAX_STREAMS) {
+                LvChronoSyncStream entry{};
+                entry.stream_id = s->stream_id_atomic.load(std::memory_order_relaxed);
+                entry.active = 1u;
+                entry.heartbeat_ns = now * 1000ull;
+                entry.measured_pipeline_latency_ns = uint64_t(std::max(0.0, s->latency_ms) * 1e6);
+                entry.last_capture_qpc_ns = uint64_t(cf.sender_timestamp_us) * 1000ull;
+                entry.clock_offset_tx_to_rx_ns = r->sync_offset_us() * 1000ll;
+                entry.min_rtt_ns = uint64_t(r->clock_sync().min_rtt_us) * 1000ull;
+                entry.fps_num = uint32_t(std::max(1.0, s->fps) * 100.0);
+                entry.fps_den = 100u;
+                lv_chronosync_write_stream(csync_shm_.view, i, &entry);
+                LvChronoSyncShm snap{};
+                if (lv_chronosync_read_snapshot(csync_shm_.view, &snap)) {
+                    const uint64_t horizon_ns = lv_chronosync_effective_horizon_ns(&snap, now * 1000ull);
+                    if (horizon_ns > 0ull) {
+                        s->playout.set_group_horizon_us(horizon_ns / 1000ull);
+                        r->audio_buffer().set_group_horizon_ms(double(horizon_ns) / 1e6);
+                    }
+                }
+            }
+        }
     }
     s->decoded_w.store(img.width, std::memory_order_relaxed);
     s->decoded_h.store(img.height, std::memory_order_relaxed);
@@ -974,6 +1117,7 @@ MultiCamSlotInfo MultiCamManager::slot_info(uint32_t i) const {
     const bool is_bound = s->bound_atomic.load(std::memory_order_acquire);
     const uint32_t ip_be = s->ip_be_atomic.load(std::memory_order_relaxed);
     info.bound = is_bound;
+    info.stream_id = is_bound ? s->stream_id_atomic.load(std::memory_order_relaxed) : 0u;
     info.sender_ip = is_bound ? ip_string(ip_be) : "";
     {
         std::lock_guard<std::mutex> lk(s->info_mu);
@@ -1077,8 +1221,10 @@ void MultiCamManager::release_slot(uint32_t i) {
         s->bound = false;
         s->ip_be = 0;
         s->port = 0;
+        s->stream_id = 0;
         s->bound_atomic.store(false, std::memory_order_release);
         s->ip_be_atomic.store(0, std::memory_order_release);
+        s->stream_id_atomic.store(0, std::memory_order_release);
         s->rx_bytes_atomic.store(0, std::memory_order_release);
         s->has_audio_atomic.store(false, std::memory_order_release);
         if (cfg_.port_mode == MultiCamPortMode::kSingleDemux) {  // fresh receiver for the next phone

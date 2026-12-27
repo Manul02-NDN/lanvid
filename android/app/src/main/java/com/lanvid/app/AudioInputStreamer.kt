@@ -135,7 +135,15 @@ class AudioInputStreamer {
                                     maxGapMs = 0L
                                     reportMs = now
                                 }
-                                LanVidNative.nativePushAudioPcm16(pcm, frames, sampleRate, channels)
+                                val audioTs = android.media.AudioTimestamp()
+                                val audioPtsUs = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N &&
+                                    recorder.getTimestamp(audioTs, android.media.AudioTimestamp.TIMEBASE_MONOTONIC) == android.media.AudioRecord.SUCCESS &&
+                                    audioTs.nanoTime > 0L) {
+                                    audioTs.nanoTime / 1000L
+                                } else {
+                                    System.nanoTime() / 1000L
+                                }
+                                LanVidNative.nativePushAudioPcm16(pcm, frames, sampleRate, channels, audioPtsUs)
                                 if (tapEnabled) {
                                     // Non-blocking: a slow intercom never delays the programme audio.
                                     tapQueue.offer(FloatArray(frames) { i -> (pcm[2 * i] + pcm[2 * i + 1]) / 65536f })

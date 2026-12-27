@@ -7,10 +7,6 @@
 #include <cstring>
 #include <thread>
 
-#ifdef CL_HAVE_OPUS
-#include <opus.h>
-#endif
-
 #include "common/clock.hpp"
 #include "common/rt_thread.hpp"
 #include "common/network_interfaces.hpp"
@@ -526,16 +522,7 @@ void PersonalMonitorServer::set_multichannel_flow(bool enabled, uint8_t flow_cha
 }
 
 void PersonalMonitorServer::destroy_slot_flow_codecs_locked(ClientSlot& s) {
-#ifdef CL_HAVE_OPUS
-    for (auto& enc : s.flow_opus) {
-        if (enc) {
-            opus_encoder_destroy(reinterpret_cast<OpusEncoder*>(enc));
-            enc = nullptr;
-        }
-    }
-#else
     s.flow_opus.fill(nullptr);
-#endif
     s.flow_opus_bps = 0;
 }
 
@@ -579,77 +566,14 @@ void PersonalMonitorServer::emit_monitor_flow_locked(ClientSlot& s, int slot_idx
 
     const bool lossless = (s.bitrate_kbps == kMonitorBitrateLossless);
     AudioFormat2 wire_fmt = lossless ? AudioFormat2::kPcm24Packed : AudioFormat2::kPcm16;
-    const int target_bps_per_ch =
-        lossless ? 0 : std::clamp<int>(int(s.bitrate_kbps) * 1000 / std::max<int>(2, flow_ch), 48000, 256000);
-    bool use_opus = false;
-#ifdef CL_HAVE_OPUS
-    if (!lossless && sample_rate_ == 48000 && (samples == 120 || samples == 240)) {
-        use_opus = true;
-        wire_fmt = AudioFormat2::kOpus;
-    }
-#endif
 
     std::array<std::vector<uint8_t>, kMaxMonitorFlowChannels> enc_bufs;
     const uint8_t* ch_ptrs[kMaxMonitorFlowChannels]{};
     uint16_t ch_lens[kMaxMonitorFlowChannels]{};
     uint8_t packed_count = 0;
 
-    // Encode uniformly across all active channels in this packet so wire_fmt is never mixed mid-packet.
-    bool all_opus_ok = false;
-#ifdef CL_HAVE_OPUS
-    if (use_opus) {
-        all_opus_ok = true;
-        for (uint8_t c = 0; c < flow_ch; ++c) {
-            if (((send_mask >> c) & 1u) == 0u) continue;
-            const float* src = s.flow_stage[c].data();
-            auto& out = enc_bufs[packed_count];
-            auto*& enc = s.flow_opus[c];
-            if (!enc) {
-                int err = OPUS_OK;
-                OpusEncoder* oe = opus_encoder_create(48000, 1, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err);
-                if (oe && err == OPUS_OK) {
-                    opus_encoder_ctl(oe, OPUS_SET_COMPLEXITY(5));
-                    opus_encoder_ctl(oe, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
-                    opus_encoder_ctl(oe, OPUS_SET_BANDWIDTH(OPUS_BANDWIDTH_FULLBAND));
-                    opus_encoder_ctl(oe, OPUS_SET_LSB_DEPTH(24));
-                    opus_encoder_ctl(oe, OPUS_SET_VBR(1));
-                    opus_encoder_ctl(oe, OPUS_SET_VBR_CONSTRAINT(1));
-                    opus_encoder_ctl(oe, OPUS_SET_BITRATE(target_bps_per_ch));
-                    enc = oe;
-                }
-            }
-            if (!enc) {
-                all_opus_ok = false;
-                break;
-            }
-            auto* oe = reinterpret_cast<OpusEncoder*>(enc);
-            if (s.flow_opus_bps != target_bps_per_ch) {
-                for (uint8_t j = 0; j < kMaxMonitorFlowChannels; ++j) {
-                    if (s.flow_opus[j])
-                        opus_encoder_ctl(reinterpret_cast<OpusEncoder*>(s.flow_opus[j]),
-                                         OPUS_SET_BITRATE(target_bps_per_ch));
-                }
-                s.flow_opus_bps = target_bps_per_ch;
-            }
-            out.resize(256);
-            const int nb = opus_encode_float(oe, src, int(samples), out.data(), int(out.size()));
-            if (nb <= 0) {
-                all_opus_ok = false;
-                break;
-            }
-            out.resize(size_t(nb));
-            ch_ptrs[packed_count] = out.data();
-            ch_lens[packed_count] = uint16_t(out.size());
-            ++packed_count;
-        }
-        if (all_opus_ok) {
-            wire_fmt = AudioFormat2::kOpus;
-        } else {
-            packed_count = 0;
-        }
-    }
-#endif
-    if (!all_opus_ok) {
+    // Sovereign PCM24 (lossless) or PCM16 (compressed monitor flow) — zero third-party codecs.
+    {
         wire_fmt = lossless ? AudioFormat2::kPcm24Packed : AudioFormat2::kPcm16;
         for (uint8_t c = 0; c < flow_ch; ++c) {
             if (((send_mask >> c) & 1u) == 0u) continue;
@@ -1352,16 +1276,7 @@ std::string PersonalMonitorClient::secondary_nic_ip() const {
 }
 
 void PersonalMonitorClient::destroy_flow_decoders() {
-#ifdef CL_HAVE_OPUS
-    for (auto*& d : flow_opus_dec_) {
-        if (d) {
-            opus_decoder_destroy(reinterpret_cast<OpusDecoder*>(d));
-            d = nullptr;
-        }
-    }
-#else
     flow_opus_dec_.fill(nullptr);
-#endif
 }
 
 bool PersonalMonitorClient::connect(const std::string& server_ip, uint16_t server_port,
@@ -1722,27 +1637,7 @@ void PersonalMonitorClient::decode_flow_frame(const MonitorAudioFlowHeader& fh,
         ++slot;
 
         bool decoded = false;
-        if (fh.sample_format == AudioFormat2::kOpus) {
-#ifdef CL_HAVE_OPUS
-            auto*& dec_ptr = flow_opus_dec_[c];
-            if (!dec_ptr) {
-                int err = OPUS_OK;
-                OpusDecoder* od = opus_decoder_create(48000, 1, &err);
-                if (od && err == OPUS_OK) dec_ptr = od;
-            }
-            if (dec_ptr) {
-                const int n = opus_decode_float(reinterpret_cast<OpusDecoder*>(dec_ptr), src, int(slen),
-                                                flow_dec_scratch_.data(), int(fh.num_samples), 0);
-                if (n > 0) {
-                    if (uint32_t(n) < fh.num_samples) {
-                        std::fill(flow_dec_scratch_.begin() + n,
-                                  flow_dec_scratch_.begin() + fh.num_samples, 0.0f);
-                    }
-                    decoded = true;
-                }
-            }
-#endif
-        } else if (fh.sample_format == AudioFormat2::kPcm24Packed && slen >= fh.num_samples * 3u) {
+        if (fh.sample_format == AudioFormat2::kPcm24Packed && slen >= fh.num_samples * 3u) {
             for (uint32_t i = 0; i < fh.num_samples; ++i) {
                 int32_t v = int32_t(uint32_t(src[3 * i + 0]) | (uint32_t(src[3 * i + 1]) << 8) |
                                     (uint32_t(src[3 * i + 2]) << 16));

@@ -40,7 +40,11 @@ size_t write_packet(uint8_t* out, size_t cap, const PacketHeader& h, const uint8
     store_le32(out + 4, h.frame_id);
     store_le32(out + 8, h.timestamp_us);
     store_le16(out + 12, h.slice_id);
-    store_le16(out + 14, h.total_slices);
+    const uint16_t wire_ts =
+        (h.stream_id > 0u && h.stream_id <= 127u && h.total_slices <= 255u)
+            ? uint16_t(0x8000u | ((h.stream_id & 0x7Fu) << 8u) | (h.total_slices & 0xFFu))
+            : h.total_slices;
+    store_le16(out + 14, wire_ts);
     store_le16(out + 16, h.frag_index);
     store_le16(out + 18, h.frag_count);
     store_le16(out + 20, uint16_t(payload_len));
@@ -73,7 +77,14 @@ PacketParseStatus parse_packet(const uint8_t* dgram, size_t len, PacketHeader& h
     h.frame_id = load_le32(dgram + 4);
     h.timestamp_us = load_le32(dgram + 8);
     h.slice_id = load_le16(dgram + 12);
-    h.total_slices = load_le16(dgram + 14);
+    const uint16_t raw_ts = load_le16(dgram + 14);
+    if ((raw_ts & 0x8000u) != 0u) {
+        h.stream_id = uint16_t((raw_ts >> 8u) & 0x7Fu);
+        h.total_slices = uint16_t(raw_ts & 0xFFu);
+    } else {
+        h.stream_id = 0u;
+        h.total_slices = raw_ts;
+    }
     h.frag_index = load_le16(dgram + 16);
     h.frag_count = load_le16(dgram + 18);
     h.payload_size = load_le16(dgram + 20);

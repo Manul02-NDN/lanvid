@@ -584,10 +584,29 @@ public:
             out_image.allocate(display_w, display_h, order);
         }
 
-        ctx_->CopyResource(staging_rgb_.Get(), out_rgb_.Get());
+        const int wslot = staging_write_idx_;
+        ctx_->CopyResource(staging_rgb_[wslot].Get(), out_rgb_.Get());
+        staging_in_flight_[wslot] = true;
+        staging_write_idx_ = (wslot + 1) % kStagingRing;
 
+        // Poll oldest in-flight staging slot with D3D11_MAP_FLAG_DO_NOT_WAIT to avoid GPU pipeline stalls.
+        int rslot = staging_read_idx_;
+        if (!staging_in_flight_[rslot]) rslot = wslot;
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(ctx_->Map(staging_rgb_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+        HRESULT mhr = ctx_->Map(staging_rgb_[rslot].Get(), 0, D3D11_MAP_READ,
+                                D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (mhr == DXGI_ERROR_WAS_STILL_DRAWING) {
+            // Try any other in-flight slot that may already be ready, otherwise fallback drain.
+            for (int tries = 0; tries < 4 && mhr == DXGI_ERROR_WAS_STILL_DRAWING; ++tries) {
+                std::this_thread::yield();
+                mhr = ctx_->Map(staging_rgb_[rslot].Get(), 0, D3D11_MAP_READ,
+                                D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+            }
+            if (mhr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                mhr = ctx_->Map(staging_rgb_[rslot].Get(), 0, D3D11_MAP_READ, 0, &mapped);
+            }
+        }
+        if (FAILED(mhr)) return false;
 
         const auto* src = static_cast<const uint8_t*>(mapped.pData);
         const size_t row_bytes = size_t(display_w) * 4;
@@ -598,13 +617,20 @@ public:
                 std::memcpy(out_image.row(y), src + size_t(y) * size_t(mapped.RowPitch), row_bytes);
             }
         }
-        ctx_->Unmap(staging_rgb_.Get(), 0);
+        ctx_->Unmap(staging_rgb_[rslot].Get(), 0);
+        staging_in_flight_[rslot] = false;
+        staging_read_idx_ = (rslot + 1) % kStagingRing;
         return true;
     }
 
     void reset() {
         in_view_cache_.clear();
-        staging_rgb_.Reset();
+        for (int i = 0; i < kStagingRing; ++i) {
+            staging_rgb_[i].Reset();
+            staging_in_flight_[i] = false;
+        }
+        staging_write_idx_ = 0;
+        staging_read_idx_ = 0;
         out_view_.Reset();
         out_rgb_.Reset();
         vp_.Reset();
@@ -715,13 +741,19 @@ private:
         sdesc.Usage = D3D11_USAGE_STAGING;
         sdesc.BindFlags = 0;
         sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(dev_->CreateTexture2D(&sdesc, nullptr, &staging_rgb_))) {
-            reset();
-            return false;
+        for (int i = 0; i < kStagingRing; ++i) {
+            if (FAILED(dev_->CreateTexture2D(&sdesc, nullptr, &staging_rgb_[i]))) {
+                reset();
+                return false;
+            }
+            staging_in_flight_[i] = false;
         }
+        staging_write_idx_ = 0;
+        staging_read_idx_ = 0;
         return true;
     }
 
+    static constexpr int kStagingRing = 3;
     ID3D11Device* dev_ = nullptr;
     ID3D11DeviceContext* ctx_ = nullptr;
     ComPtr<ID3D11VideoDevice> vdev_;
@@ -730,7 +762,10 @@ private:
     ComPtr<ID3D11VideoProcessor> vp_;
     ComPtr<ID3D11Texture2D> out_rgb_;
     ComPtr<ID3D11VideoProcessorOutputView> out_view_;
-    ComPtr<ID3D11Texture2D> staging_rgb_;
+    ComPtr<ID3D11Texture2D> staging_rgb_[kStagingRing];
+    bool staging_in_flight_[kStagingRing]{};
+    int staging_write_idx_ = 0;
+    int staging_read_idx_ = 0;
     std::unordered_map<uint64_t, ComPtr<ID3D11VideoProcessorInputView>> in_view_cache_;
 
     int src_w_ = 0;
@@ -1471,11 +1506,16 @@ private:
                     return true;
                 }
 
-                // Compact NV12 DXVA staging readback (1.5 Bpp) + AVX2/SIMD BT.601 -> BGRA/RGBA.
+                // Compact NV12 DXVA 3-slot staging ring readback (1.5 Bpp) + D3D11_MAP_FLAG_DO_NOT_WAIT.
                 if (desc.Format == DXGI_FORMAT_NV12) {
-                    if (!staging_tex_ || staging_w_ != desc.Width || staging_h_ != desc.Height ||
+                    if (!staging_tex_[0] || staging_w_ != desc.Width || staging_h_ != desc.Height ||
                         staging_fmt_ != desc.Format) {
-                        staging_tex_.Reset();
+                        for (int i = 0; i < kStagingRing; ++i) {
+                            staging_tex_[i].Reset();
+                            staging_in_flight_[i] = false;
+                        }
+                        staging_write_idx_ = 0;
+                        staging_read_idx_ = 0;
                         D3D11_TEXTURE2D_DESC sdesc = desc;
                         sdesc.ArraySize = 1;
                         sdesc.MipLevels = 1;
@@ -1483,23 +1523,53 @@ private:
                         sdesc.MiscFlags = 0;
                         sdesc.Usage = D3D11_USAGE_STAGING;
                         sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                        if (SUCCEEDED(d3d_dev_->CreateTexture2D(&sdesc, nullptr, &staging_tex_))) {
+                        bool all_ok = true;
+                        for (int i = 0; i < kStagingRing; ++i) {
+                            if (FAILED(d3d_dev_->CreateTexture2D(&sdesc, nullptr, &staging_tex_[i]))) {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if (all_ok) {
                             staging_w_ = desc.Width;
                             staging_h_ = desc.Height;
                             staging_fmt_ = desc.Format;
+                        } else {
+                            for (int i = 0; i < kStagingRing; ++i) staging_tex_[i].Reset();
                         }
                     }
-                    if (staging_tex_) {
-                        d3d_ctx_->CopySubresourceRegion(staging_tex_.Get(), 0, 0, 0, 0, tex.Get(),
-                                                        subres, nullptr);
+                    if (staging_tex_[0]) {
+                        const int wslot = staging_write_idx_;
+                        d3d_ctx_->CopySubresourceRegion(staging_tex_[wslot].Get(), 0, 0, 0, 0,
+                                                        tex.Get(), subres, nullptr);
+                        staging_in_flight_[wslot] = true;
+                        staging_write_idx_ = (wslot + 1) % kStagingRing;
+
+                        int rslot = staging_read_idx_;
+                        if (!staging_in_flight_[rslot]) rslot = wslot;
                         D3D11_MAPPED_SUBRESOURCE mapped{};
-                        if (SUCCEEDED(
-                                d3d_ctx_->Map(staging_tex_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                        HRESULT mhr = d3d_ctx_->Map(staging_tex_[rslot].Get(), 0, D3D11_MAP_READ,
+                                                    D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+                        if (mhr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                            for (int tries = 0;
+                                 tries < 4 && mhr == DXGI_ERROR_WAS_STILL_DRAWING; ++tries) {
+                                std::this_thread::yield();
+                                mhr = d3d_ctx_->Map(staging_tex_[rslot].Get(), 0, D3D11_MAP_READ,
+                                                    D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+                            }
+                            if (mhr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                                mhr = d3d_ctx_->Map(staging_tex_[rslot].Get(), 0, D3D11_MAP_READ, 0,
+                                                    &mapped);
+                            }
+                        }
+                        if (SUCCEEDED(mhr)) {
                             const uint8_t* y_ptr = static_cast<const uint8_t*>(mapped.pData);
                             const int pitch = int(mapped.RowPitch);
                             const uint8_t* uv_ptr = y_ptr + size_t(desc.Height) * size_t(pitch);
                             nv12_to_packed_rgb(y_ptr, pitch, uv_ptr, pitch, w, h, order, out_image);
-                            d3d_ctx_->Unmap(staging_tex_.Get(), 0);
+                            d3d_ctx_->Unmap(staging_tex_[rslot].Get(), 0);
+                            staging_in_flight_[rslot] = false;
+                            staging_read_idx_ = (rslot + 1) % kStagingRing;
                             return true;
                         }
                     }
@@ -1600,7 +1670,12 @@ private:
             mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
         nv12_to_rgb_.reset();
-        staging_tex_.Reset();
+        for (int i = 0; i < kStagingRing; ++i) {
+            staging_tex_[i].Reset();
+            staging_in_flight_[i] = false;
+        }
+        staging_write_idx_ = 0;
+        staging_read_idx_ = 0;
         event_gen_.Reset();
         mft_.Reset();
         dxgi_mgr_.Reset();
@@ -1621,8 +1696,12 @@ private:
     ComPtr<ID3D11Device> d3d_dev_;
     ComPtr<ID3D11DeviceContext> d3d_ctx_;
     ComPtr<IMFDXGIDeviceManager> dxgi_mgr_;
+    static constexpr int kStagingRing = 3;
     D3D11Nv12ToRgbProcessor nv12_to_rgb_;
-    ComPtr<ID3D11Texture2D> staging_tex_;
+    ComPtr<ID3D11Texture2D> staging_tex_[kStagingRing];
+    bool staging_in_flight_[kStagingRing]{};
+    int staging_write_idx_ = 0;
+    int staging_read_idx_ = 0;
     UINT staging_w_ = 0;
     UINT staging_h_ = 0;
     DXGI_FORMAT staging_fmt_ = DXGI_FORMAT_UNKNOWN;

@@ -15,16 +15,19 @@ VERSION="$(cat "$HERE/VERSION" 2>/dev/null || echo "5.2.0")"
 
 MODE=""
 PREFIX="/usr/local"
+DIAG_OPT=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --auto)       MODE="auto"; shift ;;
+    --auto)           MODE="auto"; shift ;;
     --custom|--manual) MODE="custom"; shift ;;
-    --uninstall)  MODE="uninstall"; shift ;;
-    --check-only) MODE="check"; shift ;;
-    --prefix)     PREFIX="${2:-/usr/local}"; shift 2 ;;
-    --prefix=*)   PREFIX="${1#*=}"; shift ;;
-    -h|--help)    sed -n '2,9p' "$0"; exit 0 ;;
+    --uninstall)      MODE="uninstall"; shift ;;
+    --check-only)     MODE="check"; shift ;;
+    --diagnostics)    DIAG_OPT="1"; shift ;;
+    --no-diagnostics) DIAG_OPT="0"; shift ;;
+    --prefix)         PREFIX="${2:-/usr/local}"; shift 2 ;;
+    --prefix=*)       PREFIX="${1#*=}"; shift ;;
+    -h|--help)        sed -n '2,9p' "$0"; exit 0 ;;
     *) echo "[ERROR] Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -335,4 +338,29 @@ echo '[OK] LanVid & CrossLink Studio Suite removed cleanly.'
 UEOF
 chmod 0755 '$PREFIX/bin/lanvid-suite-uninstall'"
 
-echo "[OK] LanVid & CrossLink Studio Suite v${VERSION} installed successfully."
+echo "----------------------------------------------------------------"
+echo "  Діагностичні дані та покращення стабільності / Diagnostics"
+echo "  Локальний запис до 8 МБ (CPU/GPU/аудіо, затримки, XRUN, Crash BlackBox)."
+echo "  0% аудіо/відео контенту, 0 паролів, 0 зовнішніх серверів."
+echo "  Local-only diagnostics (<= 8 MB): zero A/V content, zero servers."
+echo "----------------------------------------------------------------"
+DIAG_ENABLED="${DIAG_OPT:-1}"
+if [ -z "$DIAG_OPT" ] && [ "$MODE" != "auto" ] && [ -t 0 ]; then
+  read -r -p "Збирати локальні технічні діагностичні дані (до 8 МБ)? / Enable local diagnostics? [Y/n]: " diag_ans
+  case "${diag_ans:-Y}" in
+    n|N|no|NO) DIAG_ENABLED="0" ;;
+    *)         DIAG_ENABLED="1" ;;
+  esac
+fi
+
+DIAG_DIR="$REAL_HOME/.config/LanVid"
+mkdir -p "$DIAG_DIR"
+cat > "$DIAG_DIR/diagnostics_policy.ini" <<DEOF
+[diagnostics]
+enabled=${DIAG_ENABLED}
+consent_shown=1
+quota_mb=8
+DEOF
+chown -R "$REAL_USER:$REAL_GROUP" "$DIAG_DIR" 2>/dev/null || true
+
+echo "[OK] LanVid & CrossLink Studio Suite v${VERSION} installed successfully (diagnostics=${DIAG_ENABLED})."

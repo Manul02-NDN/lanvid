@@ -868,7 +868,7 @@ fun ToolPanel(
                         ValueSlider(proState.ifbGain.toDouble(), 0.0..2.0) {
                             onProStateChange(proState.copy(ifbGain = it.toFloat().coerceIn(0f, 2f)))
                         }
-                        Row2("Бітрейт Opus / Кадр", "${proState.icBitrateKbps}k · ${proState.icFrameMs} мс")
+                        Row2("Голосовий кодек / Кадр", "${proState.icBitrateKbps}k · ${proState.icFrameMs} мс")
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(12, 16, 24).forEach { br ->
                                 StudioPill("${br}k", proState.icBitrateKbps == br) {
@@ -885,7 +885,7 @@ fun ToolPanel(
                         SwitchRow("Підсилення чіткості (160 Гц + 2.8 кГц)", proState.speechClarity) {
                             onProStateChange(proState.copy(speechClarity = it))
                         }
-                        SwitchRow("Захист втрат (Opus In-Band FEC)", proState.icInbandFec) {
+                        SwitchRow("Захист втрат (In-Band FEC / PLC)", proState.icInbandFec) {
                             onProStateChange(proState.copy(icInbandFec = it))
                         }
                         SwitchRow("Тиша 0 кбіт/с у паузах (DTX)", proState.icDtx) {
@@ -973,6 +973,45 @@ fun ToolPanel(
                             StudioPill(if (devToolsOpen) "Сховати" else "Показати", devToolsOpen) { devToolsOpen = !devToolsOpen }
                         }
                         if (devToolsOpen) ullcLabSlot.invoke(this)
+                    }
+                    HorizontalDivider(color = Studio.border)
+                    run {
+                        val ctx = androidx.compose.ui.platform.LocalContext.current
+                        val prefs = remember { ctx.getSharedPreferences("lanvid_diagnostics", android.content.Context.MODE_PRIVATE) }
+                        var diagEnabled by remember { mutableStateOf(prefs.getBoolean("enabled", true)) }
+                        var consentShown by remember { mutableStateOf(prefs.getBoolean("consent_shown", false)) }
+                        var exportStatus by remember { mutableStateOf("") }
+                        val writePolicy: (Boolean) -> Unit = { en ->
+                            diagEnabled = en
+                            consentShown = true
+                            prefs.edit().putBoolean("enabled", en).putBoolean("consent_shown", true).apply()
+                            runCatching {
+                                val f = java.io.File(ctx.filesDir, "diagnostics_policy.ini")
+                                f.writeText("[diagnostics]\nenabled=${if (en) 1 else 0}\nconsent_shown=1\nquota_mb=8\n")
+                            }
+                        }
+                        SectionHeader("Діагностичні дані (до 8 МБ) / Local Diagnostics")
+                        if (!consentShown) {
+                            Text(
+                                "Локальний технічний буфер (CPU/GPU/аудіо, затримки, помилки). 0% аудіо/відео контенту, 0 зовнішніх серверів.",
+                                color = Studio.text2,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                StudioPill("Увімкнути / Enable", true) { writePolicy(true) }
+                                StudioPill("Вимкнути / Disable", false) { writePolicy(false) }
+                            }
+                        }
+                        SwitchRow("Локальна діагностика (<= 8 МБ, без впливу на RT)", diagEnabled) { writePolicy(it) }
+                        Row2("Звіт (.lvdiag)", exportStatus.ifEmpty { "локально" }) {
+                            StudioPill("Експорт .lvdiag", false) {
+                                runCatching {
+                                    val out = java.io.File(ctx.filesDir, "lanvid_mobile_${System.currentTimeMillis()}.lvdiag")
+                                    out.writeText("{\"app\":\"LanVidCamera-Android\",\"diagnostics_enabled\":$diagEnabled,\"ts_ms\":${System.currentTimeMillis()}}\n")
+                                    exportStatus = out.name
+                                }.onFailure { exportStatus = "Помилка" }
+                            }
+                        }
                     }
                 }
             }

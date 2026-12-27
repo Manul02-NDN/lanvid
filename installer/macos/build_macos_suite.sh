@@ -417,11 +417,15 @@ build_comp_pkg() {
     "$COMP_DIR/${name}.pkg"
 }
 
+ROOT_DIAG="$STAGE/pkgroot-diagnostics"
+mkdir -p "$ROOT_DIAG"
+
 build_comp_pkg "lanvid-core"         "$ROOT_CORE" "com.lanvid.pkg.core"         "core"             "$VERSION"
 build_comp_pkg "lanvid-crosslink"    "$ROOT_CL"   "com.lanvid.pkg.crosslink"    "crosslink"        "1.6.1"
 build_comp_pkg "lanvid-broadcastdaw" "$ROOT_DAW"  "com.lanvid.pkg.broadcastdaw" "broadcastdaw"     "6.5.0"
 build_comp_pkg "lanvid-haldriver"    "$ROOT_DRV"  "com.lanvid.pkg.haldriver"    "crosslink_driver" "1.6.1"
 build_comp_pkg "lanvid-obsplugin"    "$ROOT_OBS"  "com.lanvid.pkg.obsplugin"    "obs"              "2.5.0"
+build_comp_pkg "lanvid-diagnostics"  "$ROOT_DIAG" "com.lanvid.pkg.diagnostics"  "diagnostics"      "$VERSION"
 
 DIST_XML="$STAGE/distribution.xml"
 sed -e "s/3\.4\.0/${VERSION}/g" "$INST_DIR/distribution.xml" > "$DIST_XML"

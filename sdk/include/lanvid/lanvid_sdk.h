@@ -95,6 +95,7 @@ LV_API int lv_sender_set_fec_group(LvSenderHandle* handle, int fec_group_size);
 LV_API int lv_sender_set_adaptive_quality(LvSenderHandle* handle, int enabled, int q_min, int q_max);
 LV_API int lv_sender_set_codec(LvSenderHandle* handle, int codec);
 LV_API int lv_sender_set_fps(LvSenderHandle* handle, double fps);
+LV_API int lv_sender_set_stream_id(LvSenderHandle* handle, uint16_t stream_id);
 
 /* Zero-re-encode Multi-Target UDP Fan-Out (send the same encoded video+audio to 1..8 apps simultaneously). */
 typedef struct LV_Endpoint {
