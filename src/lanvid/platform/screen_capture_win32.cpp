@@ -365,8 +365,11 @@ struct ScreenCapture::Impl {
                                       ptrdiff_t(cached_native.stride), out);
                 return true;
             }
-            // First frame or ring full drain: wait once for oldest slot.
-            mhr = ctx->Map(staging[rslot], 0, D3D11_MAP_READ, 0, &map);
+            // First frame or ring full drain: bounded non-spinning DO_NOT_WAIT + Sleep(1) poll.
+            for (int tries = 0; tries < 50 && mhr == DXGI_ERROR_WAS_STILL_DRAWING; ++tries) {
+                Sleep(1u);
+                mhr = ctx->Map(staging[rslot], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+            }
         }
         if (SUCCEEDED(mhr)) {
             if (cached_native.width != mon.width || cached_native.height != mon.height) {

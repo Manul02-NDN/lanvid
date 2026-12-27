@@ -17,11 +17,46 @@
 #include "common/platform.hpp"
 #include "net/packet.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace lv {
+
+namespace {
+int resolve_low_spec_sender_threads(int req_threads) noexcept {
+#if defined(_WIN32)
+    DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (cpus == 0u) {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        cpus = si.dwNumberOfProcessors;
+    }
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    uint64_t ram_mb = 0ull;
+    if (GlobalMemoryStatusEx(&ms)) {
+        ram_mb = static_cast<uint64_t>(ms.ullTotalPhys / (1024ull * 1024ull));
+    }
+    const bool low_spec = (cpus <= 2u) || (ram_mb > 0ull && ram_mb <= 4608ull);
+    if (low_spec) {
+        const int cap = (cpus <= 1u) ? 1 : 2;
+        return (req_threads <= 0 || req_threads > cap) ? cap : req_threads;
+    }
+#endif
+    return req_threads;
+}
+}  // namespace
 
 UdpSender::UdpSender(const SenderConfig& cfg)
     : cfg_(cfg),
-      pool_(cfg.threads),
+      pool_(resolve_low_spec_sender_threads(cfg.threads)),
       active_codec_(uint8_t(cfg.codec)),
       pipeline_profile_(cfg.pipeline_profile != 0u ? 1u : 0u),
       target_fps_(cfg.fps > 1.0 ? cfg.fps : 60.0),

@@ -162,10 +162,42 @@ ComPtr<IDXGIAdapter1> find_adapter_by_luid(const LUID& luid) {
     return nullptr;
 }
 
+// Low-spec UMA detection (Pentium / Celeron / dual-core <= 4.5 GB RAM + Intel/UMA DXGI[0]).
+static bool is_low_spec_host_win32() noexcept {
+    DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (cpus == 0u) {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        cpus = si.dwNumberOfProcessors;
+    }
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    uint64_t ram_mb = 0ull;
+    if (GlobalMemoryStatusEx(&ms)) {
+        ram_mb = static_cast<uint64_t>(ms.ullTotalPhys / (1024ull * 1024ull));
+    }
+    return (cpus <= 2u) || (ram_mb > 0ull && ram_mb <= 4608ull);
+}
+
+// Non-blocking D3D11_MAP_FLAG_DO_NOT_WAIT staging readback with Sleep(1) yield fallback
+// (eliminates 100% CPU busy-spin on legacy NVIDIA drivers caused by synchronous Map(..., 0, ...)).
+static HRESULT map_staging_nonblocking_win32(ID3D11DeviceContext* ctx, ID3D11Resource* res,
+                                             D3D11_MAPPED_SUBRESOURCE& mapped,
+                                             uint32_t max_wait_ms = 50u) noexcept {
+    if (!ctx || !res) return E_INVALIDARG;
+    for (uint32_t attempt = 0u; attempt <= max_wait_ms; ++attempt) {
+        const HRESULT hr = ctx->Map(res, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+        if (SUCCEEDED(hr)) return hr;
+        if (hr != DXGI_ERROR_WAS_STILL_DRAWING) return hr;
+        if (attempt < max_wait_ms) Sleep(1u);
+    }
+    return DXGI_ERROR_WAS_STILL_DRAWING;
+}
+
 // Picks the highest-capability hardware DXGI adapter with video support.
-// Respects explicit MFT_ENUM_ADAPTER_LUID when provided; otherwise ranks hardware adapters by
-// D3D feature level (e.g. DX12_1 VCN3+/QSV/NVENC over older DX12_0 cards) and Unified Memory (UMA)
-// for minimum CPU<->GPU texture transfer latency.
+// Respects explicit MFT_ENUM_ADAPTER_LUID when provided; on low-spec dual-GPU laptops
+// (<= 2 cores or <= 4.5 GB RAM), prefers DXGI[0] UMA to avoid legacy dGPU busy-spin
+// and Optimus cross-GPU copies; otherwise ranks hardware adapters by D3D feature level & UMA.
 ComPtr<IDXGIAdapter1> select_best_video_adapter(const LUID* preferred_luid) {
     if (preferred_luid) {
         if (auto exact = find_adapter_by_luid(*preferred_luid)) return exact;
@@ -181,6 +213,7 @@ ComPtr<IDXGIAdapter1> select_best_video_adapter(const LUID* preferred_luid) {
         D3D_FEATURE_LEVEL_11_0,
     };
 
+    const bool low_spec_host = is_low_spec_host_win32();
     ComPtr<IDXGIAdapter1> best;
     uint64_t best_score = 0;
 
@@ -201,6 +234,14 @@ ComPtr<IDXGIAdapter1> select_best_video_adapter(const LUID* preferred_luid) {
 
         ComPtr<ID3D11VideoDevice> vdev;
         if (FAILED(probe_dev.As(&vdev)) || !vdev) continue;
+
+        // Low-Spec UMA Tier: pin directly to DXGI[0] integrated UMA adapter when present.
+        if (low_spec_host && i == 0u) {
+            const uint64_t ded_mb = static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ull * 1024ull);
+            const uint64_t shr_mb = static_cast<uint64_t>(desc.SharedSystemMemory) / (1024ull * 1024ull);
+            const bool is_uma = ((desc.VendorId == 0x8086u) || (ded_mb < 256ull)) && (shr_mb >= 1024ull);
+            if (is_uma) return ad;
+        }
 
         D3D11_FEATURE_DATA_D3D11_OPTIONS2 opt2{};
         probe_dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &opt2, sizeof(opt2));
@@ -590,23 +631,12 @@ public:
         staging_in_flight_[wslot] = true;
         staging_write_idx_ = (wslot + 1) % kStagingRing;
 
-        // Poll oldest in-flight staging slot with D3D11_MAP_FLAG_DO_NOT_WAIT to avoid GPU pipeline stalls.
+        // Poll oldest in-flight staging slot with D3D11_MAP_FLAG_DO_NOT_WAIT to avoid GPU pipeline stalls
+        // and legacy driver 100% CPU busy-spin.
         int rslot = staging_read_idx_;
         if (!staging_in_flight_[rslot]) rslot = wslot;
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        HRESULT mhr = ctx_->Map(staging_rgb_[rslot].Get(), 0, D3D11_MAP_READ,
-                                D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-        if (mhr == DXGI_ERROR_WAS_STILL_DRAWING) {
-            // Try any other in-flight slot that may already be ready, otherwise fallback drain.
-            for (int tries = 0; tries < 4 && mhr == DXGI_ERROR_WAS_STILL_DRAWING; ++tries) {
-                std::this_thread::yield();
-                mhr = ctx_->Map(staging_rgb_[rslot].Get(), 0, D3D11_MAP_READ,
-                                D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-            }
-            if (mhr == DXGI_ERROR_WAS_STILL_DRAWING) {
-                mhr = ctx_->Map(staging_rgb_[rslot].Get(), 0, D3D11_MAP_READ, 0, &mapped);
-            }
-        }
+        const HRESULT mhr = map_staging_nonblocking_win32(ctx_, staging_rgb_[rslot].Get(), mapped, 50u);
         if (FAILED(mhr)) return false;
 
         const auto* src = static_cast<const uint8_t*>(mapped.pData);
@@ -1626,20 +1656,8 @@ private:
                         int rslot = staging_read_idx_;
                         if (!staging_in_flight_[rslot]) rslot = wslot;
                         D3D11_MAPPED_SUBRESOURCE mapped{};
-                        HRESULT mhr = d3d_ctx_->Map(staging_tex_[rslot].Get(), 0, D3D11_MAP_READ,
-                                                    D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-                        if (mhr == DXGI_ERROR_WAS_STILL_DRAWING) {
-                            for (int tries = 0;
-                                 tries < 4 && mhr == DXGI_ERROR_WAS_STILL_DRAWING; ++tries) {
-                                std::this_thread::yield();
-                                mhr = d3d_ctx_->Map(staging_tex_[rslot].Get(), 0, D3D11_MAP_READ,
-                                                    D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
-                            }
-                            if (mhr == DXGI_ERROR_WAS_STILL_DRAWING) {
-                                mhr = d3d_ctx_->Map(staging_tex_[rslot].Get(), 0, D3D11_MAP_READ, 0,
-                                                    &mapped);
-                            }
-                        }
+                        const HRESULT mhr = map_staging_nonblocking_win32(
+                            d3d_ctx_.Get(), staging_tex_[rslot].Get(), mapped, 50u);
                         if (SUCCEEDED(mhr)) {
                             const uint8_t* y_ptr = static_cast<const uint8_t*>(mapped.pData);
                             const int pitch = int(mapped.RowPitch);
