@@ -47,7 +47,7 @@ bool ed25519_verify_detached(const uint8_t pk[32], const uint8_t *msg, size_t ms
 
 namespace lanvid::updater {
 
-inline constexpr const char *kSuiteVersionDefault = "5.2.0";
+inline constexpr const char *kSuiteVersionDefault = "6.5.0";
 inline constexpr const char *kDefaultSuiteManifestUrl =
     "https://github.com/Manul02-NDN/lanvid/releases/latest/download/suite_release.manifest";
 inline constexpr const char *kDefaultSuiteDownloadBase =
@@ -84,7 +84,7 @@ struct SuiteManifest {
 
 struct UpdaterStatus {
     UpdateState state              = UpdateState::Idle;
-    bool        auto_check_enabled = true;
+    bool        auto_check_enabled = false; /* Local dev guard: never auto-pull GitHub CDN in background */
     bool        update_available   = false;
     bool        ed25519_verified   = false;
     bool        session_dismissed  = false;

@@ -71,6 +71,7 @@ message(STATUS "SDK Components [${_SDK_COMP_UPPER}]: LanVid(Video v${LANVID_SDK_
 
 # ---------------------------------------------------------------- Shared build options
 option(LANVID_SDK_CORE_ONLY "Build pure C ABI SDK core without OS capture/file-source extras" OFF)
+option(LANVID_BUILD_CHRONO_CONTROL "Build native Win32/Direct2D ChronoControl console on Windows" ON)
 option(LANVID_ENABLE_AVX2   "Enable runtime-dispatched x86_64 AVX2 codec kernels (LanVid)" ON)
 option(LANVID_ENABLE_SSE41  "Enable runtime-dispatched x86_64 SSE4.1/SSSE3 codec kernels (LanVid)" ON)
 option(LANVID_ENABLE_NEON   "Enable ARM64/Apple Silicon NEON codec kernels (LanVid)" ON)
@@ -529,6 +530,21 @@ if(_ENABLE_LANVID)
                COMMAND test_arch04a_sse41_dct_color_turbo
                WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lanvid/test_fs_utf8_cyrillic.cpp")
+      add_executable(test_fs_utf8_cyrillic
+        tests/lanvid/test_fs_utf8_cyrillic.cpp
+      )
+      target_include_directories(test_fs_utf8_cyrillic PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/sdk/include
+      )
+      if(WIN32)
+        target_link_libraries(test_fs_utf8_cyrillic PRIVATE shell32 ole32)
+      endif()
+      lanvid_set_flags(test_fs_utf8_cyrillic)
+      add_test(NAME test_fs_utf8_cyrillic
+               COMMAND test_fs_utf8_cyrillic
+               WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    endif()
   endif()
 
   # Isolated ULLC Lab target (raw 1080p60 capture + paced HW replay harness, disabled by default)
@@ -912,3 +928,11 @@ if(_ENABLE_CROSSLINK)
     )
   endif()
 endif() # _ENABLE_CROSSLINK
+
+# ==============================================================================
+# DESKTOP CONSOLE: ChronoControl (Sovereign Win32 + Direct2D Xeon Controller)
+# ==============================================================================
+if(WIN32 AND LANVID_BUILD_CHRONO_CONTROL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/apps/chrono_control/CMakeLists.txt")
+  add_subdirectory(apps/chrono_control)
+endif()
+

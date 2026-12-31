@@ -31,7 +31,7 @@ $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not $Version) {
-  $Version = "5.4.1"
+  $Version = "6.5.0"
 }
 if (-not $OutDir)       { $OutDir = Join-Path $Root "dist\suite" }
 if (-not $MonitorDir)   { $MonitorDir = Join-Path (Split-Path -Parent $Root) "LanVid-Monitor" }
@@ -57,7 +57,7 @@ New-Item -ItemType Directory -Force -Path `
   "$Stage\Monitor", "$Stage\Sender", "$Stage\Intercom", `
   "$Stage\OBS", "$Stage\OBS\platforms", "$Stage\OBS\styles", `
   "$Stage\OBSPlugin\bin\64bit", "$Stage\OBSPlugin\data", `
-  "$Stage\CrossLink", "$Stage\BroadcastDAW", `
+  "$Stage\CrossLink", "$Stage\ChronoControl", "$Stage\BroadcastDAW", `
   "$Stage\SDK\LanVidSDK", "$Stage\SDK\CrossLinkSDK", `
   "$Stage\Mobile", "$Stage\Bin", "$Stage\Redist" | Out-Null
 
@@ -136,6 +136,11 @@ if ($PrebuiltAppsDir -and (Test-Path $PrebuiltAppsDir)) {
   foreach ($f in @("CrossLinkStudio.exe","crosslink_node.exe","CrossLinkAsioV2.dll")) {
     Copy-Item -Force "$PrebuiltAppsDir\CrossLink\$f" "$Stage\CrossLink\$f"
   }
+  if (Test-Path "$PrebuiltAppsDir\ChronoControl\ChronoControl.exe") {
+    Copy-Item -Force "$PrebuiltAppsDir\ChronoControl\ChronoControl.exe" "$Stage\ChronoControl\ChronoControl.exe"
+  } elseif (Test-Path "$PrebuiltAppsDir\ChronoControl.exe") {
+    Copy-Item -Force "$PrebuiltAppsDir\ChronoControl.exe" "$Stage\ChronoControl\ChronoControl.exe"
+  }
   if (Test-Path "$CrossLinkDir\README.md") { Copy-Item "$CrossLinkDir\README.md" "$Stage\CrossLink\" }
   if (Test-Path "$PrebuiltAppsDir\BroadcastDAW\BroadcastDAW.exe") {
     Copy-Item -Recurse -Force "$PrebuiltAppsDir\BroadcastDAW\*" "$Stage\BroadcastDAW\"
@@ -177,6 +182,7 @@ cmake -S $Root -B "$BuildRoot\sdk-build" -G Ninja `
   -DCMAKE_BUILD_TYPE=Release `
   -DLANVID_SDK_COMPONENTS=ALL `
   -DLANVID_SDK_CORE_ONLY=ON `
+  -DLANVID_BUILD_CHRONO_CONTROL=ON `
   -DLANVID_BUILD_SHARED=ON `
   -DLANVID_BUILD_TESTS=OFF `
   "-DCMAKE_INSTALL_PREFIX=$SdkInstall"
@@ -185,6 +191,13 @@ cmake --build "$BuildRoot\sdk-build" --parallel
 if ($LASTEXITCODE -ne 0) { throw "SDK build failed" }
 cmake --install "$BuildRoot\sdk-build"
 if ($LASTEXITCODE -ne 0) { throw "SDK install failed" }
+if (Test-Path "$BuildRoot\sdk-build\apps\chrono_control\ChronoControl.exe") {
+  Copy-Item -Force "$BuildRoot\sdk-build\apps\chrono_control\ChronoControl.exe" "$Stage\ChronoControl\ChronoControl.exe"
+  & "$Stage\ChronoControl\ChronoControl.exe" --self-test
+  if ($LASTEXITCODE -ne 0) { throw "ChronoControl.exe --self-test failed!" }
+} else {
+  throw "ChronoControl.exe missing after SDK build!"
+}
 
 # Stage LanVid Video SDK
 New-Item -ItemType Directory -Force -Path `

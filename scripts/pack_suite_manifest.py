@@ -109,6 +109,8 @@ def main() -> int:
     ap.add_argument("--key-hex", default="", help="64-hex Ed25519 seed (or SUITE_SIGNING_KEY env)")
     ap.add_argument("--dir", required=True, help="Directory containing release artifacts")
     ap.add_argument("--out", required=True, help="Output manifest path")
+    ap.add_argument("--sha256sums-in", default="", help="Optional SHA256SUMS.txt path to detached-sign")
+    ap.add_argument("--sha256sums-sig", default="", help="Optional output path for SHA256SUMS.txt.ed25519")
     args = ap.parse_args()
 
     key_hex = (args.key_hex or os.environ.get("SUITE_SIGNING_KEY", "")).strip()
@@ -127,8 +129,9 @@ def main() -> int:
         "macos_arm64_dmg":[f"LanVid-Suite-v{v}-macOS.dmg", "LanVid-Suite-macOS.dmg"],
         "linux_x64_run":  [f"LanVid-Suite-v{v}-Linux-x86_64.run", "LanVid-Suite-Linux-x86_64.run"],
         "linux_x64_deb":  [f"lanvid-suite_{v}_amd64.deb", "lanvid-suite_amd64.deb"],
-        "android_apk":    [f"LanVid-Camera-v{v}-android.apk", "LanVid-Camera-android.apk"],
-        "chronoiem_apk":  ["ChronoIEM-Monitor-v2.3.0.apk"],
+        "android_apk":    [f"LanVid-Camera-v{v}-android.apk", f"LanVid-Camera-v{v}.apk", "LanVid-Camera-latest.apk", "LanVid-Camera-android.apk"],
+        "chronoiem_apk":  [f"ChronoIEM-Monitor-v{v}.apk", "ChronoIEM-Monitor-latest.apk", "ChronoIEM-Monitor-v2.3.0.apk"],
+        "chronoos_musl_daemons": ["ChronoOS-v2.4.0-linux-x86_64-musl-daemons.tar.gz", "ChronoOS-latest-linux-x86_64-musl-daemons.tar.gz"],
     }
     artifacts: dict[str, dict] = {}
     for k, names in candidates.items():
@@ -151,6 +154,11 @@ def main() -> int:
     signed_json = core_json[:-1] + f',"ed25519_sig_hex":"{sig.hex()}"' + "}"
     Path(args.out).write_text(signed_json + "\n", encoding="utf-8")
     print(f"[OK] Signed suite_release.manifest v{v} ({len(artifacts)} artifacts, pubkey={pk.hex()[:16]}...) -> {args.out}")
+    if args.sha256sums_in and args.sha256sums_sig and Path(args.sha256sums_in).is_file():
+        sums_bytes = Path(args.sha256sums_in).read_bytes()
+        sums_sig = _ed25519_sign(seed, sums_bytes)
+        Path(args.sha256sums_sig).write_text(sums_sig.hex() + "\n", encoding="utf-8")
+        print(f"[OK] Signed SHA256SUMS.txt.ed25519 -> {args.sha256sums_sig}")
     return 0
 
 

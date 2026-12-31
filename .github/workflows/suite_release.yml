@@ -1,19 +1,20 @@
-name: Build & Release LanVid & CrossLink Studio Suite v5.2.0
+name: Build & Release LanVid & CrossLink Studio Suite v6.5.0
 
 on:
   push:
     tags:
+      - 'v6.*'
       - 'suite-v*'
   workflow_dispatch:
     inputs:
       release_tag:
         description: 'GitHub Release tag to publish or update'
         type: string
-        default: 'suite-v5.2.0'
+        default: 'v6.5.0'
       version:
         description: 'Suite version string'
         type: string
-        default: '5.2.0'
+        default: '6.5.0'
 
 permissions:
   contents: write
@@ -35,9 +36,12 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/suite-v* ]]; then
             TAG="$GITHUB_REF_NAME"
             V="${TAG#suite-v}"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            V="${TAG#v}"
           else
-            TAG="${{ inputs.release_tag || 'suite-v5.2.0' }}"
-            V="${{ inputs.version || '5.2.0' }}"
+            TAG="${{ inputs.release_tag || 'v6.5.0' }}"
+            V="${{ inputs.version || '6.5.0' }}"
           fi
           echo "v=$V" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -54,7 +58,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Manul02-NDN/ChronoIEM
-          ref: v2.3.0
           path: .suite-repos/ChronoIEM
       - uses: actions/setup-java@v4
         with:
@@ -149,7 +152,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Manul02-NDN/ChronoIEM
-          ref: v2.3.0
           path: .suite-repos/ChronoIEM
       - uses: actions/checkout@v4
         with:
@@ -207,6 +209,7 @@ jobs:
             "CrossLink\CrossLinkStudio.exe",
             "CrossLink\crosslink_node.exe",
             "CrossLink\CrossLinkAsioV2.dll",
+            "ChronoControl\ChronoControl.exe",
             "OBSPlugin\bin\64bit\obs-lanvid.dll"
           )) {
             $fp = Join-Path $stg $req
@@ -244,7 +247,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Manul02-NDN/ChronoIEM
-          ref: v2.3.0
           path: .suite-repos/ChronoIEM
       - uses: actions/checkout@v4
         with:
@@ -358,7 +360,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Manul02-NDN/ChronoIEM
-          ref: v2.3.0
           path: .suite-repos/ChronoIEM
       - uses: actions/checkout@v4
         with:
@@ -484,11 +485,19 @@ jobs:
           ls -lh all-assets/
           cp "all-assets/LanVid-Suite-v${V}-Windows-x64-Setup.exe" "all-assets/LanVid-Suite-Windows-x64-Setup.exe"
           cp "all-assets/LanVid-Suite-v${V}-macOS.pkg" "all-assets/LanVid-Suite-macOS.pkg"
+          if [ -f "all-assets/LanVid-Suite-v${V}-macOS.dmg" ]; then
+            cp "all-assets/LanVid-Suite-v${V}-macOS.dmg" "all-assets/LanVid-Suite-macOS.dmg"
+          fi
           cp "all-assets/LanVid-Suite-v${V}-Linux-x86_64.run" "all-assets/LanVid-Suite-Linux-x86_64.run"
           cp "all-assets/lanvid-suite_${V}_amd64.deb" "all-assets/lanvid-suite_amd64.deb"
           cp "all-assets/LanVid-Camera-v${V}-android.apk" "all-assets/LanVid-Camera-android.apk"
+          cp "all-assets/LanVid-Camera-v${V}-android.apk" "all-assets/LanVid-Camera-latest.apk"
+          cp "all-assets/ChronoIEM-Monitor-v2.3.0.apk" "all-assets/ChronoIEM-Monitor-v${V}.apk"
+          cp "all-assets/ChronoIEM-Monitor-v2.3.0.apk" "all-assets/ChronoIEM-Monitor-latest.apk"
           python3 scripts/pack_suite_manifest.py --version "$V" --dir all-assets --out all-assets/suite_release.manifest
           (cd all-assets && sha256sum * > SHA256SUMS.txt)
+          python3 scripts/pack_suite_manifest.py --version "$V" --dir all-assets --out all-assets/suite_release.manifest \
+            --sha256sums-in all-assets/SHA256SUMS.txt --sha256sums-sig all-assets/SHA256SUMS.txt.ed25519
           echo "=== Signed suite_release.manifest ==="
           cat all-assets/suite_release.manifest
           echo "=== Unified SHA256SUMS.txt ==="

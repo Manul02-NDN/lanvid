@@ -8,7 +8,7 @@
 ;   LanVid-Suite-v3.1.0-Windows-x64-Setup.exe /VERYSILENT /COMPONENTS="monitor,intercom,obs,crosslink,crosslink_asio,sysconfig"
 
 #ifndef AppVersion
-  #define AppVersion "5.4.1"
+  #define AppVersion "6.5.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\build-suite-windows\stage"
@@ -38,7 +38,8 @@ WizardStyle=modern
 DisableProgramGroupPage=yes
 ChangesEnvironment=yes
 PrivilegesRequired=admin
-CloseApplications=yes
+CloseApplications=no
+RestartApplications=no
 ShowComponentSizes=yes
 SetupIconFile=icons\lanvid_suite.ico
 UninstallDisplayIcon={app}\Bin\lanvid_suite.ico
@@ -52,7 +53,7 @@ Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 [Types]
 Name: "auto";   Description: "Automatic Full Studio Install — All LanVid + CrossLink ULAC-256 + BroadcastDAW Components (Автоматично: усе разом)"
 Name: "video";  Description: "LanVid Video Studio — Monitor + Sender + Intercom + OBS Plugin + Auto-Config"
-Name: "audio";  Description: "CrossLink & BroadcastDAW Audio Studio — CrossLink Studio v1.6.1 + BroadcastDAW v6.5.0 + ChronoFX.clap (50/50) + CFAB2 Fabric Agent + ChronoIEM v2.3.0"
+Name: "audio";  Description: "CrossLink & BroadcastDAW Audio Studio — CrossLink Studio v1.6.1 + BroadcastDAW v6.5.0 + ChronoControl v2.4.0 + ChronoFX.clap (50/50) + CFAB2 Fabric Agent + ChronoIEM v2.4.0"
 Name: "custom"; Description: "Manual Component Selection (Ручний вибір компонентів)"; Flags: iscustom
 
 [Components]
@@ -63,8 +64,9 @@ Name: "sender";         Description: "LanVid Sender v{#AppVersion} — 9-Camera 
 Name: "intercom";       Description: "LanVid Intercom v{#AppVersion} — Full-Duplex Studio Intercom, Noise Suppressor & CLI"; Types: auto video custom
 Name: "obs";            Description: "obs-lanvid v2.5.0 — OBS Studio Plugin (obs-lanvid.dll 256-ch Tap + 4-Slot ChronoFX .cfx Filter + ChronoAV Lip-Sync) & Control Center"; Types: auto video custom
 Name: "crosslink";      Description: "CrossLink Studio v1.6.1 + crosslink_node — 256x256 ULAC-256 AoIP, Auto-LAN CFAB1, LAN MIDI2 Hub & 0.50ms Stage IEM"; Types: auto audio custom
+Name: "chrono_control"; Description: "ChronoControl v2.4.0 — Студійний пульт сервера ChronoOS v2.4.0 (Xeon Stagebox, 256x256 Matrix, 50 CFX, IEM, RF64)"; Types: auto audio custom
 #ifdef HasBroadcastDAW
-Name: "broadcast_daw";  Description: "BroadcastDAW v6.5.0 + ChronoFX Rack v1.0 + ChronoFX.clap (50/50) + chrono_fabric_agent (CFAB2) + ChronoIEM Hub v2.3.0 + Android APK"; Types: auto audio custom
+Name: "broadcast_daw";  Description: "BroadcastDAW v6.5.0 + ChronoFX Rack v1.0 + ChronoFX.clap (50/50) + chrono_fabric_agent (CFAB2) + ChronoIEM Hub v2.4.0 + Android APK"; Types: auto audio custom
 #endif
 Name: "crosslink_asio"; Description: "CrossLink ASIO (ULAC-256) Driver — CrossLinkAsioV2.dll (256x256 + 64ch Legacy CLSID Proxy for REAPER/Cubase/Ableton)"; Types: auto audio custom
 Name: "sdk";            Description: "LanVid Video SDK + CrossLink Audio SDK (C/C++20, CMake, Python)"; Types: auto custom
@@ -79,39 +81,54 @@ Name: "envsdk";      Description: "Set LANVID_SDK_DIR and CROSSLINK_SDK_DIR envi
 Name: "diagnostics"; Description: "Збирати локальні технічні діагностичні дані (до 8 МБ, без впливу на продуктивність) / Collect local technical diagnostics (<= 8 MB, zero RT impact)"; GroupDescription: "Діагностичні дані та покращення стабільності / Diagnostics & Stability Improvement:"
 
 [InstallDelete]
-; Clean obsolete legacy 64-ch binaries and legacy DSP server from previous Suite installs
+; Clean obsolete legacy 64-ch binaries, stale StudioUI-only shortcuts, and duplicate user-desktop links
 Type: files; Name: "{app}\CrossLink\CrossLinkController.exe"
 Type: files; Name: "{app}\CrossLink\CrossLinkASIO.dll"
 Type: files; Name: "{app}\CrossLink\lanvid_dsp_server.exe"
 Type: files; Name: "{group}\CrossLink Controller.lnk"
+Type: files; Name: "{group}\LanVid Doctor (Перевірка системи).lnk"
 Type: files; Name: "{autodesktop}\CrossLink Controller.lnk"
+Type: files; Name: "{autodesktop}\LanVid Screen Capture.lnk"
+Type: files; Name: "{autodesktop}\LanVid Studio Installer.lnk"
+Type: files; Name: "{userdesktop}\ChronoControl.lnk"
+Type: files; Name: "{userdesktop}\BroadcastDAW.lnk"
+Type: files; Name: "{userdesktop}\ChronoFX Studio Rack.lnk"
+Type: files; Name: "{userdesktop}\ChronoIEM Hub.lnk"
+Type: files; Name: "{userdesktop}\CrossLink Studio.lnk"
+Type: files; Name: "{userdesktop}\LanVid Monitor.lnk"
+Type: files; Name: "{userdesktop}\LanVid Intercom.lnk"
+Type: files; Name: "{userdesktop}\LanVid Sender.lnk"
+Type: files; Name: "{userdesktop}\LanVid OBS Control Center.lnk"
 
 [Files]
 ; 1. LanVid Monitor + Proprietary 9-Slot DirectShow Virtual Camera Driver (LanVidVirtualCam.dll)
-Source: "{#StageDir}\Monitor\*"; Excludes: "LanVidVirtualCam.dll"; DestDir: "{app}\Monitor"; Components: monitor; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\Monitor\*"; Excludes: "LanVidVirtualCam.dll"; DestDir: "{app}\Monitor"; Components: monitor; Flags: ignoreversion restartreplace uninsrestartdelete recursesubdirs createallsubdirs
 Source: "{#StageDir}\Monitor\LanVidVirtualCam.dll"; DestDir: "{app}\Monitor"; Components: monitor; Flags: ignoreversion regserver 64bit restartreplace uninsrestartdelete
 
 #ifdef HasSender
 ; 1b. LanVid Sender (9-Camera Physical Capture & LanVid Transmitter)
-Source: "{#StageDir}\Sender\*"; DestDir: "{app}\Sender"; Components: sender; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\Sender\*"; DestDir: "{app}\Sender"; Components: sender; Flags: ignoreversion restartreplace uninsrestartdelete recursesubdirs createallsubdirs
 #endif
 
 ; 2. LanVid Intercom
-Source: "{#StageDir}\Intercom\*"; DestDir: "{app}\Intercom"; Components: intercom; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\Intercom\*"; DestDir: "{app}\Intercom"; Components: intercom; Flags: ignoreversion restartreplace uninsrestartdelete recursesubdirs createallsubdirs
 
 ; 3. obs-lanvid Control Center + real OBS Studio Plugin DLL (global OBS 28-32+ path)
-Source: "{#StageDir}\OBS\*"; DestDir: "{app}\OBS-LanVid"; Components: obs; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-Source: "{#StageDir}\OBSPlugin\*"; DestDir: "{commonappdata}\obs-studio\plugins\obs-lanvid"; Components: obs; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#StageDir}\OBS\*"; DestDir: "{app}\OBS-LanVid"; Components: obs; Flags: ignoreversion restartreplace uninsrestartdelete recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#StageDir}\OBSPlugin\*"; DestDir: "{commonappdata}\obs-studio\plugins\obs-lanvid"; Components: obs; Flags: ignoreversion restartreplace uninsrestartdelete recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 ; 4. CrossLink Studio v1.2.0 + crosslink_node (excluding CrossLinkAsioV2.dll which is component-gated)
-Source: "{#StageDir}\CrossLink\*"; Excludes: "CrossLinkAsioV2.dll,CrossLinkASIO.dll,CrossLinkController.exe"; DestDir: "{app}\CrossLink"; Components: crosslink; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\CrossLink\*"; Excludes: "CrossLinkAsioV2.dll,CrossLinkASIO.dll,CrossLinkController.exe"; DestDir: "{app}\CrossLink"; Components: crosslink; Flags: ignoreversion restartreplace uninsrestartdelete recursesubdirs createallsubdirs
+
+; 4a. ChronoControl v2.3.1 (Native Win32 + Direct2D Desktop Console for ChronoOS Xeon Stagebox)
+Source: "{#StageDir}\ChronoControl\*"; DestDir: "{app}\ChronoControl"; Components: chrono_control; Flags: ignoreversion restartreplace uninsrestartdelete recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 #ifdef HasBroadcastDAW
 ; 4b. BroadcastDAW v6.5.0 + ChronoFX Studio Rack v1.0 + ChronoFX.clap (50/50) + chrono_fabric_agent + ChronoIEM Hub v2.3.0 + 50 .cfx Capsules
-Source: "{#StageDir}\BroadcastDAW\*"; Excludes: "PlugIns_CFX\*.cfx"; DestDir: "{app}\BroadcastDAW"; Components: broadcast_daw; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\BroadcastDAW\*"; Excludes: "PlugIns_CFX\*.cfx"; DestDir: "{app}\BroadcastDAW"; Components: broadcast_daw; Flags: ignoreversion restartreplace uninsrestartdelete recursesubdirs createallsubdirs
 Source: "{#StageDir}\BroadcastDAW\PlugIns_CFX\*.cfx"; DestDir: "{app}\BroadcastDAW\PlugIns_CFX"; Components: broadcast_daw; Flags: ignoreversion
-Source: "{#StageDir}\BroadcastDAW\ChronoFX.clap"; DestDir: "{commoncf64}\CLAP"; Components: broadcast_daw; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#StageDir}\BroadcastDAW\ChronoFX.clap"; DestDir: "{app}\BroadcastDAW\PlugIns_CFX"; Components: broadcast_daw; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#StageDir}\BroadcastDAW\ChronoFX.clap"; DestDir: "{commoncf64}\CLAP"; Components: broadcast_daw; Flags: ignoreversion restartreplace uninsrestartdelete skipifsourcedoesntexist
+Source: "{#StageDir}\BroadcastDAW\ChronoFX.clap"; DestDir: "{app}\BroadcastDAW\PlugIns_CFX"; Components: broadcast_daw; Flags: ignoreversion restartreplace uninsrestartdelete skipifsourcedoesntexist
 #endif
 
 ; 5. CrossLink ASIO (ULAC-256) 256x256 + 64ch Legacy CLSID Proxy DAW Driver (auto COM-registered)
@@ -140,26 +157,30 @@ Name: "{group}\LanVid Sender"; Filename: "{app}\Sender\LanVidSender.exe"; Compon
 #endif
 Name: "{group}\LanVid Intercom"; Filename: "{app}\Intercom\LanVidIntercom.exe"; Components: intercom
 Name: "{group}\CrossLink Studio"; Filename: "{app}\CrossLink\CrossLinkStudio.exe"; Components: crosslink
+Name: "{group}\ChronoControl"; Filename: "{app}\ChronoControl\ChronoControl.exe"; Components: chrono_control
 #ifdef HasBroadcastDAW
 Name: "{group}\BroadcastDAW"; Filename: "{app}\BroadcastDAW\BroadcastDAW.exe"; Components: broadcast_daw
 Name: "{group}\ChronoFX Studio Rack"; Filename: "{app}\BroadcastDAW\ChronoFX_Rack.exe"; Components: broadcast_daw
 Name: "{group}\ChronoIEM Hub"; Filename: "{app}\BroadcastDAW\ChronoIEM_Hub.exe"; Components: broadcast_daw
 #endif
 Name: "{group}\LanVid OBS Control Center"; Filename: "{app}\OBS-LanVid\lanvid_obs_ui_preview.exe"; Components: obs
-Name: "{group}\LanVid Doctor (Перевірка системи)"; Filename: "powershell.exe"; Parameters: "-NoExit -NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\lanvid-doctor.ps1"""; IconFilename: "{app}\Bin\lanvid_doctor.ico"; Components: sysconfig
+Name: "{group}\LanVid Doctor"; Filename: "powershell.exe"; Parameters: "-NoExit -NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\lanvid-doctor.ps1"""; IconFilename: "{app}\Bin\lanvid_doctor.ico"; Components: sysconfig
 Name: "{group}\LanVid Camera (Mobile APK Folder)"; Filename: "{app}\Mobile"; Components: android
 Name: "{group}\LanVid & CrossLink SDK Folder"; Filename: "{app}\SDK"; Components: sdk
 Name: "{group}\Uninstall LanVid Suite"; Filename: "{uninstallexe}"
 
-; Desktop
+; Desktop (Public\Desktop only — zero duplicates in User\Desktop)
 Name: "{autodesktop}\LanVid Monitor"; Filename: "{app}\Monitor\LanVidMonitor.exe"; Components: monitor; Tasks: desktopicon
 #ifdef HasSender
 Name: "{autodesktop}\LanVid Sender"; Filename: "{app}\Sender\LanVidSender.exe"; Components: sender; Tasks: desktopicon
 #endif
 Name: "{autodesktop}\LanVid Intercom"; Filename: "{app}\Intercom\LanVidIntercom.exe"; Components: intercom; Tasks: desktopicon
 Name: "{autodesktop}\CrossLink Studio"; Filename: "{app}\CrossLink\CrossLinkStudio.exe"; Components: crosslink; Tasks: desktopicon
+Name: "{autodesktop}\ChronoControl"; Filename: "{app}\ChronoControl\ChronoControl.exe"; Components: chrono_control; Tasks: desktopicon
 #ifdef HasBroadcastDAW
 Name: "{autodesktop}\BroadcastDAW"; Filename: "{app}\BroadcastDAW\BroadcastDAW.exe"; Components: broadcast_daw; Tasks: desktopicon
+Name: "{autodesktop}\ChronoFX Studio Rack"; Filename: "{app}\BroadcastDAW\ChronoFX_Rack.exe"; Components: broadcast_daw; Tasks: desktopicon
+Name: "{autodesktop}\ChronoIEM Hub"; Filename: "{app}\BroadcastDAW\ChronoIEM_Hub.exe"; Components: broadcast_daw; Tasks: desktopicon
 #endif
 Name: "{autodesktop}\LanVid OBS Control Center"; Filename: "{app}\OBS-LanVid\lanvid_obs_ui_preview.exe"; Components: obs; Tasks: desktopicon
 
@@ -217,6 +238,8 @@ Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid 
 
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - OBS Control Center"""; Components: obs; Tasks: firewall; Flags: runhidden waituntilterminated
 Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - OBS Control Center"" dir=in action=allow program=""{app}\OBS-LanVid\lanvid_obs_ui_preview.exe"" enable=yes profile=any"; Components: obs; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - ChronoControl"""; Components: chrono_control; Tasks: firewall; Flags: runhidden waituntilterminated
+Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""LanVid Suite - ChronoControl"" dir=in action=allow program=""{app}\ChronoControl\ChronoControl.exe"" enable=yes profile=any"; Components: chrono_control; Tasks: firewall; Flags: runhidden waituntilterminated
 
 ; 4. Post-install interactive Doctor & Launch options
 Filename: "powershell.exe"; Parameters: "-NoExit -NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\lanvid-doctor.ps1"" -InstallDir ""{app}"""; Description: "Run LanVid Doctor to verify everything is ready (Перевірити готовність системи)"; Components: sysconfig; Flags: nowait postinstall skipifsilent
@@ -245,6 +268,7 @@ Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanV
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - ChronoFabricAgent"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwCFAB2"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - ChronoIEM Hub"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwIEM"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - OBS Control Center"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwOBS"
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""LanVid Suite - ChronoControl"""; Flags: runhidden waituntilterminated; RunOnceId: "DelFwChronoCtrl"
 
 [Code]
 const
@@ -347,6 +371,34 @@ begin
     ExecAsOriginalUser(FullPath, '', ExtractFileDir(FullPath), SW_SHOWNORMAL, ewNoWait, ResultCode);
 end;
 
+procedure PurgeStalePendingRenames();
+var
+  PsCmd: String;
+  ResultCode: Integer;
+begin
+  { Guard against reboot rollback: remove stale PendingFileRenameOperations entries targeting LanVid Suite or Inno isRS-*.tmp }
+  PsCmd :=
+    '-NoProfile -ExecutionPolicy Bypass -Command "' +
+    '$k=''HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager'';' +
+    '$v=(Get-ItemProperty $k -Name PendingFileRenameOperations -EA SilentlyContinue).PendingFileRenameOperations;' +
+    'if($v){' +
+      '$keep=@();' +
+      'for($i=0;$i -lt $v.Length;$i+=2){' +
+        '$s=$v[$i]; $d=if($i+1 -lt $v.Length){$v[$i+1]}else{''''};' +
+        'if($s -match ''LanVid Suite|isRS-\d+\.tmp'' -or $d -match ''LanVid Suite''){' +
+          'if($s -match ''isRS-\d+\.tmp|is-[A-Z0-9]+\.tmp''){' +
+            '$p=$s -replace ''^!\?\?\\|^\*\d+\\\?\?\\|^\?\?\\'','''';' +
+            'Remove-Item -LiteralPath $p -Force -EA SilentlyContinue' +
+          '}' +
+        '}else{$keep+=$s;$keep+=$d}' +
+      '};' +
+      'if($keep.Count -gt 0){Set-ItemProperty $k -Name PendingFileRenameOperations -Value ([string[]]$keep) -Type MultiString}' +
+      'else{Remove-ItemProperty $k -Name PendingFileRenameOperations -EA SilentlyContinue}' +
+    '};' +
+    'Get-ChildItem ''C:\Program Files\LanVid Suite'' -Recurse -EA SilentlyContinue | Where-Object {$_.Name -match ''^is-.*\.tmp$|\.staged$''} | Remove-Item -Force -EA SilentlyContinue"';
+  Exec('powershell.exe', PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
@@ -354,6 +406,7 @@ begin
     if WizardIsTaskSelected('addpath') then
       AddToSystemPath(ExpandConstant('{app}\Bin'));
     WriteDiagnosticsPolicy();
+    PurgeStalePendingRenames();
     LaunchRequestedApp();
   end;
 end;

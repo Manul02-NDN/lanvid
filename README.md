@@ -1,123 +1,84 @@
-# LanVid Video SDK (`v3.1.0`) & CrossLink Audio SDK (`v1.0.0`)
+# LanVid & CrossLink Studio Suite `v6.5.0` + ChronoOS `v2.4.0`
 
-[![CI Build & Test](https://github.com/Manul02-NDN/lanvid/actions/workflows/ci.yml/badge.svg)](https://github.com/Manul02-NDN/lanvid/actions/workflows/ci.yml)
-[![Release Artifacts](https://github.com/Manul02-NDN/lanvid/actions/workflows/release.yml/badge.svg)](https://github.com/Manul02-NDN/lanvid/releases)
-[![App Store — LanVid Camera](https://img.shields.io/badge/App%20Store-LanVid%20Camera-0D96F6?logo=apple&logoColor=white)](https://apps.apple.com/us/app/lanvid-camera/id6839672027)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Suite Release](https://img.shields.io/badge/Suite_Release-v6.5.0-0A84FF?style=flat-square&logo=github)](https://github.com/Manul02-NDN/lanvid/releases/latest)
+[![ChronoOS Server](https://img.shields.io/badge/ChronoOS-v2.4.0_PREEMPT__RT-2EA043?style=flat-square&logo=linux)](https://github.com/Manul02-NDN/ChronoOS/releases/latest)
+[![App Store — LanVid Camera](https://img.shields.io/badge/App_Store-LanVid_Camera-0D96F6?style=flat-square&logo=apple&logoColor=white)](https://apps.apple.com/us/app/lanvid-camera/id6839672027)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-**Two cleanly separated, zero-cross-dependency ultra-low-latency LAN streaming protocols + `LanVid Camera` mobile app (iOS & Android):**
+> **English Summary:** **LanVid & CrossLink Studio Suite v6.5.0** (paired with **ChronoOS v2.4.0**) is an open-source (`MIT`) broadcast video, 256-channel `0-FP` lossless AoIP (`ULAC-256` + `CFAB2`), live DAW/DSP (`BroadcastDAW` + 50 `.cfx` plugins & `ChronoFX.clap`), `< 5 ms` Wi-Fi Stage IEM (`ChronoIEM`), and Hard-RT server stagebox ecosystem (`Linux 6.12 PREEMPT_RT`, `< 15 µs` max jitter, static `musl` daemons, Dual-Slot A/B `Ed25519` OTA). Runs natively across Windows x64 (**from `SSE4.2` CPUs without `AVX2`** up to modern `AVX2` workstations), macOS (`arm64`), Linux (`x86_64`), Android, and iOS.
 
-| Protocol / SDK | Version | Target Library / CMake Package | Capabilities |
-|---|---:|---|---|
-| **LanVid** *(Video Protocol)* | `v3.1.0` | `liblanvid_core` / `LanVidSDK::Video` | Ultra-low-latency LAN Video (`LVC DCT` AVX2/NEON, HW `H.264`/`H.265`, XOR FEC, AIMD/PLI), **2-channel stereo audio** (48 kHz PCM16/F32), Multi-Cam (16 slots), `VideoPlayoutBuffer`, ISO Recorder, Virtual Camera `VideoBus`, Tally & Duplex Intercom. Sender / Receiver / Discovery: `lv_*` C ABI, `lanvid::`, `LanVidKit`, `lanvid_sdk.py`, `com.lanvid.sdk`; Multi-Cam, ISO, VideoBus, Tally & Intercom: `lv_*` C ABI only |
-| **CrossLink** *(Audio Protocol)* | `v1.0.0` | `libcrosslink_core` / `CrossLinkSDK::Audio` | 64-channel phase-coherent studio AoIP (48/96 kHz, `MasterClock`, XOR FEC + NACK, 1+1 Wi-Fi redundancy, Dual-NIC failover), Full-Duplex 64×64 DAW SHM Bus (`CrossLinkAudioBus_v1`), `ChannelPatchbay`, `MultiDeviceAudioMatrix`, MIDI 2.0 over IP, `ControlSync`, Personal Monitor Bus, Layer-2 Grid DSP (`cl_*` C ABI, `crosslink::`, `CrossLinkKit`, `crosslink_sdk.py`, `com.crosslink.sdk`) |
-
-Both libraries use isolated internal namespaces (`lv_sys` vs `cl_sys`), hidden symbol visibility (only `lv_*` or `cl_*` exported), and separate OS frameworks (zero CoreAudio/CoreMIDI in `LanVid`; zero VideoToolbox/D3D11/FFmpeg in `CrossLink`), so you can install and link **either protocol standalone or both together in the same process** with zero symbol collisions.
+**LanVid & CrossLink Studio Suite `v6.5.0`** у зв'язці з виділеною серверною ОС **`ChronoOS v2.4.0`** — це єдиний суверенний (`100% MIT`, без `GPL/LGPL`, `JUCE`, `Steinberg SDK` чи `FFmpeg` у нативних рушіях) програмно-апаратний комплекс для телевізійного й концертного виробництва: передача відео наднизької затримки (`ULLC v12.2` / `LVSP v1`), побітово точний 256-канальний мережевий звук (`ULAC-256` + `CFAB2`), ефірна цифрова аудіостанція `BroadcastDAW` із 50 плагінами `.cfx` (`ChronoFX.clap`), персональний сценічний Wi-Fi моніторинг `ChronoIEM` (`< 5 мс`), повнодуплексний інтерком, 3-становий арбітраж `Tally` та серверний Hard-RT стейджбокс `ChronoOS` із десктопним пультом `ChronoControl`.
 
 ---
 
-## Unified Studio Suite Installers (`suite-v5.2.0`)
+## Завантаження готових інсталяторів (`Suite v6.5.0` & `ChronoOS v2.4.0`)
 
-| Platform | Direct Download | Included Stack |
-|---|---|---|
-| **Windows (x64)** | **[`LanVid-Suite-v5.2.0-Windows-x64-Setup.exe`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v5.2.0/LanVid-Suite-v5.2.0-Windows-x64-Setup.exe)** | `BroadcastDAW v6.5.0` + `ChronoFX_Rack.exe` + **`ChronoFX.clap` (`50/50 .cfx` in `Common Files\CLAP` & `PlugIns_CFX`)** + **`chrono_fabric_agent.exe` (`CFAB2`)** + **`ChronoIEM Hub v2.3.0`**, `CrossLink v1.6.1` (`CrossLinkStudio.exe` + `crosslink_node.exe` + `CrossLinkAsioV2.dll` 256×256), `obs-lanvid.dll v2.5.0` (4-slot `.cfx` filter), Monitor 3×3 + VirtualCam 1..9, Sender, Intercom |
-| **macOS (arm64)** | **[`LanVid-Suite-v5.2.0-macOS.pkg`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v5.2.0/LanVid-Suite-v5.2.0-macOS.pkg)** / **[`.dmg`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v5.2.0/LanVid-Suite-v5.2.0-macOS.dmg)** | Modular `.pkg` (`Standard` / `Customize`): `BroadcastDAW.app v6.5.0` + `chronofx_rack` + **`ChronoFX.clap` (`/Library/Audio/Plug-Ins/CLAP` & `PlugIns_CFX`, `50/50 .cfx`)** + **`chrono_fabric_agent` (`CFAB2`)** + **`ChronoIEM Hub v2.3.0`**, `CrossLink v1.6.1` + `CrossLinkAudio.driver` (256×256 CoreAudio HAL), `obs-lanvid.plugin v2.5.0`, Monitor & Intercom |
-| **Linux (x86_64)** | **[`lanvid-suite_5.2.0_amd64.deb`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v5.2.0/lanvid-suite_5.2.0_amd64.deb)** / **[`.run`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v5.2.0/LanVid-Suite-v5.2.0-Linux-x86_64.run)** | `broadcastdaw_cli v6.5.0` + `chronofx_rack` + **`ChronoFX.clap` (`/usr/lib/clap` & `PlugIns_CFX`, `50/50 .cfx`)** + **`chrono_fabric_agent` (`CFAB2`)** + **`chrono_iemd v2.3.0`**, `CrossLink v1.6.1` (`crosslink_node` + `crosslink-virtual-sink` + `systemd`), `obs-lanvid.so v2.5.0`, Monitor & Intercom, RT limits & firewall |
-| **Android & Checksums** | **[`ChronoIEM-Monitor-v2.3.0.apk`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v5.2.0/ChronoIEM-Monitor-v2.3.0.apk)** · **[`LanVid-Camera-v5.2.0-android.apk`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v5.2.0/LanVid-Camera-v5.2.0-android.apk)** · **[`suite_release.manifest`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v5.2.0/suite_release.manifest)** · **[`SHA256SUMS.txt`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v5.2.0/SHA256SUMS.txt)** | `< 5 ms` Wi-Fi Stage IEM Monitor (`CMON2`, 16 stereo buses) + Mobile Camera Sender + Ed25519-signed auto-update manifest (`LVSMNF01`) + unified SHA-256 |
-
-### Open Real-Time Plugin Standard: `ChronoFX v1.1 (.cfx)` & `ChronoFX.clap` (50 / 50 Signed Catalog + Visual Studio UI)
-`BroadcastDAW v6.5.0`, `ChronoFX Studio Rack v1.0`, `ChronoFX.clap` (CLAP v1.2 universal multi-plugin bridge), and `obs-lanvid v2.5.0` ship with the complete **50-plugin MIT-licensed `ChronoFX v1.1 (.cfx)`** suite and **50 / 50 specialized interactive visual plugin windows** (total `~1.72 MiB`, Ed25519-signed Merkle capsules, `0` RT heap allocations, `Split-Tandem` 0-sample Stage vs HQ Mastering profiles, microsecond watchdog, live on-screen playable instruments), paired with **`chrono_fabric_agent` (`CFAB2`)** LAN Audio Device Fabric and **`ChronoOS v2.3.0`**:
-- **EQ, Console & Restoration (`#01..#14`):** `ChronoQ-24`, `FeedbackShield-Live`, `UnisonStrip-British73-SSL`, `PassiveTube-MasteringEQ`, `Sculptor-ResonanceGuard`, `APIVision-PunchStrip`, `AutoMatch-TonalRadarEQ`, `VoicePure-RXLive`, `RoomDry-DeReverb`, `StageGate-DeBleed`, `SplitEsser-BreathControl`, `HumMatrix-5060`, `Plosive-RustleGuard`, `DeClip-DeClickRescue`.
-- **Dynamics, Broadcast & Vocal (`#15..#27`):** `CompStress-VCAPro`, `CompOpto-2ADual`, `CompFET-76RevSuite`, `VariMu-TubeMaster670`, `Multiband-OTTImpact6`, `BroadcastRider-AGC`, `Automix64-DuganPro`, `Transient-LowEndFocus`, `VocalMantra-StageMix`, `PitchLive-ZeroTune`, `Harmony-MicroShift8`, `AlterFormant-Throat`, `MatrixVocoder-TalkBox32`.
-- **Spatial Acoustics, Analog & Guitar (`#28..#39`):** `VintageSpace-70s80sNow`, `CapitolChambers-TrueRoom`, `ConvIR-ZeroLat3D`, `SuperCloud-ShimmerWarp`, `EchoMaster30-Groove`, `CrystalGrain-PitchEcho`, `TapeMaster-OxideStuder`, `Decapitate5-CultureTube`, `SubHarmonic-BassForge`, `AmpForge-StageRigCapture`, `Dimension-Chorus2290`, `RhythmMod-Rack`.
-- **Mastering, Audit & Virtual Instruments (`#40..#50`):** `TruePeak-MaximizerIRC5`, `MasterOzone-StabilizerSuite`, `StereoField-MonoSafe`, `SpatialSphere-AmbiX3D`, `R128-CodecTonalAudit`, `AutoAlign-MicPhase`, `ChronoDrums-Studio32`, `ChronoSampler-ECC`, `ChronoKeys-GrandEPB3`, `PolyWave-VASynth`, `ChronoEffectRack-Stinger`.
+| Платформа | Пряме завантаження (`Latest CDN`) | Склад пакета |
+| :--- | :--- | :--- |
+| **Windows x64** (`SSE4.2+` / `AVX2`) | **[`LanVid-Suite-Windows-x64-Setup.exe`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-Windows-x64-Setup.exe)** | Єдиний Zero-Config інсталятор: `BroadcastDAW` + `ChronoFX_Rack` + **`ChronoFX.clap` (`50/50 .cfx`)** + `chrono_fabric_agent` (`CFAB2`), `CrossLink Studio` + `crosslink_node` + драйвер `CrossLinkAsioV2.dll` (`256×256`), **`ChronoControl v2.4.0`**, `ChronoIEM Hub`, `LanVid Monitor` (`3×3` + `LanVid Cam 1..9`), `LanVid Sender`, `LanVid Intercom`, плагін `obs-lanvid.dll` для OBS Studio, правила QoS/Firewall та `lanvid-doctor` |
+| **macOS** (`Apple Silicon arm64`) | **[`LanVid-Suite-macOS.pkg`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-macOS.pkg)** · **[`LanVid-Suite-macOS.dmg`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-macOS.dmg)** | Модульний інсталятор macOS: `BroadcastDAW.app` + `chronofx_rack` + **`ChronoFX.clap` (`50/50 .cfx`)** + `chrono_fabric_agent`, `CrossLink Studio.app` + системний CoreAudio HAL драйвер `CrossLinkAudio.driver` (`256×256`), `ChronoIEM Hub`, `obs-lanvid.plugin`, `LanVid Monitor` та `LanVid Intercom` |
+| **Linux x86_64** (`Ubuntu / Debian / Generic`) | **[`lanvid-suite_amd64.deb`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/lanvid-suite_amd64.deb)** · **[`LanVid-Suite-Linux-x86_64.run`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Suite-Linux-x86_64.run)** | `broadcastdaw_cli`, `chronofx_rack`, `ChronoFX.clap` (`50/50 .cfx`), `chrono_fabric_agent`, `crosslink_node` + `systemd` сервіс, `chrono_iemd`, `obs-lanvid.so`, `LanVidMonitor`, `LanVidIntercom`, RT-ліміти та правила мережі |
+| **Android (Мобільні клієнти)** | **[`LanVid-Camera-latest.apk`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/LanVid-Camera-latest.apk)** · **[`ChronoIEM-Monitor-latest.apk`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/ChronoIEM-Monitor-latest.apk)** | Мобільна ефірна камера `LanVid Camera` (`Tally` + `Intercom` + дистанційна оптика) та персональний сценічний монітор музиканта `ChronoIEM Monitor` (`AAudio EXCLUSIVE MMAP`, `< 5 мс`) |
+| **ChronoOS Server `v2.4.0`** (`Bootable Live-ISO & A/B OTA`) | **[`chrono_os_installer.iso`](https://github.com/Manul02-NDN/ChronoOS/releases/latest/download/chrono_os_installer.iso)** · **[`chrono_os.ota`](https://github.com/Manul02-NDN/ChronoOS/releases/latest/download/chrono_os.ota)** · **[`musl-daemons.tar.gz`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/ChronoOS-latest-linux-x86_64-musl-daemons.tar.gz)** | Завантажувальний гібридний UEFI/BIOS Live-ISO виділеного аудіосервера `ChronoOS v2.4.0` (`Linux 6.12 PREEMPT_RT`), підписана `Ed25519` капсула A/B-оновлення та набір статичних `musl`-демонів (`NEEDED == 0`) |
+| **Криптографічні паспорти (`Ed25519` + `SHA-256`)** | **[`suite_release.manifest`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/suite_release.manifest)** · **[`SHA256SUMS.txt`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/SHA256SUMS.txt)** · **[`SHA256SUMS.txt.ed25519`](https://github.com/Manul02-NDN/lanvid/releases/latest/download/SHA256SUMS.txt.ed25519)** | Підписаний `Ed25519` маніфест автооновлення `LVSMNF01` та контрольні суми всіх артефактів релізу |
 
 ---
 
-## Selectable SDK Installation (All / Video Only / Audio Only)
+## Архітектура екосистеми (`v6.5.0 / ChronoOS v2.4.0`)
 
-### Interactive Installer (macOS / Linux / Windows)
-```bash
-# macOS / Linux (interactive menu: 1=All, 2=LanVid Video only, 3=CrossLink Audio only)
-./scripts/install_sdk.sh
-# Or non-interactive CLI:
-./scripts/install_sdk.sh --mode all   --prefix /usr/local
-./scripts/install_sdk.sh --mode video --prefix /usr/local
-./scripts/install_sdk.sh --mode audio --prefix /usr/local
-```
+### 1. `BroadcastDAW` + `ChronoFX Studio` (`50 / 50` плагінів `.cfx` та `ChronoFX.clap`)
+- **Нативна ефірна DAW та NLE-монтаж:** прямий Win32 + Direct2D + DirectWrite (Windows) та Cocoa + CoreGraphics (macOS) інтерфейс із власним MIT-драйвером `ISovereignAsio`, роздільним вибором пристроїв входу й виходу (`Split-Duplex WASAPI / ASIO / CoreAudio`), поканальною маршрутизацією входів/виходів, динамічними інсертами й шинами, офлайн-баунсом BWF/RF64 та вимірювачем гучності `ITU-R BS.1770-4 LUFS`.
+- **Hard-RT дисципліна:** `rt_alloc == 0`, нуль м'ютексів і системних викликів в аудіоколбеку, чесна цифрова тиша `-inf dB` при відсутності сигналу, повна підтримка кириличних `UTF-16` шляхів і збереження проєктів `.bdshow`.
+- **Відкритий стандарт `ChronoFX (.cfx)` та міст `ChronoFX.clap` (CLAP v1.2):** 50 підписаних `Ed25519` DSP-капсул з індивідуальними інтерактивними вікнами (еквалайзери `ChronoQ-24`, `FeedbackShield-Live`, консольні лінійки `UnisonStrip`, `PassiveTube`, реставрація мовлення `VoicePure`, `RoomDry`, компресори `CompStress`, `CompOpto-2ADual`, `CompFET-76`, автомікшер `Automix64-DuganPro`, просторові ревербератори, мастеринг `TruePeak-MaximizerIRC5`, `R128-CodecTonalAudit` та сценічні інструменти `ChronoDrums`, `ChronoSampler-ECC`, `ChronoKeys`, `PolyWave`). Автоматично працюють у `BroadcastDAW`, автономному реку `ChronoFX_Rack`, **OBS Studio** (`obs-lanvid`), **REAPER / Bitwig / Studio One** (`ChronoFX.clap`) та на сервері **`ChronoOS`** (`0` семплів затримки).
+
+### 2. `CrossLink Studio` (`ULAC-256` + `CFAB2`)
+- **Побітово точний `0-FP` 256×256 AoIP-маршрутизатор:** базується на детермінованому цілочисельному кодеку [`ulac256`](https://github.com/Manul02-NDN/ulac256) (`15/15` об'єктів із `0` інструкцій рухомої коми, `48 / 96 кГц`, `RAID-6 / Cauchy FEC` без втрати пакетів, `Q24 Polyphase ASRC` `110+ dB THD+N`).
+- **Системні віртуальні драйвери та розподілена LAN-фабрика `CFAB2`:** 256-канальний віртуальний ASIO-драйвер `CrossLinkAsioV2.dll` (Windows) і CoreAudio HAL `CrossLinkAudio.driver` (macOS), автовиявлення аудіовузлів у мережі (`chrono_fabric_agent`), матриця комутації `256×256` із захистом від зворотних петель (`LoopGuard`), синхронізація сценічних преампів і назв доріжок `CSPL2` (`HMAC-SHA256-64`) та мережевий міст `LAN MIDI2 (:50215)`.
+
+### 3. Виділений аудіосервер `ChronoOS v2.4.0` та десктопний пульт `ChronoControl`
+- **Immutable Diskless RAM-OS (`Linux 6.12 LTS PREEMPT_RT`):** 6 повністю статичних `musl`-демонів (`NEEDED == 0`), ізоляція аудіоядер `CPU 4–9` із підтвердженим піковим джитером пробудження **`< 15.0 мкс`** (`3.4–8.7 мкс` під повним 256-канальним навантаженням), апаратний захист `FTZ + DAZ` (`MXCSR`) від субнормальних просідань IIR-фільтрів та утримання `/dev/cpu_dma_latency = 0`.
+- **Сценічний DSP та запис:** 64-канальний сценічний рек на 50 плагінів `.cfx` (`0` семплів затримки), матриця `512×512`, 16 стереошин `ChronoIEM`, 260-канальний чорний ящик `RF64 Poly-WAV` із `Pre-Roll` у RAM та `Virtual Soundcheck`.
+- **Подвійне керування та Dual-Slot A/B OTA:** вбудована українська вебконсоль `:8080` (`0` зовнішніх CDN, `WebAssembly` PFL-прослуховування, RBAC-ролі, `ON AIR` блокування) + нативний Win32/Direct2D десктопний пульт **`ChronoControl.exe`**, а також атомарні A/B NVMe оновлення `chrono_os_v2.4.0.ota` з перевіркою підпису `Ed25519`.
+
+### 4. Персональний моніторинг музикантів `ChronoIEM` (`CMON2`)
+- **Наднизька затримка `< 5 мс` по стандартному Wi-Fi 6:** `0.50 мс` аудіофрейми (`24` семпли @ `48 кГц`) із вбудованим `Twin-Tail` відновленням втрачених пакетів, `Quasi-TDMA` рознесенням для 16 музикантів одночасно та серверним `0-smp` DSP на кожній шині (EQ, компресор, реверберація кімнати, стереоширина, лімітер захисту слуху).
+- **Миттєве підключення по QR / PIN:** десктопний хаб [`ChronoIEM_Hub`](https://github.com/Manul02-NDN/ChronoIEM), серверний демон `chrono_iemd` та мобільний пульт `ChronoIEM Monitor` (Android / iOS).
+
+### 5. Відеотракт `ULLC v12.2` (`0-FP` нормативне ядро) та `LVSP v1`
+- **Детерміноване відеоядро [`ullc-codec`](https://github.com/Manul02-NDN/ullc-codec) (`v12.2`):** `7/7` нормативних об'єктів із `0 FP` (побітова ідентичність `x86_64 == ARM64`), `rANS` + `GF(256) EW-RLC` FEC та Zero-Copy `D3D11 / Vulkan / Metal` конвеєр.
+- **Повний набір відеопрограм:** 9-камерний передавач [`LanVid Sender`](https://github.com/Manul02-NDN/LanVid-Sender) (фізичні UVC/HDMI карти захоплення та екран), 9-камерний мультив'юер [`LanVid Monitor`](https://github.com/Manul02-NDN/LanVid-Monitor) із віртуальними DirectShow-камерами `LanVid Cam 1..9`, повнодуплексний [`LanVid Intercom`](https://github.com/Manul02-NDN/LanVid-Intercom) (`Пульт режисера` + `Белтпак`), плагін [`obs-lanvid`](https://github.com/Manul02-NDN/obs-lanvid) для OBS Studio (відеоджерела, 256-ch аудіоміст, 4-слотовий візуальний редактор `.cfx`, `ChronoAV Lip-Sync`, арбітраж 3-станового `Tally`) та мобільна камера **`LanVid Camera`** (Android / iOS).
+
+---
+
+## Апаратна сумісність та збірка з вихідного коду
+
+Усі бінарні компоненти комплексу на `x86_64` зібрані з базовим профілем **`SSE4.2`** та динамічним runtime-диспетчером **`CPUID + XGETBV`** для `AVX2`-ядер — комплекс однаково стабільно працює як на бюджетних ефірних ноутбуках без `AVX2` (наприклад, `Intel Pentium / Celeron Haswell+`), так і на багатоядерних студійних робочих станціях `AMD Ryzen / Intel Core / Xeon` та `Apple Silicon (M1–M4)`.
+
 ```powershell
-# Windows PowerShell (interactive menu or CLI)
-.\scripts\install_sdk.ps1
-.\scripts\install_sdk.ps1 -Mode video -Prefix C:\LanVidSDK
-.\scripts\install_sdk.ps1 -Mode audio -Prefix C:\CrossLinkSDK
+# Збірка SDK, тестів та нативного пульта ChronoControl (Windows x64 / MSVC + Ninja)
+cmake -S . -B build-win64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DLANVID_SDK_COMPONENTS=ALL
+cmake --build build-win64 --config Release --parallel
+ctest --test-dir build-win64 --output-on-failure
+
+# Атомарне пакування єдиного інсталятора LanVid-Suite-v6.5.0-Windows-x64-Setup.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\windows\stage_and_build_suite.ps1 -AppVersion 6.5.0
 ```
 
-### CMake Component Flag (`LANVID_SDK_COMPONENTS`)
 ```bash
-# Build & test BOTH protocols (default)
+# Збірка на macOS (arm64) або Linux (x86_64)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLANVID_SDK_COMPONENTS=ALL
 cmake --build build --parallel
-./build/lanvid_tests
-./build/crosslink_tests
-
-# Build ONLY LanVid Video + 2ch Stereo SDK
-cmake -S . -B build-video -G Ninja -DCMAKE_BUILD_TYPE=Release -DLANVID_SDK_COMPONENTS=VIDEO
-cmake --build build-video --parallel && ./build-video/lanvid_tests
-
-# Build ONLY CrossLink Audio / MIDI / Grid SDK
-cmake -S . -B build-audio -G Ninja -DCMAKE_BUILD_TYPE=Release -DLANVID_SDK_COMPONENTS=AUDIO
-cmake --build build-audio --parallel && ./build-audio/crosslink_tests
+ctest --test-dir build --output-on-failure
 ```
 
-### Cross-Platform SDK Packager & External Client Verification
-```bash
-python3 sdk/build_sdk.py --protocol all   --verify-client
-python3 sdk/build_sdk.py --protocol video --verify-client
-python3 sdk/build_sdk.py --protocol audio --verify-client
-```
+## Пов'язані репозиторії екосистеми
+- **[`Manul02-NDN/ChronoOS`](https://github.com/Manul02-NDN/ChronoOS)** — серверна Hard-RT ОС `ChronoOS v2.4.0` (`Linux 6.12 PREEMPT_RT`, Live-ISO та A/B `Ed25519` OTA).
+- **[`Manul02-NDN/BroadcastDAW`](https://github.com/Manul02-NDN/BroadcastDAW)** — ефірна DAW, `ChronoFX_Rack`, `ChronoFX.clap` (`50/50 .cfx`) та `chrono_fabric_agent` (`CFAB2`).
+- **[`Manul02-NDN/CrossLink`](https://github.com/Manul02-NDN/CrossLink)** — студійний 256×256 AoIP-маршрутизатор та віртуальні драйвери ASIO / CoreAudio HAL.
+- **[`Manul02-NDN/ulac256`](https://github.com/Manul02-NDN/ulac256)** — нормативний `0-FP` 256-канальний аудіокодек `ULAC-256`, `RAID-6 FEC` та `Q24 Polyphase ASRC`.
+- **[`Manul02-NDN/ChronoIEM`](https://github.com/Manul02-NDN/ChronoIEM)** — персональний сценічний Wi-Fi моніторинг музикантів `< 5 мс` (`CMON2`).
+- **[`Manul02-NDN/ullc-codec`](https://github.com/Manul02-NDN/ullc-codec)** — нормативний `0-FP` відеокодек наднизької затримки `ULLC v12.2`.
+- **[`Manul02-NDN/obs-lanvid`](https://github.com/Manul02-NDN/obs-lanvid)** · **[`LanVid-Sender`](https://github.com/Manul02-NDN/LanVid-Sender)** · **[`LanVid-Monitor`](https://github.com/Manul02-NDN/LanVid-Monitor)** · **[`LanVid-Intercom`](https://github.com/Manul02-NDN/LanVid-Intercom)** — інтеграція з OBS Studio, багатокамерний передавач, 9-камерний мультив'юер і студійний інтерком.
 
-### macOS Selectable Universal `.pkg` / `.dmg` Installer
-```bash
-./sdk/apple/build_macos_pkg.sh
-# Produces dist/apple/LanVidCrossLinkSDK-v3.1.0-macOS.pkg & .dmg
-# macOS Installer Customize screen lets users check LanVid Video, CrossLink Audio, or both!
-```
-
----
-
-## Repository Structure
-
-```text
-lanvid/
-├── CMakeLists.txt           # Selectable build: ALL / VIDEO (LanVid v3.1.0) / AUDIO (CrossLink v1.0.0)
-├── scripts/                 # Selectable interactive installers (install_sdk.sh, install_sdk.ps1)
-├── src/
-│   ├── common/              # Protocol-neutral primitives (clock, CRC32C, CPU SIMD, RT threads, UDP sockets, NICs)
-│   ├── lanvid/              # Pure Video + 2ch Stereo Audio core (codec, net, audio, video, platform, sources, core)
-│   └── crosslink/           # Pure 64ch AoIP + MIDI 2.0 + Monitor + Grid core (net, audio, midi, grid, core)
-├── sdk/
-│   ├── include/lanvid/      # LanVid Video C ABI headers (v3.1.0)
-│   ├── include/crosslink/   # CrossLink Audio C ABI headers (v1.0.0)
-│   ├── cpp/                 # Header-only C++17/20 RAII wrappers (lanvid.hpp, crosslink.hpp)
-│   ├── python/              # Zero-dependency ctypes/NumPy wrappers (lanvid_sdk.py, crosslink_sdk.py)
-│   ├── apple/               # SwiftPM (LanVidKit + CrossLinkKit), XCFramework & macOS .pkg builders
-│   ├── android/             # Split Android Gradle AAR modules (:lanvid-sdk + :crosslink-sdk)
-│   └── examples/            # cpp_video_client, cpp_audio_client, cpp_combined_client (shared + static)
-├── tests/
-│   ├── lanvid/              # lanvid_tests (DCT/AVX2/NEON, H.264/H.265, FEC, stereo audio, Multi-Cam, Tally/Intercom)
-│   └── crosslink/           # crosslink_tests (64ch AoIP, MasterClock, SHM Bus, MIDI2, Monitor, L2 Grid, C ABI)
-├── mobile/ios_camera/       # LanVid Camera for iOS (built with LANVID_SDK_COMPONENTS=VIDEO)
-├── android/                 # LanVid Camera for Android (built with LANVID_SDK_COMPONENTS=VIDEO)
-└── docs/                    # PROTOCOL_LANVID.md, PROTOCOL_CROSSLINK.md, App Store pages
-```
-
----
-
-## Documentation
-- **SDK Integration Guide (C++, Swift, Kotlin, Python, Installers):** [sdk/README.md](sdk/README.md)
-- **LanVid Video Wire Protocol (LVSP v1 & LVC):** [docs/PROTOCOL_LANVID.md](docs/PROTOCOL_LANVID.md)
-- **CrossLink Audio Wire Protocol (CLAP v1):** [docs/PROTOCOL_CROSSLINK.md](docs/PROTOCOL_CROSSLINK.md)
-- **LanVid Camera App Store setup:** [mobile/ios_camera/APPSTORE_SETUP.md](mobile/ios_camera/APPSTORE_SETUP.md)
-
-## License
-Licensed under the [MIT License](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+## Ліцензія
+Вихідний код поширюється за відкритою ліцензією **[MIT License](LICENSE)**.
