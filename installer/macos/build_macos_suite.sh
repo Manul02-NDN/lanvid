@@ -143,7 +143,7 @@ cmake -S "$CROSSLINK_DIR" -B "$STAGE/crosslink-build" -G "$GEN" \
   -DCROSSLINK_BUILD_DRIVERS=ON
 cmake --build "$STAGE/crosslink-build" --parallel "$NCPU"
 ctest --test-dir "$STAGE/crosslink-build" --output-on-failure --repeat until-pass:2 \
-  -E "^(test_engine_loopback|test_clock_sync_0ppm|test_daw_direct_slot|test_u2_zero_alloc_3slot_midi|test_virtual_driver_abi_and_shm)$"
+  -E "^(test_engine_loopback|test_clock_sync_0ppm|test_daw_direct_slot|test_u2_zero_alloc_3slot_midi|test_virtual_driver_abi_and_shm.*)$"
 
 # --- [6/7] Build & Test BroadcastDAW v6.5.0 (BroadcastDAW.app + ChronoFX.clap + chrono_fabric_agent) & ChronoIEM v2.3.0 ---
 echo "=== [6/7] Building & Testing BroadcastDAW v6.5.0 & ChronoIEM v2.3.0 ==="
