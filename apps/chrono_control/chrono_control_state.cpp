@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
 
 namespace chrono_control {
@@ -41,6 +42,8 @@ ChronoControlState::ChronoControlState() {
     for (int i = 0; i < kMatrixSize; ++i) {
         matrix_bits_[i][static_cast<size_t>(i >> 6)] |= (1ULL << (i & 63));
     }
+    quick_air_.peaks_dbfs.fill(-120.0f);
+    quick_air_.entries.push_back(QuickAirSessionEntry{"builtin", "builtin", "★ Вбудований музичний ансамбль (0 файлів)", 64});
     load_profiles_from_disk();
     if (!profiles_.empty() && !profiles_[0].endpoint.empty()) {
         endpoint_text_ = profiles_[0].endpoint;
@@ -92,6 +95,8 @@ void ChronoControlState::trigger_disconnect() {
     // Reset live meters honestly to -120.0 dBFS silence on disconnect!
     if (!demo_mode_) {
         for (auto& p : preamps_) p.peak_dbfs = -120.0f;
+        quick_air_.peaks_dbfs.fill(-120.0f);
+        quick_air_.active = false;
         health_.pa_peak_l_dbfs = -120.0f;
         health_.pa_peak_r_dbfs = -120.0f;
         health_.audiod_online  = false;
@@ -187,6 +192,214 @@ void ChronoControlState::pump_ui_tick() {
     if (local.has_iem)       apply_iem_state_json(local.iem_js);
     if (local.has_fabric)    apply_fabric_state_json(local.fabric_js);
     if (local.has_ptp)       apply_ptp_ltc_json(local.ptp_js);
+    if (local.has_quick_air) apply_quick_air_json(local.quick_air_js);
+}
+
+void ChronoControlState::set_quick_air_source_mode(int src0_alsa_1_mt) {
+    if (src0_alsa_1_mt == 0) {
+        quick_air_.source = 0;
+    } else {
+        const auto& ent = quick_air_.entries.empty()
+            ? QuickAirSessionEntry{"builtin", "builtin", "", 64}
+            : quick_air_.entries[static_cast<size_t>(std::clamp<int>(quick_air_.selected_entry, 0, static_cast<int>(quick_air_.entries.size()) - 1))];
+        quick_air_.source = (ent.kind == "builtin") ? 1 : 2;
+    }
+    if (quick_air_.active) {
+        quick_air_.active = false;
+        toggle_quick_air_broadcast();
+    }
+}
+
+void ChronoControlState::set_quick_air_channels(int ch) {
+    quick_air_.channels = std::clamp(ch, 1, 256);
+    if (quick_air_.active) {
+        quick_air_.active = false;
+        toggle_quick_air_broadcast();
+    }
+}
+
+void ChronoControlState::select_quick_air_entry(int idx) {
+    if (quick_air_.entries.empty()) return;
+    const int n = static_cast<int>(quick_air_.entries.size());
+    quick_air_.selected_entry = ((idx % n) + n) % n;
+    const auto& ent = quick_air_.entries[static_cast<size_t>(quick_air_.selected_entry)];
+    quick_air_.source = (ent.kind == "builtin") ? 1 : 2;
+    if (ent.kind != "builtin" && ent.channels > 0) {
+        quick_air_.channels = std::clamp(ent.channels, 1, 256);
+    }
+    if (quick_air_.active) {
+        quick_air_.active = false;
+        toggle_quick_air_broadcast();
+    }
+}
+
+void ChronoControlState::toggle_quick_air_broadcast() {
+    const bool want = !quick_air_.active;
+    quick_air_.active = want;
+    QuickAirSessionEntry ent{"builtin", "builtin", "Вбудований ансамбль", quick_air_.channels};
+    if (!quick_air_.entries.empty()) {
+        ent = quick_air_.entries[static_cast<size_t>(std::clamp<int>(quick_air_.selected_entry, 0, static_cast<int>(quick_air_.entries.size()) - 1))];
+    }
+    const int src = quick_air_.source;
+    const int ch  = quick_air_.channels;
+    const int lp  = quick_air_.loop_enabled ? 1 : 0;
+    status_banner_ = want
+        ? ("Швидкий Ефір ЗАПУЩЕНО (" + std::to_string(ch) + " каналів у LAN)")
+        : "Швидкий Ефір зупинено";
+
+    if (poll_enabled_) {
+        enqueue_job([this, want, src, ch, lp, ent](ChronoApiClient& api) {
+            std::ostringstream js;
+            js << "{\"action\":\"" << (want ? "start" : "stop") << "\",\"active\":" << (want ? 1 : 0)
+               << ",\"channels\":" << ch << ",\"loop_enabled\":" << lp;
+            if (src == 0) {
+                js << ",\"source\":\"alsa\"";
+            } else if (ent.kind == "vault") {
+                js << ",\"source\":\"vault\",\"vault_file\":\"" << api_json::escape_json(ent.id) << "\"";
+            } else if (ent.kind == "session") {
+                js << ",\"source\":\"session\",\"session_id\":\"" << api_json::escape_json(ent.id) << "\"";
+            } else {
+                js << ",\"source\":\"builtin\"";
+            }
+            js << "}";
+            api.http_post("/api/v1/quick-air/control", js.str(), 1500);
+            net_sent_cmds_.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+}
+
+void ChronoControlState::quick_air_transport(const std::string& act, uint64_t seek_frame) {
+    if (poll_enabled_) {
+        enqueue_job([this, act, seek_frame](ChronoApiClient& api) {
+            std::ostringstream js;
+            js << "{\"action\":\"" << api_json::escape_json(act) << "\",\"frame\":" << seek_frame << "}";
+            api.http_post("/api/v1/quick-air/control", js.str(), 1000);
+            net_sent_cmds_.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+}
+
+void ChronoControlState::toggle_quick_air_loop() {
+    quick_air_.loop_enabled = !quick_air_.loop_enabled;
+    const int lp = quick_air_.loop_enabled ? 1 : 0;
+    if (poll_enabled_) {
+        enqueue_job([this, lp](ChronoApiClient& api) {
+            api.http_post("/api/v1/quick-air/control",
+                          "{\"action\":\"loop\",\"loop_enabled\":" + std::to_string(lp) + "}", 1000);
+            net_sent_cmds_.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+}
+
+void ChronoControlState::upload_quick_air_folder(const std::string& folder_utf8) {
+    if (folder_utf8.empty()) return;
+    status_banner_ = "Сканування папки WAV / RF64: " + folder_utf8 + "…";
+    enqueue_job([this, folder_utf8](ChronoApiClient& api) {
+        std::error_code ec;
+        const auto root = lanvid::fs::utf8_to_path(folder_utf8);
+        std::vector<std::filesystem::path> wavs;
+        for (const auto& de : std::filesystem::directory_iterator(root, ec)) {
+            if (ec || !de.is_regular_file(ec)) continue;
+            std::string ext = lanvid::fs::path_to_utf8(de.path().extension());
+            for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ext == ".wav" || ext == ".rf64" || ext == ".bw64") {
+                wavs.push_back(de.path());
+            }
+        }
+        std::sort(wavs.begin(), wavs.end());
+        if (wavs.empty()) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            inbox_.has_auth_event = true;
+            inbox_.connected      = connected_;
+            inbox_.authenticated  = authenticated_;
+            inbox_.banner         = "У вибраній папці немає файлів .wav / .rf64";
+            return;
+        }
+        std::string title = lanvid::fs::path_to_utf8(root.filename());
+        if (title.empty()) title = "Multitrack_" + std::to_string(wavs.size()) + "ch";
+
+        auto cr = api.http_post("/api/v1/multitrack/session/create",
+                                "{\"title\":\"" + api_json::escape_json(title) + "\",\"pin_to_ram\":true}", 3000);
+        std::string sid;
+        if (!cr.ok || !api_json::extract_json_string(cr.body, "session_id", sid) || sid.empty()) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            inbox_.has_auth_event = true;
+            inbox_.connected      = connected_;
+            inbox_.authenticated  = authenticated_;
+            inbox_.banner         = "Помилка створення мультитрек-сесії на сервері";
+            return;
+        }
+
+        constexpr size_t kChunkSz = 1024U * 1024U; // 1 MiB streaming chunks
+        std::vector<char> cbuf(kChunkSz);
+        for (size_t i = 0; i < wavs.size(); ++i) {
+            std::string raw_nm = lanvid::fs::path_to_utf8(wavs[i].filename());
+            std::string safe_nm;
+            char pfx[16];
+            std::snprintf(pfx, sizeof(pfx), "%03zu_", i + 1);
+            safe_nm = pfx;
+            for (char ch : raw_nm) {
+                const unsigned char uc = static_cast<unsigned char>(ch);
+                safe_nm.push_back((std::isalnum(uc) || ch == '.' || ch == '_' || ch == '-') ? ch : '_');
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                inbox_.has_auth_event = true;
+                inbox_.connected      = true;
+                inbox_.authenticated  = true;
+                inbox_.banner         = "Завантаження " + std::to_string(i + 1) + "/" + std::to_string(wavs.size()) + ": " + raw_nm;
+            }
+            auto ifs = lanvid::fs::open_ifstream_utf8(lanvid::fs::path_to_utf8(wavs[i]), std::ios::binary);
+            if (!ifs.is_open()) continue;
+            uint64_t off = 0;
+            while (ifs) {
+                ifs.read(cbuf.data(), static_cast<std::streamsize>(cbuf.size()));
+                const auto got = static_cast<size_t>(ifs.gcount());
+                if (got == 0) break;
+                const bool is_eof = ifs.eof() || (ifs.peek() == EOF);
+                std::string up_path = "/api/v1/multitrack/upload?session_id=" + sid +
+                                      "&name=" + safe_nm +
+                                      "&offset=" + std::to_string(off) +
+                                      "&eof=" + (is_eof ? "1" : "0");
+                auto ur = api.http_post(up_path, std::string_view(cbuf.data(), got), 15000);
+                if (!ur.ok) break;
+                off += got;
+            }
+        }
+        auto fr = api.http_post("/api/v1/multitrack/session/finalize",
+                                "{\"session_id\":\"" + api_json::escape_json(sid) +
+                                "\",\"title\":\"" + api_json::escape_json(title) + "\"}", 30000);
+        auto qr = api.http_get("/api/v1/quick-air/status", 2000);
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (qr.ok) {
+            inbox_.has_quick_air = true;
+            inbox_.quick_air_js  = std::move(qr.body);
+        }
+        inbox_.has_auth_event = true;
+        inbox_.connected      = true;
+        inbox_.authenticated  = true;
+        inbox_.banner         = fr.ok
+            ? ("Завантажено мультитрек «" + title + "» (" + std::to_string(wavs.size()) + " файлів)")
+            : ("Помилка фіналізації мультитреку: " + fr.error);
+    });
+}
+
+void ChronoControlState::reset_rt_jitter_peaks() {
+    health_.worst_max_us = 0.0f;
+    health_.worst_p99_us = 0.0f;
+    for (auto& ci : cores_) {
+        ci.jitter_max_us = 0.0f;
+        ci.jitter_p99_us = 0.0f;
+        ci.hist_max_us.fill(0.0f);
+        ci.hist_p99_us.fill(0.0f);
+    }
+    status_banner_ = lang_uk_ ? "Скинуто пікові значення RT джитеру (CPU 4–9)" : "Reset RT wakeup jitter peaks";
+    if (poll_enabled_) {
+        enqueue_job([this](ChronoApiClient& api) {
+            api.http_post("/api/v1/system/reset-rt-jitter", "{}", 1000);
+            net_sent_cmds_.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
 }
 
 bool ChronoControlState::get_crosspoint(int src, int dst) const noexcept {
@@ -800,6 +1013,85 @@ void ChronoControlState::apply_ptp_ltc_json(std::string_view js) {
     api_json::extract_json_string(js, "ltc_timecode", health_.ptp_ltc_tc);
 }
 
+void ChronoControlState::apply_quick_air_json(std::string_view js) {
+    bool act = false, lp = true;
+    int src = 1, ch = 64, mst = 0, sub = 0, ain = 2, sr = 48000;
+    if (api_json::extract_json_bool(js, "active", act))       quick_air_.active = act;
+    if (api_json::extract_json_bool(js, "loop_enabled", lp))  quick_air_.loop_enabled = lp;
+    if (api_json::extract_json_int(js, "source", src) && act) quick_air_.source = src;
+    if (api_json::extract_json_int(js, "channels", ch) && act && ch > 0) quick_air_.channels = ch;
+    if (api_json::extract_json_int(js, "mt_state", mst))      quick_air_.mt_state = mst;
+    if (api_json::extract_json_int(js, "subscribers", sub))   quick_air_.subscribers = static_cast<uint32_t>(std::max(0, sub));
+    if (api_json::extract_json_int(js, "alsa_in_ch", ain))    quick_air_.alsa_in_ch = std::max(1, ain);
+    if (api_json::extract_json_int(js, "mt_sample_rate", sr) && sr > 0) quick_air_.sample_rate = static_cast<uint32_t>(sr);
+    api_json::extract_json_uint64(js, "mt_pos_frame", quick_air_.pos_frame);
+    api_json::extract_json_uint64(js, "mt_total_frames", quick_air_.total_frames);
+    api_json::extract_json_string(js, "label", quick_air_.label);
+    api_json::extract_json_string(js, "alsa_card", quick_air_.alsa_card);
+
+    std::vector<int> pks;
+    if (api_json::extract_json_int_array(js, "peaks_x10", pks)) {
+        for (size_t i = 0; i < 256; ++i) {
+            quick_air_.peaks_dbfs[i] = (i < pks.size()) ? (static_cast<float>(pks[i]) * 0.1f) : -120.0f;
+        }
+    }
+
+    // Rebuild available multitrack sessions + vault concerts list while preserving selected entry ID
+    std::string prev_id = (!quick_air_.entries.empty() && quick_air_.selected_entry >= 0 &&
+                           quick_air_.selected_entry < static_cast<int>(quick_air_.entries.size()))
+                              ? quick_air_.entries[static_cast<size_t>(quick_air_.selected_entry)].id
+                              : "builtin";
+    std::vector<QuickAirSessionEntry> next_entries;
+    next_entries.push_back(QuickAirSessionEntry{"builtin", "builtin", "★ Вбудований музичний ансамбль (0 файлів)", 64});
+
+    const size_t spos = js.find("\"sessions\":[");
+    if (spos != std::string_view::npos) {
+        size_t p = spos + 12;
+        const size_t vpos = js.find("\"vault_files\":[", p);
+        const size_t send = (vpos != std::string_view::npos) ? vpos : js.size();
+        while (p < send) {
+            const size_t ob = js.find('{', p);
+            if (ob == std::string_view::npos || ob >= send) break;
+            const size_t cb = js.find('}', ob);
+            if (cb == std::string_view::npos || cb > send) break;
+            std::string_view sobj = js.substr(ob, cb - ob + 1);
+            std::string sid, stitle;
+            int sch = 64;
+            if (api_json::extract_json_string(sobj, "id", sid) && !sid.empty() && sid != "builtin_ensemble") {
+                api_json::extract_json_string(sobj, "title", stitle);
+                api_json::extract_json_int(sobj, "channels", sch);
+                next_entries.push_back(QuickAirSessionEntry{
+                    "session", sid, (stitle.empty() ? sid : stitle) + " (" + std::to_string(sch) + " кан.)", sch});
+            }
+            p = cb + 1;
+        }
+    }
+    const size_t vpos = js.find("\"vault_files\":[");
+    if (vpos != std::string_view::npos) {
+        size_t p = vpos + 15;
+        while (p < js.size()) {
+            const size_t ob = js.find('{', p);
+            if (ob == std::string_view::npos) break;
+            const size_t cb = js.find('}', ob);
+            if (cb == std::string_view::npos) break;
+            std::string_view vobj = js.substr(ob, cb - ob + 1);
+            std::string vnm;
+            if (api_json::extract_json_string(vobj, "name", vnm) && !vnm.empty()) {
+                next_entries.push_back(QuickAirSessionEntry{"vault", vnm, "Архів RF64: " + vnm, 256});
+            }
+            p = cb + 1;
+        }
+    }
+    quick_air_.entries = std::move(next_entries);
+    quick_air_.selected_entry = 0;
+    for (size_t i = 0; i < quick_air_.entries.size(); ++i) {
+        if (quick_air_.entries[i].id == prev_id) {
+            quick_air_.selected_entry = static_cast<int>(i);
+            break;
+        }
+    }
+}
+
 void ChronoControlState::start_worker() {
     std::lock_guard<std::mutex> lk(mtx_);
     stop_worker_ = false;
@@ -945,12 +1237,17 @@ void ChronoControlState::worker_loop() {
                 auto rt = api.get_telemetry();
                 if (rt.ok) {
                     auto ra = api.get_audio_state();
+                    auto rq = api.http_get("/api/v1/quick-air/status", 500);
                     std::lock_guard<std::mutex> lk(mtx_);
                     inbox_.has_telemetry = true;
                     inbox_.telemetry_js  = std::move(rt.body);
                     if (ra.ok) {
                         inbox_.has_audio = true;
                         inbox_.audio_js  = std::move(ra.body);
+                    }
+                    if (rq.ok) {
+                        inbox_.has_quick_air = true;
+                        inbox_.quick_air_js  = std::move(rq.body);
                     }
                 } else if (rt.status_code == 401 || rt.status_code == 403) {
                     worker_authed = false;

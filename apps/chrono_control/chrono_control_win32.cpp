@@ -310,18 +310,18 @@ public:
         draw_text(uk ? "Пульт ChronoOS Stagebox" : "ChronoOS Remote Console",
                   {12, 26, compact_top ? 150.0f : 175.0f, 16}, fmt_xs, UiColor::hex(0x94A3B8));
 
-        const float x_srv  = compact_top ? 166.0f : 194.0f;
-        const float w_srv  = compact_top ? 192.0f : 228.0f;
+        const float x_srv  = compact_top ? 162.0f : 188.0f;
+        const float w_srv  = compact_top ? 172.0f : 210.0f;
         const float x_usr  = x_srv + w_srv + 6.0f;
-        const float w_usr  = compact_top ? 118.0f : 146.0f;
+        const float w_usr  = compact_top ? 108.0f : 134.0f;
         const float x_pwd  = x_usr + w_usr + 6.0f;
-        const float w_pwd  = compact_top ? 116.0f : 146.0f;
+        const float w_pwd  = compact_top ? 108.0f : 134.0f;
         const float x_con  = x_pwd + w_pwd + 6.0f;
-        const float w_con  = compact_top ? 104.0f : 124.0f;
+        const float w_con  = compact_top ? 98.0f  : 118.0f;
         const float x_dsc  = x_con + w_con + 6.0f;
-        const float w_dsc  = compact_top ? 94.0f  : 114.0f;
+        const float w_dsc  = compact_top ? 90.0f  : 108.0f;
         const float x_prf  = x_dsc + w_dsc + 6.0f;
-        const float w_prf  = compact_top ? 86.0f  : 102.0f;
+        const float w_prf  = compact_top ? 84.0f  : 98.0f;
 
         draw_text_input({x_srv, 8, w_srv, 32}, uk ? "Сервер:" : "Server:", state.endpoint_text(), FocusField::Endpoint, false);
         draw_text_input({x_usr, 8, w_usr, 32}, uk ? "Логін:" : "Login:",   state.username(),      FocusField::Username, false);
@@ -342,52 +342,55 @@ public:
         draw_button({x_prf, 8, w_prf, 32}, uk ? "Профілі ▾" : "Profiles ▾", show_profiles_modal, UiColor::hex(0x818CF8),
                     [this]() { show_profiles_modal = !show_profiles_modal; show_cfx_picker = false; }, true);
 
-        const float w_oa = compact_top ? 86.0f : 108.0f;
-        const float w_ln = compact_top ? 42.0f : 50.0f;
+        const float w_oa = compact_top ? 136.0f : 168.0f;
+        const float w_ln = compact_top ? 42.0f  : 50.0f;
         draw_button({W - w_ln - w_oa - 18.0f, 8, w_oa, 32},
-                    hl.on_air_locked ? "🔒 ON AIR" : "🔓 ON AIR",
+                    uk ? (hl.on_air_locked ? "🔒 Блок налаштувань" : "🔓 Блок налаштувань")
+                       : (hl.on_air_locked ? "🔒 Config Locked" : "🔓 Lock Config"),
                     hl.on_air_locked, UiColor::hex(0xEF4444),
                     [this]() { state.toggle_on_air_lock(); });
         draw_button({W - w_ln - 12.0f, 8, w_ln, 32}, uk ? "UA" : "EN", false, UiColor::hex(0x00D2FF),
                     [this]() { state.set_language_uk(!state.language_uk()); });
 
-        // ==================== TOP BAR ROW 2 (6 Studio Tabs + Live Health Badge) ====================
-        const char* tab_ua[6] = {
-            "1. Матриця 256×256", "2. Преампи CSPL2", "3. Сценічний DSP (.CFX)",
-            "4. ChronoIEM та PFL", "5. Рекордер RF64 і Сцени", "6. Телеметрія Xeon"
+        // ==================== TOP BAR ROW 2 (7 Studio Tabs — Default: "1. Швидкий Ефір" + Live Health Badge) ====================
+        const char* tab_ua[7] = {
+            "1. Швидкий Ефір", "2. Матриця 256×256", "3. Преампи CSPL2", "4. Сценічний DSP (.CFX)",
+            "5. ChronoIEM та PFL", "6. Рекордер RF64", "7. Телеметрія Xeon"
         };
-        const char* tab_ua_short[6] = {
-            "1. Матриця", "2. Преампи", "3. Плагіни .CFX",
-            "4. ChronoIEM", "5. RF64 і Сцени", "6. Ядра Xeon"
+        const char* tab_ua_short[7] = {
+            "1. Швидкий Ефір", "2. Матриця", "3. Преампи", "4. Плагіни .CFX",
+            "5. ChronoIEM", "6. RF64 і Сцени", "7. Ядра Xeon"
         };
-        const char* tab_en[6] = {
-            "1. Matrix 256x256", "2. CSPL2 Preamps", "3. Stage DSP (.CFX)",
-            "4. ChronoIEM & PFL", "5. RF64 & Scenes", "6. Xeon Telemetry"
+        const char* tab_en[7] = {
+            "1. Quick On-Air", "2. Matrix 256x256", "3. CSPL2 Preamps", "4. Stage DSP (.CFX)",
+            "5. ChronoIEM & PFL", "6. RF64 & Scenes", "7. Xeon Telemetry"
         };
         float tx = 12.0f;
-        for (int t = 0; t < 6; ++t) {
-            const float tw = compact_top ? 124.0f : ((t == 2 || t == 4) ? 176.0f : 154.0f);
+        for (int t = 0; t < 7; ++t) {
+            const float tw = compact_top ? (t == 0 ? 124.0f : 108.0f)
+                                         : (t == 3 ? 162.0f : (t == 0 ? 142.0f : 140.0f));
             const char* lbl = uk ? (compact_top ? tab_ua_short[t] : tab_ua[t]) : tab_en[t];
-            draw_button({tx, 49, tw, 33}, lbl, active_tab == t, UiColor::hex(0x00D2FF),
+            draw_button({tx, 49, tw, 33}, lbl, active_tab == t,
+                        t == 0 ? UiColor::hex(0x10B981) : UiColor::hex(0x00D2FF),
                         [this, t]() { active_tab = t; });
-            tx += tw + (compact_top ? 4.0f : 6.0f);
+            tx += tw + (compact_top ? 4.0f : 5.0f);
         }
 
         // Right-aligned live server status pill
-        if (W - tx > 180.0f) {
+        if (W - tx > 160.0f) {
             char pill[256];
             if (state.is_authenticated()) {
                 std::snprintf(pill, sizeof(pill), "● %s (%s) | RT max %.2f мкс",
                               hl.hostname.c_str(), state.auth_role().c_str(), hl.worst_max_us);
-                fill_rect({tx + 4, 51, W - tx - 18, 29}, UiColor{0.06f, 0.25f, 0.18f, 1.0f}, 5.0f);
-                stroke_rect({tx + 4, 51, W - tx - 18, 29}, UiColor::hex(0x10B981), 1.0f, 5.0f);
-                draw_text(pill, {tx + 12, 51, W - tx - 34, 29}, fmt_xs, UiColor::hex(0x6EE7B7),
+                fill_rect({tx + 4, 51, W - tx - 16, 29}, UiColor{0.06f, 0.25f, 0.18f, 1.0f}, 5.0f);
+                stroke_rect({tx + 4, 51, W - tx - 16, 29}, UiColor::hex(0x10B981), 1.0f, 5.0f);
+                draw_text(pill, {tx + 10, 51, W - tx - 28, 29}, fmt_xs, UiColor::hex(0x6EE7B7),
                           DWRITE_TEXT_ALIGNMENT_CENTER);
             } else {
-                fill_rect({tx + 4, 51, W - tx - 18, 29}, UiColor::hex(0x1B2232), 5.0f);
-                stroke_rect({tx + 4, 51, W - tx - 18, 29}, UiColor::hex(0x334155), 1.0f, 5.0f);
-                draw_text(uk ? "○ ОФЛАЙН — введіть адресу та натисніть «Увійти»" : "○ OFFLINE — click Connect",
-                          {tx + 12, 51, W - tx - 34, 29}, fmt_xs, UiColor::hex(0x94A3B8),
+                fill_rect({tx + 4, 51, W - tx - 16, 29}, UiColor::hex(0x1B2232), 5.0f);
+                stroke_rect({tx + 4, 51, W - tx - 16, 29}, UiColor::hex(0x334155), 1.0f, 5.0f);
+                draw_text(uk ? "○ ОФЛАЙН — натисніть «Увійти»" : "○ OFFLINE — click Connect",
+                          {tx + 10, 51, W - tx - 28, 29}, fmt_xs, UiColor::hex(0x94A3B8),
                           DWRITE_TEXT_ALIGNMENT_CENTER);
             }
         }
@@ -395,23 +398,24 @@ public:
         // ==================== MAIN CONTENT AREA ====================
         UiRect content{14, 100, W - 28, H - 136};
         switch (active_tab) {
-            case 0: render_tab_matrix(content, uk); break;
-            case 1: render_tab_preamps(content, uk); break;
-            case 2: render_tab_cfx(content, uk); break;
-            case 3: render_tab_iem_pfl(content, uk); break;
-            case 4: render_tab_rf64_scenes(content, uk); break;
+            case 0: render_tab_quick_air(content, uk); break;
+            case 1: render_tab_matrix(content, uk); break;
+            case 2: render_tab_preamps(content, uk); break;
+            case 3: render_tab_cfx(content, uk); break;
+            case 4: render_tab_iem_pfl(content, uk); break;
+            case 5: render_tab_rf64_scenes(content, uk); break;
             default: render_tab_telemetry(content, uk); break;
         }
 
-        // ==================== FOOTER STATUS BAR ====================
+        // ==================== FOOTER STATUS BAR (Wide right box so rt_alloc=0 is NEVER clipped!) ====================
         fill_rect({0, H - 28, W, 28}, UiColor::hex(0x0E131D));
         draw_line(0, H - 28, W, H - 28, UiColor::hex(0x1E293B), 1.0f);
-        draw_text(state.status_banner(), {14, H - 28, W * 0.62f, 28}, fmt_xs, UiColor::hex(0x94A3B8));
+        draw_text(state.status_banner(), {14, H - 28, W * 0.43f, 28}, fmt_xs, UiColor::hex(0x94A3B8));
         char fstat[256];
-        std::snprintf(fstat, sizeof(fstat), "OS: %s | Слот %s (boot_ok=%d) | PA L/R: %.1f / %.1f dBFS | rt_alloc=%u",
+        std::snprintf(fstat, sizeof(fstat), "OS: %s | Слот %s (ok=%d) | PA L/R: %.1f / %.1f dBFS | rt_alloc=%u",
                       hl.os_version.c_str(), hl.active_slot.c_str(), hl.boot_ok ? 1 : 0,
                       hl.pa_peak_l_dbfs, hl.pa_peak_r_dbfs, hl.rt_alloc_count);
-        draw_text(fstat, {W * 0.60f, H - 28, W * 0.40f - 14, 28}, fmt_mono, UiColor::hex(0x64748B),
+        draw_text(fstat, {W * 0.44f, H - 28, W * 0.56f - 20.0f, 28}, fmt_mono, UiColor::hex(0x64748B),
                   DWRITE_TEXT_ALIGNMENT_TRAILING);
 
         // ==================== MODAL OVERLAYS (WITH INPUT BARRIER) ====================
@@ -421,6 +425,190 @@ public:
         if (rt->EndDraw() == D2DERR_RECREATE_TARGET) {
             safe_release(brush);
             safe_release(rt);
+        }
+    }
+
+    void render_tab_quick_air(UiRect area, bool uk) {
+        const auto& qa = state.quick_air();
+        const float left_w = std::floor(area.w * 0.54f);
+        UiRect src_card{area.x, area.y, left_w, area.h};
+        UiRect air_card{area.x + left_w + 12.0f, area.y, area.w - left_w - 12.0f, area.h};
+        fill_rect(src_card, UiColor::hex(0x131926), 8.0f);
+        stroke_rect(src_card, UiColor::hex(0x232F45), 1.0f, 8.0f);
+        fill_rect(air_card, UiColor::hex(0x131926), 8.0f);
+        stroke_rect(air_card, qa.active ? UiColor::hex(0x10B981) : UiColor::hex(0x232F45), qa.active ? 1.8f : 1.0f, 8.0f);
+
+        // Left Card: 1-Click Audio Source Selector (ALSA Console vs Multitrack 8..256 ch)
+        draw_text(uk ? "Крок 1 із 3 — Оберіть джерело звуку на сервері ChronoOS"
+                     : "Step 1 of 3 — Choose ChronoOS Server Audio Source",
+                  {src_card.x + 16, src_card.y + 10, src_card.w - 32, 24}, fmt_md_bold, UiColor::hex(0xE2E8F0));
+
+        const bool is_alsa = (qa.source == 0);
+        const float half_w = (src_card.w - 40.0f) * 0.5f;
+        draw_button({src_card.x + 16, src_card.y + 42, half_w, 42},
+                    uk ? "🎛 Фізичний пульт / Карта (ALSA)" : "🎛 Physical Console / ALSA",
+                    is_alsa, UiColor::hex(0x00D2FF),
+                    [this]() { state.set_quick_air_source_mode(0); });
+        draw_button({src_card.x + 24 + half_w, src_card.y + 42, half_w, 42},
+                    uk ? "🎵 Мультитрек / Саундчек (Loop)" : "🎵 Multitrack / Soundcheck",
+                    !is_alsa, UiColor::hex(0x10B981),
+                    [this]() { state.set_quick_air_source_mode(1); });
+
+        // ALSA info box or Multitrack Session + Channel Count + Folder Upload
+        if (is_alsa) {
+            UiRect abox{src_card.x + 16, src_card.y + 98, src_card.w - 32, 86};
+            fill_rect(abox, UiColor::hex(0x0F1522), 6.0f);
+            stroke_rect(abox, UiColor::hex(0x283650), 1.0f, 6.0f);
+            char al1[256];
+            std::snprintf(al1, sizeof(al1), uk ? "Активний аудіоінтерфейс сервера: %s (%d входів • 48 кГц)"
+                                               : "Active Server Interface: %s (%d inputs • 48 kHz)",
+                          qa.alsa_card.c_str(), qa.alsa_in_ch);
+            draw_text(al1, {abox.x + 12, abox.y + 12, abox.w - 24, 22}, fmt_md_bold, UiColor::hex(0x38BDF8));
+            draw_text(uk ? "Усі фізичні входи передаються без втрат (ULAC-256 L0, 0 мс) прямо у CrossLink Studio по мережі."
+                         : "All physical inputs stream lossless (ULAC-256 L0, 0 ms) directly to CrossLink Studio over LAN.",
+                      {abox.x + 12, abox.y + 40, abox.w - 24, 34}, fmt_xs, UiColor::hex(0x94A3B8));
+        } else {
+            draw_text(uk ? "Обрана сесія мультитреку (або концерт з архіву RF64):"
+                         : "Selected Multitrack Session (or RF64 Vault Concert):",
+                      {src_card.x + 16, src_card.y + 96, src_card.w - 32, 18}, fmt_xs, UiColor::hex(0x94A3B8));
+
+            std::string cur_title = (!qa.entries.empty() && qa.selected_entry < static_cast<int>(qa.entries.size()))
+                ? qa.entries[static_cast<size_t>(qa.selected_entry)].title
+                : "★ Вбудований музичний ансамбль (0 файлів)";
+            draw_button({src_card.x + 16, src_card.y + 118, 38, 32}, "◀", false, UiColor::hex(0x00D2FF),
+                        [this, cur = qa.selected_entry]() { state.select_quick_air_entry(cur - 1); });
+            draw_button({src_card.x + 60, src_card.y + 118, src_card.w - 120, 32}, cur_title, true, UiColor::hex(0x00D2FF),
+                        [this, cur = qa.selected_entry]() { state.select_quick_air_entry(cur + 1); });
+            draw_button({src_card.x + src_card.w - 54, src_card.y + 118, 38, 32}, "▶", false, UiColor::hex(0x00D2FF),
+                        [this, cur = qa.selected_entry]() { state.select_quick_air_entry(cur + 1); });
+
+            draw_button({src_card.x + 16, src_card.y + 158, src_card.w - 32, 32},
+                        uk ? "📂 Завантажити папку WAV / RF64 з цього ПК на сервер…"
+                           : "📂 Upload WAV / RF64 Folder from PC to Server…",
+                        false, UiColor::hex(0x818CF8),
+                        [this, uk]() {
+                            const std::string def_dir = lanvid::fs::user_documents_dir("LanVid");
+                            const std::string picked = lanvid::fs::native_pick_folder_dialog(
+                                hwnd, uk ? "Оберіть папку зі стемами WAV / RF64" : "Pick WAV / RF64 Multitrack Folder", def_dir);
+                            if (!picked.empty()) state.upload_quick_air_folder(picked);
+                        });
+        }
+
+        // Channel Count Selector [ 8 | 16 | 32 | 64 | 128 | 256 ] (Default 64!)
+        const float ch_y = src_card.y + 204.0f;
+        draw_text(uk ? "Масштаб потоку в ефір (кількість каналів, за замовчуванням 64):"
+                     : "Broadcast Stream Channel Count (default 64):",
+                  {src_card.x + 16, ch_y, src_card.w - 32, 18}, fmt_xs, UiColor::hex(0xCBD5E1));
+        static constexpr int kChOpts[6] = { 8, 16, 32, 64, 128, 256 };
+        const float pill_w = (src_card.w - 32.0f - 5 * 6.0f) / 6.0f;
+        for (int i = 0; i < 6; ++i) {
+            const int ch_v = kChOpts[i];
+            char clbl[32];
+            if (ch_v == 64) std::snprintf(clbl, sizeof(clbl), uk ? "64 кан. ★" : "64 ch ★");
+            else            std::snprintf(clbl, sizeof(clbl), uk ? "%d кан." : "%d ch", ch_v);
+            draw_button({src_card.x + 16 + i * (pill_w + 6.0f), ch_y + 22, pill_w, 32},
+                        clbl, qa.channels == ch_v, UiColor::hex(0x10B981),
+                        [this, ch_v]() { state.set_quick_air_channels(ch_v); });
+        }
+
+        // Multitrack Transport & Seek Timeline
+        const float tr_y = ch_y + 68.0f;
+        draw_text(uk ? "Транспорт мультитреку (Play / Pause / Loop / Таймлайн):"
+                     : "Multitrack Transport (Play / Pause / Loop / Timeline):",
+                  {src_card.x + 16, tr_y, src_card.w - 32, 18}, fmt_xs, UiColor::hex(0x94A3B8));
+        draw_button({src_card.x + 16, tr_y + 22, 92, 32}, "▶ Play", qa.mt_state == 1, UiColor::hex(0x10B981),
+                    [this]() { state.quick_air_transport("play"); });
+        draw_button({src_card.x + 114, tr_y + 22, 96, 32}, "⏸ Pause", qa.mt_state == 2, UiColor::hex(0xF59E0B),
+                    [this]() { state.quick_air_transport("pause"); });
+        draw_button({src_card.x + 216, tr_y + 22, 134, 32},
+                    qa.loop_enabled ? (uk ? "🔁 Loop: УВІМК" : "🔁 Loop: ON") : (uk ? "🔁 Loop: ВИМК" : "🔁 Loop: OFF"),
+                    qa.loop_enabled, UiColor::hex(0x00D2FF),
+                    [this]() { state.toggle_quick_air_loop(); });
+
+        const uint32_t sr = qa.sample_rate ? qa.sample_rate : 48000U;
+        const uint32_t cur_s = static_cast<uint32_t>(qa.pos_frame / sr);
+        const uint32_t tot_s = static_cast<uint32_t>(qa.total_frames / sr);
+        char tbuf[64];
+        std::snprintf(tbuf, sizeof(tbuf), "%02u:%02u / %02u:%02u", cur_s / 60, cur_s % 60, tot_s / 60, tot_s % 60);
+        draw_text(tbuf, {src_card.x + 358, tr_y + 22, src_card.w - 374, 32}, fmt_mono, UiColor::hex(0xE2E8F0),
+                  DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+        const float tot_f = static_cast<float>(std::max<uint64_t>(1ULL, qa.total_frames));
+        draw_hslider({src_card.x + 16, tr_y + 60, src_card.w - 32, 24},
+                     static_cast<float>(std::min<uint64_t>(qa.pos_frame, qa.total_frames)), 0.0f, tot_f,
+                     UiColor::hex(0x00D2FF),
+                     [this](float fr) { state.quick_air_transport("seek", static_cast<uint64_t>(std::max(0.0f, fr))); });
+
+        // Bottom quick 3-step cheat-sheet inside Left Card
+        if (src_card.y + src_card.h - (tr_y + 96.0f) >= 54.0f) {
+            UiRect tip{src_card.x + 16, tr_y + 94, src_card.w - 32, src_card.y + src_card.h - (tr_y + 108.0f)};
+            fill_rect(tip, UiColor::hex(0x0E1420), 6.0f);
+            stroke_rect(tip, UiColor::hex(0x1E293B), 1.0f, 6.0f);
+            draw_text(uk ? "Швидка пам'ятка 3 кроків:  1) Тут натисніть «ПУСК В ЕФІР»  →  2) На ПК у CrossLink Studio («⚡ Простий Ефір») оберіть звукову карту й натисніть «ЗАПУСТИТИ ЕФІР»  →  3) У BroadcastDAW оберіть «CrossLink (256×256)» і натисніть «+ Доріжки з ефіру»."
+                         : "3-Step Workflow: 1) Click GO ON AIR here -> 2) In CrossLink Studio pick soundcard & Start -> 3) In DAW pick CrossLink (256x256) & Auto-Add Tracks.",
+                      {tip.x + 12, tip.y + 4, tip.w - 24, tip.h - 8}, fmt_xs, UiColor::hex(0x94A3B8));
+        }
+
+        // Right Card: Big CTA "▶ ПУСК В ЕФІР" + Live 1..N Channel Activity Meter Bridge
+        char st_hdr[256];
+        if (qa.active) {
+            std::snprintf(st_hdr, sizeof(st_hdr),
+                          uk ? "● СЕРВЕР В ЕФІРІ • %s • Підключено ПК: %u"
+                             : "● SERVER ON AIR • %s • Connected PCs: %u",
+                          qa.label.c_str(), qa.subscribers);
+        } else {
+            std::snprintf(st_hdr, sizeof(st_hdr),
+                          uk ? "○ Очікування пуску — готово до роздачі %d каналів у LAN"
+                             : "○ Standby — ready to broadcast %d channels to LAN",
+                          qa.channels);
+        }
+        draw_text(st_hdr, {air_card.x + 16, air_card.y + 12, air_card.w - 32, 24}, fmt_md_bold,
+                  qa.active ? UiColor::hex(0x34D399) : UiColor::hex(0x94A3B8));
+
+        char cta_lbl[128];
+        if (qa.active) {
+            std::snprintf(cta_lbl, sizeof(cta_lbl), uk ? "■ ЗУПИНИТИ ЕФІР (%d КАНАЛІВ)" : "■ STOP BROADCAST (%d CH)", qa.channels);
+        } else {
+            std::snprintf(cta_lbl, sizeof(cta_lbl), uk ? "▶ ПУСК В ЕФІР (%d КАНАЛІВ)" : "▶ GO ON AIR (%d CHANNELS)", qa.channels);
+        }
+        draw_button({air_card.x + 16, air_card.y + 44, air_card.w - 32, 56},
+                    cta_lbl, true, qa.active ? UiColor::hex(0xEF4444) : UiColor::hex(0x10B981),
+                    [this]() { state.toggle_quick_air_broadcast(); });
+
+        // Live 1..N Multi-Channel Peak Activity Bridge
+        char mhdr[128];
+        std::snprintf(mhdr, sizeof(mhdr),
+                      uk ? "Живі рівні вихідних каналів сервера (Канали 1..%d, ULAC-256 L0):"
+                         : "Live Server Output Channel Activity (Channels 1..%d, ULAC-256 L0):",
+                      qa.channels);
+        draw_text(mhdr, {air_card.x + 16, air_card.y + 114, air_card.w - 32, 18}, fmt_xs, UiColor::hex(0xCBD5E1));
+
+        UiRect mbox{air_card.x + 16, air_card.y + 138, air_card.w - 32, air_card.h - 154};
+        fill_rect(mbox, UiColor::hex(0x0B101B), 6.0f);
+        stroke_rect(mbox, UiColor::hex(0x1E293B), 1.0f, 6.0f);
+
+        const int nch = std::clamp(qa.channels, 8, 256);
+        const float inner_w = mbox.w - 16.0f;
+        const float inner_h = mbox.h - 26.0f;
+        const float bw = inner_w / static_cast<float>(nch);
+        for (int c = 0; c < nch; ++c) {
+            const float db = qa.peaks_dbfs[static_cast<size_t>(c)];
+            const float bx = mbox.x + 8.0f + c * bw;
+            const float bar_w = std::max(1.0f, bw - (bw > 4.0f ? 2.0f : 0.4f));
+            fill_rect({bx, mbox.y + 8.0f, bar_w, inner_h}, UiColor::hex(0x131B2B));
+            if (db > -119.0f) {
+                const float norm = std::clamp((db + 60.0f) / 60.0f, 0.02f, 1.0f);
+                const float bh = inner_h * norm;
+                const UiColor col = (db > -3.0f) ? UiColor::hex(0xEF4444)
+                                                 : ((db > -12.0f) ? UiColor::hex(0xF59E0B) : UiColor::hex(0x10B981));
+                fill_rect({bx, mbox.y + 8.0f + inner_h - bh, bar_w, bh}, col);
+            }
+        }
+        const int step = (nch <= 16) ? 1 : ((nch <= 32) ? 2 : ((nch <= 64) ? 4 : ((nch <= 128) ? 8 : 16)));
+        for (int c = 0; c < nch; c += step) {
+            char cl[12];
+            std::snprintf(cl, sizeof(cl), "%d", c + 1);
+            draw_text(cl, {mbox.x + 8.0f + c * bw, mbox.y + 10.0f + inner_h, 28.0f, 14.0f}, fmt_xs, UiColor::hex(0x64748B));
         }
     }
 
@@ -860,7 +1048,11 @@ public:
                       hl.cpu_model.c_str(), hl.kernel_ver.c_str(), hl.pkg_temp_c, hl.nvme_temp_c,
                       hl.ecc_mode.c_str(), static_cast<unsigned long long>(hl.ecc_ce),
                       static_cast<unsigned long long>(hl.ecc_ue), hl.ptp_ltc_tc.c_str());
-        draw_text(top, {area.x + 16, area.y + 10, area.w - 32, 24}, fmt_md_bold, UiColor::hex(0x00D2FF));
+        draw_text(top, {area.x + 16, area.y + 10, area.w - 196, 24}, fmt_md_bold, UiColor::hex(0x00D2FF));
+        draw_button({area.x + area.w - 172, area.y + 8, 156, 28},
+                    uk ? "Скинути пік RT" : "Reset RT Peak",
+                    false, UiColor::hex(0xF59E0B),
+                    [this]() { state.reset_rt_jitter_peaks(); });
 
         // 12 Xeon Physical Cores Grid (3 rows x 4 columns)
         const float cw = (area.w - 32.0f - 3 * 10.0f) / 4.0f;
@@ -886,10 +1078,12 @@ public:
             draw_text(cmet, {card.x + 10, card.y + 26, card.w - 20, 16}, fmt_mono, UiColor::hex(0x94A3B8));
 
             if (is_rt) {
-                char jtxt[96];
-                std::snprintf(jtxt, sizeof(jtxt), "RT Jitter: p99=%.2f мкс | max=%.2f мкс (<15)",
+                const bool ok_j = (ci.jitter_max_us <= 15.0f);
+                char jtxt[112];
+                std::snprintf(jtxt, sizeof(jtxt),
+                              ok_j ? "RT Jitter: p99=%.2f мкс | max=%.2f мкс (поріг 15)"
+                                   : "RT Jitter: p99=%.2f мкс | max=%.2f мкс (>15!)",
                               ci.jitter_p99_us, ci.jitter_max_us);
-                const bool ok_j = (ci.jitter_max_us < 15.0f);
                 draw_text(jtxt, {card.x + 10, card.y + 46, card.w - 20, 16}, fmt_mono,
                           ok_j ? UiColor::hex(0x34D399) : UiColor::hex(0xEF4444));
                 const float jnorm = std::clamp(ci.jitter_max_us / 15.0f, 0.0f, 1.0f);

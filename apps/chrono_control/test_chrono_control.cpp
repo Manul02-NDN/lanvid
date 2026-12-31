@@ -88,8 +88,10 @@ void test_honest_silence_and_parsers() {
     using namespace chrono_control;
     ChronoControlState st;
 
-    // Must boot with demo_mode == false and honest -120.0 dBFS silence!
+    // Must boot with demo_mode == false, Quick-Air default = 64 channels, and honest -120.0 dBFS silence!
     CHECK(!st.demo_mode());
+    CHECK(st.quick_air().channels == 64);
+    CHECK(!st.quick_air().active);
     CHECK(st.health().pa_peak_l_dbfs <= -119.9f);
     CHECK(st.health().pa_peak_r_dbfs <= -119.9f);
     for (int i = 0; i < kPreampChannels; ++i) {
@@ -145,6 +147,20 @@ void test_honest_silence_and_parsers() {
     CHECK(st.iem_bus(0).reverb_on);
     CHECK(st.iem_bus(0).reverb_mix_pct == 28);
     CHECK(st.iem_bus(0).width_pct == 125);
+
+    const char* kQuickAirJson = R"JSON({
+      "ok":true,"active":true,"source":1,"channels":64,"subscribers":1,"loop_enabled":true,
+      "mt_state":1,"mt_pos_frame":120000,"mt_total_frames":384000,"mt_sample_rate":48000,
+      "alsa_card":"HDSPMx","alsa_in_ch":64,"label":"Ансамбль 64 кан. (Built-in)",
+      "sessions":[{"id":"mt_1","title":"LiveShow","channels":32}],
+      "vault_files":[{"name":"concert_2026.wav","channels":64}]
+    })JSON";
+    st.apply_quick_air_json(kQuickAirJson);
+    CHECK(st.quick_air().active);
+    CHECK(st.quick_air().source == 1);
+    CHECK(st.quick_air().channels == 64);
+    CHECK(st.quick_air().subscribers == 1);
+    CHECK(st.quick_air().entries.size() >= 2);
 }
 
 void test_utf16_cyrillic_scene_io_and_async_coalescing() {

@@ -121,6 +121,31 @@ struct ServerHealthSummary {
     int         active_scene_id = 0;
 };
 
+struct QuickAirSessionEntry {
+    std::string kind;       // "builtin", "session", "vault"
+    std::string id;         // "builtin", session_id, or vault filename
+    std::string title;
+    int         channels = 64;
+};
+
+struct QuickAirState {
+    bool        active       = false;
+    int         source       = 1;    // 0=ALSA, 1=Builtin Ensemble, 2=Session/Vault
+    int         channels     = 64;   // 8, 16, 32, 64, 128, 256 (default 64!)
+    bool        loop_enabled = true;
+    int         mt_state     = 0;    // 0=STOPPED, 1=PLAYING, 2=PAUSED, 3=LOADING
+    uint64_t    pos_frame    = 0;
+    uint64_t    total_frames = 384000;
+    uint32_t    sample_rate  = 48000;
+    uint32_t    subscribers  = 0;
+    int         alsa_in_ch   = 2;
+    std::string label        = "Очікування пуску";
+    std::string alsa_card    = "ALSA MMAP";
+    int         selected_entry = 0;
+    std::vector<QuickAirSessionEntry> entries;
+    std::array<float, 256> peaks_dbfs{};
+};
+
 struct ServerProfileEntry {
     std::string name;
     std::string endpoint;
@@ -161,6 +186,17 @@ public:
     bool language_uk() const noexcept { return lang_uk_; }
     void set_demo_mode(bool on);
     bool demo_mode() const noexcept { return demo_mode_; }
+
+    // 0. Quick On-Air ("1. Швидкий Ефір" — 1-Click 8..256 ch Broadcast)
+    const QuickAirState& quick_air() const noexcept { return quick_air_; }
+    void set_quick_air_source_mode(int src0_alsa_1_mt);
+    void set_quick_air_channels(int ch);
+    void select_quick_air_entry(int idx);
+    void toggle_quick_air_broadcast();
+    void quick_air_transport(const std::string& act, uint64_t seek_frame = 0);
+    void toggle_quick_air_loop();
+    void upload_quick_air_folder(const std::string& folder_utf8);
+    void reset_rt_jitter_peaks();
 
     // 1. Matrix 256x256 & Fabric
     bool get_crosspoint(int src, int dst) const noexcept;
@@ -221,6 +257,7 @@ public:
     void apply_iem_state_json(std::string_view js);
     void apply_fabric_state_json(std::string_view js);
     void apply_ptp_ltc_json(std::string_view js);
+    void apply_quick_air_json(std::string_view js);
 
     uint64_t coalesced_sent_count() const noexcept { return net_sent_cmds_.load(std::memory_order_relaxed); }
 
@@ -263,6 +300,8 @@ private:
         std::string fabric_js;
         bool        has_ptp        = false;
         std::string ptp_js;
+        bool        has_quick_air  = false;
+        std::string quick_air_js;
     };
 
     void start_worker();
@@ -288,6 +327,7 @@ private:
     std::array<IemBusState, kIemBuses>               iem_buses_{};
     std::array<XeonCoreInfo, kXeonCores>             cores_{};
     ServerHealthSummary                              health_{};
+    QuickAirState                                    quick_air_{};
     std::vector<FabricNodeSummary>                   fabric_nodes_;
     std::vector<ServerProfileEntry>                  profiles_;
 
