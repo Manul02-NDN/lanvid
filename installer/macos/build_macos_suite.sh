@@ -99,9 +99,7 @@ cmake -S "$ROOT" -B "$STAGE/sdk-build" -G "$GEN" \
   -DLANVID_ENABLE_NEON=ON \
   -DLANVID_ENABLE_AVX2=OFF \
   "${SDK_EXTRA[@]}"
-cmake --build "$STAGE/sdk-build" \
-  --target lanvid_core lanvid_core_shared crosslink_core crosslink_core_shared \
-  --parallel "$NCPU"
+cmake --build "$STAGE/sdk-build" --parallel "$NCPU"
 cmake --install "$STAGE/sdk-build" --prefix "$STAGE/sdk-install"
 SDK_INSTALL="$STAGE/sdk-install"
 
