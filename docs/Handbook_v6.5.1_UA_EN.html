@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="uk" data-theme="dark" data-lang="uk">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LanVid &amp; CrossLink Studio Suite v6.5.1 + ChronoOS v2.4.1 — Offline Handbook (UA / EN)</title>
+<style>
+:root[data-theme="dark"]{
+  --bg:#16181D; --topbar:#111723; --card:#1E222B; --inset:#13161C;
+  --border:#2E3545; --text:#F2F4F8; --text2:#B8C0CE; --muted:#8E96A6;
+  --blue:#4F8CFF; --blue-bg:#1E2F4D; --blue-fg:#8AB4FF;
+  --green:#4CD964; --green-bg:#193424;
+  --amber:#F0A93B; --amber-bg:#3B2C16;
+  --red:#F26663; --red-bg:#3D2223;
+}
+:root[data-theme="light"]{
+  --bg:#F3F4F8; --topbar:#FFFFFF; --card:#FFFFFF; --inset:#ECEFF5;
+  --border:#D6DBE6; --text:#181B22; --text2:#4A5160; --muted:#687082;
+  --blue:#205FD6; --blue-bg:#E6EFFD; --blue-fg:#184CB0;
+  --green:#197B30; --green-bg:#E2F6E7;
+  --amber:#8C5207; --amber-bg:#FDF0DC;
+  --red:#C22522; --red-bg:#FDE6E6;
+}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.55}
+header{position:sticky;top:0;z-index:20;background:var(--topbar);border-bottom:1px solid var(--border);padding:12px 24px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px}
+.badge{font-size:11px;font-weight:600;padding:3px 9px;border-radius:999px;background:var(--green-bg);color:var(--green);border:1px solid var(--green)}
+.controls{display:flex;gap:8px;align-items:center}
+button{background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 12px;font-size:13px;font-weight:600;cursor:pointer}
+button.active{background:var(--blue-bg);color:var(--blue-fg);border-color:var(--blue)}
+.layout{max-width:1240px;margin:0 auto;padding:24px;display:grid;grid-template-columns:260px 1fr;gap:24px}
+@media(max-width:900px){.layout{grid-template-columns:1fr}}
+nav{position:sticky;top:72px;align-self:start;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px}
+nav a{display:block;color:var(--text2);text-decoration:none;padding:7px 10px;border-radius:8px;font-size:13.5px;margin-bottom:2px}
+nav a:hover{background:var(--inset);color:var(--text)}
+main{display:flex;flex-direction:column;gap:18px}
+section{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:20px 22px}
+h1,h2,h3{margin-top:0}
+h2{font-size:19px;border-bottom:1px solid var(--border);padding-bottom:8px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px}
+.tile{background:var(--inset);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
+.tile strong{display:block;margin-bottom:4px;font-size:14px}
+.tile p{margin:0;font-size:13px;color:var(--text2)}
+code{font-family:Consolas,"SFMono-Regular",monospace;font-size:12.5px;background:var(--inset);padding:2px 6px;border-radius:5px;border:1px solid var(--border)}
+.callout{background:var(--blue-bg);border:1px solid var(--blue);color:var(--text);border-radius:10px;padding:12px 14px;font-size:13.5px;margin-top:10px}
+.warn{background:var(--amber-bg);border:1px solid var(--amber);color:var(--text);border-radius:10px;padding:12px 14px;font-size:13.5px;margin-top:10px}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border)}
+th{color:var(--text2);font-weight:600}
+[data-lang="uk"] .en{display:none}
+[data-lang="en"] .uk{display:none}
+footer{text-align:center;padding:18px;color:var(--muted);font-size:12.5px}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>LanVid &amp; CrossLink Studio Suite v6.5.1 + ChronoOS v2.4.1</span>
+    <span class="badge">100% Offline · MIT Sovereign · Ed25519</span>
+  </div>
+  <div class="controls">
+    <button id="btnUk" class="active" onclick="setLang('uk')">UA</button>
+    <button id="btnEn" onclick="setLang('en')">EN</button>
+    <button id="btnDark" class="active" onclick="setTheme('dark')"><span class="uk">Темна</span><span class="en">Dark</span></button>
+    <button id="btnLight" onclick="setTheme('light')"><span class="uk">Світла</span><span class="en">Soft Light</span></button>
+  </div>
+</header>
+
+<div class="layout">
+  <nav>
+    <a href="#quickair"><span class="uk">1. Швидкий Ефір у 3 кроки (8..256 ch)</span><span class="en">1. 3-Step Quick On-Air (8..256 ch)</span></a>
+    <a href="#apps"><span class="uk">2. Склад комплексу v6.5.1</span><span class="en">2. Suite v6.5.1 Components</span></a>
+    <a href="#cfx"><span class="uk">3. 50 плагінів .cfx та ChronoFX.clap</span><span class="en">3. 50 .cfx Plugins &amp; ChronoFX.clap</span></a>
+    <a href="#chronoos"><span class="uk">4. Сервер ChronoOS v2.4.1</span><span class="en">4. ChronoOS v2.4.1 Stagebox OS</span></a>
+    <a href="#camera"><span class="uk">5. Відеотракт ULLC v12.2 &amp; Tally</span><span class="en">5. ULLC v12.2 Video &amp; Tally</span></a>
+    <a href="#iem"><span class="uk">6. Моніторинг ChronoIEM (&lt; 5 мс)</span><span class="en">6. ChronoIEM Stage Monitoring</span></a>
+    <a href="#sse42"><span class="uk">7. Сумісність SSE4.2+ та Автооновлення</span><span class="en">7. SSE4.2+ &amp; Ed25519 Auto-Update</span></a>
+  </nav>
+
+  <main>
+    <section id="quickair">
+      <h2><span class="uk">1. Запуск багатоканального ефіру у 3 кроки (8 / 16 / 32 / 64 / 128 / 256 каналів)</span><span class="en">1. 3-Step Multichannel Live On-Air Workflow (8 / 16 / 32 / 64 / 128 / 256 Channels)</span></h2>
+      <div class="grid">
+        <div class="tile">
+          <strong><span class="uk">Крок 1 — Сервер ChronoOS v2.4.1</span><span class="en">Step 1 — ChronoOS v2.4.1 Server</span></strong>
+          <p><span class="uk">Відкрийте вкладку <code>1. Швидкий Ефір</code> у вебконсолі <code>:8080</code> або в <code>ChronoControl v2.4.1</code>. Оберіть фізичні сценічні входи, папку WAV-мультитреку (з <code>C1</code>-безшовним кросфейдом петлі) або 64-канальний тест-генератор, масштаб потоку (<code>8..256 ch</code>) і натисніть <strong>«Увімкнути роздачу зі сцени»</strong>.</span><span class="en">Open <code>1. Quick On-Air</code> in WebUI <code>:8080</code> or <code>ChronoControl v2.4.1</code>. Pick physical stage inputs, a WAV multitrack folder (with click-free <code>C1</code> loop crossfade), or the 64-ch sine triad, select <code>8..256 ch</code>, and click <strong>Start Stage Broadcast</strong>.</span></p>
+        </div>
+        <div class="tile">
+          <strong><span class="uk">Крок 2 — CrossLink Studio (⚡ Простий Ефір)</span><span class="en">Step 2 — CrossLink Studio (⚡ Simple On-Air)</span></strong>
+          <p><span class="uk">На стартовій вкладці <code>⚡ Простий Ефір</code> натисніть підключення до автовиявленого сервера, оберіть фізичну звукову карту виходу ПК (RME, Audient, WASAPI) і пару повернення майстра (наприклад, <code>Ch 15–16</code>). Петля <code>PI-PLL (±300 ppm)</code> синхронізує мережевий потік із фізичним ЦАП без дрейфу та розсипань.</span><span class="en">In the default <code>⚡ Simple On-Air</code> tab, connect to the auto-discovered ChronoOS server, select your PC physical audio output (RME, Audient, WASAPI), and pick the Master Return pair (e.g., <code>Ch 15–16</code>). The <code>PI-PLL (±300 ppm)</code> servo locks smoothly to the physical DAC clock.</span></p>
+        </div>
+        <div class="tile">
+          <strong><span class="uk">Крок 3 — BroadcastDAW v6.5.1 або ASIO DAW</span><span class="en">Step 3 — BroadcastDAW v6.5.1 or Any ASIO DAW</span></strong>
+          <p><span class="uk">У <code>BroadcastDAW</code> оберіть у верхній шапці <code>CrossLink (256×256)</code> і натисніть <code>+ Доріжки з ефіру CrossLink</code> — усі активні канали з назвами стемів <code>CSPL2</code> і безпечним балансом створяться автоматично. Або відкрийте <code>CrossLinkAsioV2.dll</code> у <strong>Blackmagic Fairlight Live</strong>, REAPER чи Cubase (безкурсорний <strong>Multi-Host SPMC</strong> дозволяє одночасну роботу кількох ASIO-хостів).</span><span class="en">In <code>BroadcastDAW</code>, pick <code>CrossLink (256×256)</code> in the topbar and click <code>+ Tracks from CrossLink Air</code> to auto-create all live <code>CSPL2</code> named tracks. Or connect <strong>Blackmagic Fairlight Live</strong>, REAPER, or Cubase via <code>CrossLinkAsioV2.dll</code> (cursorless <strong>Multi-Host SPMC</strong> supports simultaneous ASIO hosts).</span></p>
+        </div>
+      </div>
+    </section>
+
+    <section id="apps">
+      <h2><span class="uk">2. Екосистема нативних додатків (Suite v6.5.1)</span><span class="en">2. Sovereign Native Application Suite (Suite v6.5.1)</span></h2>
+      <p class="uk">Усі програми комплексу побудовані безпосередньо поверх системних API ОС (Win32 + Direct2D + DirectWrite + <code>ISovereignAsio</code> / WASAPI, macOS Cocoa + CoreGraphics + CoreAudio HAL) із суворою ізоляцією аудіо- та відеопроцесів, повною підтримкою кириличних <code>UTF-16</code> шляхів і <code>rt_alloc == 0</code> в аудіопотоках.</p>
+      <p class="en">All applications run directly over native OS APIs (Win32 + Direct2D + DirectWrite + <code>ISovereignAsio</code> / WASAPI, macOS Cocoa + CoreGraphics + CoreAudio HAL) with strict audio/video process federation, full UTF-16 Cyrillic path support, and <code>rt_alloc == 0</code> on real-time threads.</p>
+      <div class="grid">
+        <div class="tile"><strong>1. BroadcastDAW v6.5.1</strong><p><span class="uk">256-канальна ефірна DAW, NLE-монтаж, Split-Duplex I/O, імпорт проєктів Fairlight Live (<code>.flm</code>), <code>RF64/BWF</code> та хост 50 <code>.cfx</code>.</span><span class="en">256-track broadcast DAW, NLE editor, Split-Duplex I/O, Fairlight Live (<code>.flm</code>) importer, <code>RF64/BWF</code>, hosts all 50 <code>.cfx</code> plugins.</span></p></div>
+        <div class="tile"><strong>2. CrossLink Studio</strong><p><span class="uk">Маршрутизатор <code>256×256</code> AoIP (<code>ULAC-256</code> <code>0 FP</code> + <code>RAID-6</code>), режим <code>⚡ Простий Ефір</code>, <code>CrossLinkAsioV2.dll</code> Multi-Host SPMC та <code>CrossLinkAudio.driver</code>.</span><span class="en"><code>256×256</code> AoIP router (<code>ULAC-256</code> <code>0 FP</code> + <code>RAID-6</code>), <code>⚡ Simple On-Air</code> tab, Multi-Host SPMC <code>CrossLinkAsioV2.dll</code> &amp; <code>CrossLinkAudio.driver</code>.</span></p></div>
+        <div class="tile"><strong>3. ChronoControl v2.4.1</strong><p><span class="uk">Нативний Win32/Direct2D пульт сервера <code>ChronoOS v2.4.1</code>: <code>1. Швидкий Ефір</code>, матриця 256×256, преампи <code>CSPL2</code>, 50 <code>.cfx</code>, IEM, Remote PFL, A/B OTA.</span><span class="en">Native Win32/Direct2D controller for <code>ChronoOS v2.4.1</code>: <code>1. Quick On-Air</code>, 256×256 matrix, <code>CSPL2</code> preamps, 50 <code>.cfx</code>, IEM, Remote PFL, A/B OTA.</span></p></div>
+        <div class="tile"><strong>4. ChronoFX Rack &amp; ChronoFX.clap</strong><p><span class="uk">Автономний студійний рек та універсальний міст <code>CLAP v1.2</code> для відкриття всіх 50 капсул <code>.cfx</code> у REAPER, Bitwig, Studio One.</span><span class="en">Standalone live DSP rack and universal <code>CLAP v1.2</code> plugin bridge exposing all 50 signed <code>.cfx</code> capsules to any CLAP DAW.</span></p></div>
+        <div class="tile"><strong>5. ChronoIEM Hub v2.4.0</strong><p><span class="uk">16-шинний хаб персонального Wi-Fi моніторингу музикантів (<code>CMON2</code>, <code>0.50 мс</code> фрейми, QR-підключення, авто-ducking інтеркому).</span><span class="en">16-bus Wi-Fi personal in-ear monitoring hub (<code>CMON2</code>, <code>0.50 ms</code> frames, QR stage pairing, automatic intercom talkback ducking).</span></p></div>
+        <div class="tile"><strong>6. LanVid Monitor</strong><p><span class="uk">9-камерний мультив'юер (<code>3×3 / 2×2 / Solo</code>), Zero-Copy <code>ULLC v12.2</code>, 9 віртуальних камер <code>LanVid Cam 1..9</code>, дистанційна оптика.</span><span class="en">9-camera multiviewer (<code>3×3 / 2×2 / Solo</code>), Zero-Copy <code>ULLC v12.2</code>, 9 DirectShow virtual cameras <code>LanVid Cam 1..9</code>, remote optics.</span></p></div>
+        <div class="tile"><strong>7. LanVid Sender</strong><p><span class="uk">9-канальний передавач фізичних HDMI/SDI/UVC карт захоплення та екрана з Loopback Guard і зворотним 3-становим Tally.</span><span class="en">9-channel physical HDMI/SDI/UVC &amp; screen transmitter with Loopback Guard and reverse 3-state Tally.</span></p></div>
+        <div class="tile"><strong>8. LanVid Intercom</strong><p><span class="uk">Повнодуплексний інтерком (<code>Пульт режисера</code> на 16 абонентів + <code>Белтпак</code>), 1+1 Wi-Fi резервування, міст у шини <code>ChronoIEM</code>.</span><span class="en">Full-duplex broadcast intercom (16-channel <code>Director Desk</code> + <code>Operator Beltpack</code>), 1+1 Wi-Fi redundancy, <code>ChronoIEM</code> talkback bridge.</span></p></div>
+        <div class="tile"><strong>9. obs-lanvid v2.5.0</strong><p><span class="uk">Плагін OBS Studio 30–32+: відеоджерела <code>LanVid</code>, 256-ch Broadcast Tap, 4-слотовий візуальний фільтр <code>.cfx</code>, <code>ChronoAV Lip-Sync</code> та Tally.</span><span class="en">OBS Studio 30–32+ plugin: <code>LanVid</code> video sources, 256-ch Broadcast Tap, 4-slot visual <code>.cfx</code> audio rack, <code>ChronoAV Lip-Sync</code> &amp; Tally.</span></p></div>
+      </div>
+    </section>
+
+    <section id="cfx">
+      <h2><span class="uk">3. 50 суверенних DSP-плагінів ChronoFX (.cfx)</span><span class="en">3. 50 Sovereign ChronoFX (.cfx) DSP &amp; Instrument Capsules</span></h2>
+      <p class="uk">Усі 50 капсул <code>.cfx</code> підписані <code>Ed25519</code>, мають власні інтерактивні інтерфейси й працюють із нульовими RT-алокаціями у <code>BroadcastDAW</code>, <code>ChronoFX_Rack</code>, <code>ChronoFX.clap</code>, <code>obs-lanvid</code> та на сервері <code>ChronoOS</code> (<code>0</code> семплів алгоритмічної затримки на сцені).</p>
+      <p class="en">All 50 <code>Ed25519</code>-signed <code>.cfx</code> capsules include dedicated interactive GUIs and run with zero RT heap allocations across <code>BroadcastDAW</code>, <code>ChronoFX_Rack</code>, <code>ChronoFX.clap</code>, <code>obs-lanvid</code>, and server-side on <code>ChronoOS</code> (<code>0</code> samples stage latency).</p>
+      <table>
+        <thead><tr><th><span class="uk">Група</span><span class="en">Group</span></th><th><span class="uk">Приклади капсул</span><span class="en">Representative Capsules</span></th></tr></thead>
+        <tbody>
+          <tr><td>EQ &amp; Console</td><td><code>ChronoQ-24</code>, <code>FeedbackShield-Live</code>, <code>UnisonStrip-British73-SSL</code>, <code>PassiveTube-MasteringEQ</code>, <code>Sculptor</code></td></tr>
+          <tr><td>Dynamics &amp; Automix</td><td><code>CompStress-VCAPro</code>, <code>CompOpto-2ADual</code>, <code>CompFET-76</code>, <code>BroadcastRider-AGC</code>, <code>Automix64-DuganPro</code></td></tr>
+          <tr><td>Voice &amp; Restoration</td><td><code>VoicePure</code>, <code>RoomDry</code>, <code>StageGate-DeBleed</code>, <code>SplitEsser</code>, <code>HumMatrix</code>, <code>PitchLive-ZeroTune</code></td></tr>
+          <tr><td>Space &amp; Mastering</td><td><code>VintageSpace-70s80sNow</code>, <code>SuperCloud-ShimmerWarp</code>, <code>Dimension-Chorus2290</code>, <code>TruePeak-MaximizerIRC5</code>, <code>R128-CodecTonalAudit</code></td></tr>
+          <tr><td>Instruments &amp; FX</td><td><code>ChronoDrums</code>, <code>ChronoSampler-ECC</code>, <code>ChronoKeys</code>, <code>PolyWave</code>, <code>SubHarmonic-BassForge</code>, <code>ChronoEffectRack-Stinger</code></td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="chronoos">
+      <h2><span class="uk">4. Виділена серверна ОС ChronoOS v2.4.1 (2.4.1-carbon-rt)</span><span class="en">4. ChronoOS v2.4.1 Hard-RT Stagebox OS (2.4.1-carbon-rt)</span></h2>
+      <div class="grid">
+        <div class="tile"><strong>Linux 6.12 PREEMPT_RT + Static musl</strong><p><span class="uk">6 повністю статичних <code>musl</code>-демонів (<code>NEEDED == 0</code>), ізоляція ядер <code>CPU 4–9</code> із піковим джитером <code>&lt; 15.0 мкс</code> та апаратний захист <code>FTZ + DAZ</code>.</span><span class="en">6 zero-dependency static <code>musl</code> daemons (<code>NEEDED == 0</code>), isolated RT cores <code>CPU 4–9</code> with <code>&lt; 15.0 µs</code> max jitter and hardware <code>FTZ + DAZ</code>.</span></p></div>
+        <div class="tile"><strong>260-ch RF64 &amp; Virtual Soundcheck</strong><p><span class="uk">Асинхронний запис 260 каналів <code>RF64 Poly-WAV</code> із <code>Pre-Roll</code> у RAM та безшовне відтворення мультитреків зі згладженим <code>C1</code>-кросфейдом циклів.</span><span class="en">260-channel <code>RF64 Poly-WAV</code> blackbox recorder with RAM <code>Pre-Roll</code> and click-free <code>C1</code>-crossfaded multitrack Virtual Soundcheck.</span></p></div>
+        <div class="tile"><strong>Dual-Slot A/B NVMe OTA</strong><p><span class="uk">Атомарне оновлення неактивного слота NVMe (<code>chrono_os_v2.4.1.ota</code>) з перевіркою підпису <code>Ed25519</code> та захистом <code>ON AIR (HTTP 423)</code>.</span><span class="en">Atomic inactive-slot NVMe updates (<code>chrono_os_v2.4.1.ota</code>) verified with <code>Ed25519</code> and protected by <code>ON AIR (HTTP 423)</code> lock.</span></p></div>
+      </div>
+    </section>
+
+    <section id="camera">
+      <h2><span class="uk">5. Відеотракт ULLC v12.2 (0-FP) та 3-становий Tally</span><span class="en">5. ULLC v12.2 (0-FP) Video Pipeline &amp; 3-State Tally</span></h2>
+      <p class="uk">Заморожене нормативне ядро <code>ullc_normative</code> (<code>7/7</code> об'єктів із <code>0 FP</code>, побітова ідентичність <code>x86_64 == ARM64</code>) забезпечує передачу відео наднизької затримки з мобільних камер <code>LanVid Camera</code> (Android / iOS) та <code>LanVid Sender</code> у <code>LanVid Monitor</code> і <code>OBS Studio</code> із наскрізним арбітражем <code>STBY / PVW / PGM ON AIR</code>.</p>
+      <p class="en">The frozen <code>ullc_normative</code> core (<code>7/7</code> objects with <code>0 FP</code>, bit-exact <code>x86_64 == ARM64</code>) delivers ultra-low-latency video from <code>LanVid Camera</code> (Android / iOS) and <code>LanVid Sender</code> into <code>LanVid Monitor</code> and <code>OBS Studio</code> with end-to-end 3-state <code>STBY / PVW / PGM ON AIR</code> Tally arbitration.</p>
+    </section>
+
+    <section id="iem">
+      <h2><span class="uk">6. Персональний моніторинг ChronoIEM (&lt; 5 мс по Wi-Fi 6)</span><span class="en">6. ChronoIEM Personal Stage Monitoring (&lt; 5 ms over Wi-Fi 6)</span></h2>
+      <p class="uk">16 стереошин <code>CMON2</code> із фреймами <code>0.50 мс</code>, відновленням пакетів <code>Twin-Tail</code>, рознесенням <code>Quasi-TDMA</code> та серверним <code>0-smp</code> DSP (EQ, компресор, реверберація, стереоширина, захисний лімітер слуху) для смартфонів Android (<code>AAudio EXCLUSIVE MMAP</code>) та iOS (<code>RemoteIO</code>).</p>
+      <p class="en">16 stereo <code>CMON2</code> buses using <code>0.50 ms</code> frames, <code>Twin-Tail</code> erasure recovery, <code>Quasi-TDMA</code> pacing, and server-side <code>0-smp</code> per-musician DSP (EQ, compressor, room reverb, stereo width, hearing limiter) on Android (<code>AAudio EXCLUSIVE MMAP</code>) and iOS (<code>RemoteIO</code>).</p>
+    </section>
+
+    <section id="sse42">
+      <h2><span class="uk">7. Базовий профіль SSE4.2+ та Криптографічне автооновлення Ed25519</span><span class="en">7. SSE4.2+ Hardware Baseline &amp; Ed25519 Cryptographic Auto-Update</span></h2>
+      <div class="callout">
+        <span class="uk"><strong>Від бюджетних ноутбуків до студійних серверів:</strong> усі бінарні файли Windows та Linux мають чистий базовий рівень <code>SSE4.2</code> (<code>0</code> глобальних <code>/arch:AVX2</code>) і вмикають швидкі <code>AVX2</code>-ядра лише після runtime-перевірки <code>CPUID + XGETBV</code>.</span>
+        <span class="en"><strong>From entry-level laptops to studio workstations:</strong> all x86_64 binaries compile against a clean <code>SSE4.2</code> baseline (<code>0</code> global <code>/arch:AVX2</code>) and dispatch <code>AVX2</code> kernels strictly at runtime via <code>CPUID + XGETBV</code>.</span>
+      </div>
+      <div class="warn">
+        <span class="uk"><strong>Підписані оновлення LVSMNF01 / CHRMNF01:</strong> клієнтський модуль <code>SuiteAutoUpdater</code> та серверний <code>ServerBgUpdater</code> перевіряють підпис RFC 8032 <code>Ed25519</code> і хеш FIPS 180-4 <code>SHA-256</code> кожного пакета та блокують встановлення під час активного ефіру або запису (<code>Quiet Show Mode</code>).</span>
+        <span class="en"><strong>Signed LVSMNF01 / CHRMNF01 Updates:</strong> client <code>SuiteAutoUpdater</code> and server <code>ServerBgUpdater</code> verify RFC 8032 <code>Ed25519</code> signatures and FIPS 180-4 <code>SHA-256</code> digests before applying updates, automatically suppressing prompts during active broadcast or recording (<code>Quiet Show Mode</code>).</span>
+      </div>
+    </section>
+  </main>
+</div>
+
+<footer>
+  LanVid &amp; CrossLink Studio Suite v6.5.1 + ChronoOS v2.4.1 · 100% Sovereign MIT · Offline Documentation
+</footer>
+
+<script>
+function setLang(l){
+  document.documentElement.setAttribute('data-lang', l);
+  document.documentElement.lang = (l === 'uk') ? 'uk' : 'en';
+  document.getElementById('btnUk').classList.toggle('active', l === 'uk');
+  document.getElementById('btnEn').classList.toggle('active', l === 'en');
+}
+function setTheme(t){
+  document.documentElement.setAttribute('data-theme', t);
+  document.getElementById('btnDark').classList.toggle('active', t === 'dark');
+  document.getElementById('btnLight').classList.toggle('active', t === 'light');
+}
+</script>
+</body>
+</html>

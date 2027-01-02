@@ -1,5 +1,5 @@
 /*
- * test_suite_auto_updater — Suite v3.6.0 Client Auto-Updater Certification Test:
+ * test_suite_auto_updater — Suite v6.5.1 Client Auto-Updater Certification Test:
  *   a) Offline LAN -> silent IDLE (0 errors, prompt_visible=false)
  *   b) Valid Ed25519 LVSMNF01 manifest v9.9.9 -> prompt_visible=true,
  *      blocked in Quiet Show Mode (ON AIR / RF64 REC / OBS Stream / Intercom TALK)
@@ -48,6 +48,12 @@ int main() {
     std::array<uint8_t, 32> real_dig{};
     chrono::crypto::sha256_file(pkg.c_str(), real_dig);
     const std::string real_sha = chrono::crypto::to_hex(real_dig.data(), 32u);
+
+    SuiteAutoUpdater def_upd("CrossLinkStudio.exe");
+    if (def_upd.status().current_version != "6.5.1") {
+        std::printf("FAIL default Suite version expected 6.5.1, got %s\n", def_upd.status().current_version.c_str());
+        ++fails;
+    }
 
     SuiteAutoUpdater upd("CrossLinkStudio.exe", "3.5.9", prefs);
     upd.set_trusted_pubkey(pk);

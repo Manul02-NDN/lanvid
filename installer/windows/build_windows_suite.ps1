@@ -31,7 +31,7 @@ $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not $Version) {
-  $Version = "6.5.0"
+  $Version = "6.5.1"
 }
 if (-not $OutDir)       { $OutDir = Join-Path $Root "dist\suite" }
 if (-not $MonitorDir)   { $MonitorDir = Join-Path (Split-Path -Parent $Root) "LanVid-Monitor" }
@@ -326,9 +326,9 @@ foreach ($clBin in @("CrossLinkStudio.exe", "crosslink_node.exe", "CrossLinkAsio
 }
 if (Test-Path "$CrossLinkDir\README.md") { Copy-Item "$CrossLinkDir\README.md" "$Stage\CrossLink\" }
 
-# 4b. Build & Test BroadcastDAW v6.5.0 + ChronoFX_Rack + ChronoFX.clap (50/50) + chrono_fabric_agent + ChronoIEM Hub v2.3.0
+# 4b. Build & Test BroadcastDAW v6.5.1 + ChronoFX_Rack + ChronoFX.clap (50/50) + chrono_fabric_agent + ChronoIEM Hub v2.4.0
 if ($BroadcastDawDir -and (Test-Path "$BroadcastDawDir\CMakeLists.txt")) {
-  Write-Host "=== [4b/7] Building & Testing BroadcastDAW v6.5.0 + ChronoFX.clap + chrono_fabric_agent ==="
+  Write-Host "=== [4b/7] Building & Testing BroadcastDAW v6.5.1 + ChronoFX.clap + chrono_fabric_agent ==="
   cmake -S $BroadcastDawDir -B "$BuildRoot\daw-build" -G Ninja `
     -DCMAKE_BUILD_TYPE=Release `
     -DDAW_BUILD_UI=ON `
@@ -520,6 +520,9 @@ LanVid Camera Mobile Apps (v$Version)
 "@ | Set-Content -Path "$Stage\Mobile\README_MOBILE.txt" -Encoding UTF8
 
 Copy-Item "$Root\installer\README.md" "$Stage\README.md"
+if (Test-Path "$Root\docs\Handbook_v6.5.1_UA_EN.html") {
+  Copy-Item -Force "$Root\docs\Handbook_v6.5.1_UA_EN.html" "$Stage\Handbook_v6.5.1_UA_EN.html"
+}
 
 $IsccCandidates = @(
   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",

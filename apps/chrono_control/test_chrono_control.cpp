@@ -1,5 +1,5 @@
 // ChronoControl Unit & Contract Verification Suite
-// Verifies: 50/50 CFX catalog, JSON contracts with chrono_remoted v2.4.0,
+// Verifies: 50/50 CFX catalog, JSON contracts with chrono_remoted v2.4.1,
 // honest -120.0 dBFS silence floor (demo_mode == false), UTF-16 Cyrillic scene I/O,
 // and 100% non-blocking async UI-thread slider/crosspoint coalescing.
 
@@ -100,9 +100,9 @@ void test_honest_silence_and_parsers() {
     CHECK(st.pfl_engine().peak_l_dbfs() <= -119.9f);
     CHECK(st.pfl_engine().peak_r_dbfs() <= -119.9f);
 
-    // Exact Telemetry JSON contract from live chrono_remoted v2.4.0
+    // Exact Telemetry JSON contract from live chrono_remoted v2.4.1
     const char* kTelemJson = R"JSON({
-      "caller_role":"Admin","os_version":"2.4.0-carbon-rt","kernel":"6.12.123-chrono-rt","hostname":"chrono-os",
+      "caller_role":"Admin","os_version":"2.4.1-carbon-rt","kernel":"6.12.123-chrono-rt","hostname":"chrono-os",
       "active_slot":"A","standby_slot":"B","boot_ok":1,"on_air_locked":1,"uptime_sec":4320,
       "pkg_temp_mc":43000,"nvme_temp_mc":38500,"ecc_mode":"S4ECD4ED","ecc_ce":0,"ecc_ue":0,
       "rec_free_bytes":476233105408,"rec_free_hours":3.52,"audiod_online":1,
@@ -115,7 +115,7 @@ void test_honest_silence_and_parsers() {
     })JSON";
 
     st.apply_telemetry_json(kTelemJson);
-    CHECK(st.health().os_version == "2.4.0-carbon-rt");
+    CHECK(st.health().os_version == "2.4.1-carbon-rt");
     CHECK(st.health().active_slot == "A");
     CHECK(st.health().standby_slot == "B");
     CHECK(st.health().boot_ok);
@@ -126,7 +126,7 @@ void test_honest_silence_and_parsers() {
     CHECK(st.core(9).jitter_max_us > 6.0f && st.core(9).jitter_max_us < 15.0f);
     CHECK(st.health().worst_max_us < 15.0f);
 
-    // Exact CFX & IEM state JSON contracts from live chrono_remoted v2.4.0
+    // Exact CFX & IEM state JSON contracts from live chrono_remoted v2.4.1
     const char* kCfxJson = R"JSON({
       "ok":true,"channels":[{"ch":0,"slots":[
         {"slot":0,"capsule_id":5,"bypassed":false,"preset_index":1,"params_x1000":[250,500,750,1000]}

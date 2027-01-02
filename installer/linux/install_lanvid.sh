@@ -11,7 +11,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="$(cat "$HERE/VERSION" 2>/dev/null || echo "5.2.0")"
+VERSION="$(cat "$HERE/VERSION" 2>/dev/null || echo "6.5.1")"
 
 MODE=""
 PREFIX="/usr/local"
@@ -214,9 +214,9 @@ if [ "$SEL_CROSSLINK" -eq 1 ] && [ -d "$HERE/crosslink" ]; then
   run_priv cp "$HERE/crosslink/systemd/crosslink-node@.service" /etc/systemd/system/crosslink-node@.service
 fi
 
-# 3. BroadcastDAW v6.5.0 CLI + ChronoFX_Rack + ChronoFX.clap + chrono_fabric_agent + ChronoIEM v2.3.0 + 50 Signed ChronoFX (.cfx) Plugins
+# 3. BroadcastDAW v6.5.1 CLI + ChronoFX_Rack + ChronoFX.clap + chrono_fabric_agent + ChronoIEM v2.4.0 + 50 Signed ChronoFX (.cfx) Plugins
 if [ "$SEL_DAW" -eq 1 ] && [ -d "$HERE/broadcastdaw" ]; then
-  echo "[INSTALL] BroadcastDAW v6.5.0 CLI, ChronoFX.clap, chrono_fabric_agent & 50 ChronoFX (.cfx) Plugins -> $PREFIX"
+  echo "[INSTALL] BroadcastDAW v6.5.1 CLI, ChronoFX.clap, chrono_fabric_agent & 50 ChronoFX (.cfx) Plugins -> $PREFIX"
   run_priv cp "$HERE/broadcastdaw/bin/"* "$PREFIX/bin/"
   run_priv chmod 0755 "$PREFIX/bin/broadcastdaw_cli" "$PREFIX/bin/daw_av_probe" "$PREFIX/bin/chronofx_rack" "$PREFIX/bin/chrono_fabric_agent" "$PREFIX/bin/chrono_iemd" "$PREFIX/bin/ChronoIEM_Hub" "$PREFIX/bin/cfx_pack" "$PREFIX/bin/cfx_validator" 2>/dev/null || true
   if [ -d "$HERE/broadcastdaw/PlugIns_CFX" ]; then

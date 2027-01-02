@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 INST_DIR="$ROOT/installer/linux"
 COMMON_DIR="$ROOT/installer/common"
-VERSION="6.5.0"
+VERSION="6.5.1"
 
 MONITOR_DIR="${LANVID_MONITOR_DIR:-$ROOT/../LanVid-Monitor}"
 INTERCOM_DIR="${LANVID_INTERCOM_DIR:-$ROOT/../LanVid-Intercom}"
@@ -129,7 +129,7 @@ ctest --test-dir "$BUILD_ROOT/crosslink-build" --output-on-failure --repeat unti
   -E "^(test_engine_loopback|test_clock_sync_0ppm|test_daw_direct_slot|test_u2_zero_alloc_3slot_midi)$"
 cp "$BUILD_ROOT/crosslink-build/crosslink_node" "$STAGE/crosslink/bin/crosslink_node"
 
-echo "=== [6/7] Building & Testing BroadcastDAW v6.5.0 Linux CLI, ChronoFX.clap, chrono_fabric_agent & ChronoIEM v2.3.0 ==="
+echo "=== [6/7] Building & Testing BroadcastDAW v6.5.1 Linux CLI, ChronoFX.clap, chrono_fabric_agent & ChronoIEM v2.4.0 ==="
 cmake -S "$DAW_DIR" -B "$BUILD_ROOT/daw-build" -G "$GEN" \
   -DCMAKE_BUILD_TYPE=Release \
   -DDAW_BUILD_UI=OFF \
@@ -306,7 +306,7 @@ Depends: libc6, libstdc++6
 Recommends: avahi-daemon, libcap2-bin
 Description: LanVid & CrossLink Studio Suite v${VERSION} (Unified 256-ch ULAC-256, CFAB2, ChronoFX CLAP & Video)
  Includes CrossLink v1.6.1 (crosslink_node + virtual-sink + systemd unit),
- BroadcastDAW v6.5.0 CLI + ChronoFX_Rack + ChronoFX.clap (50/50 .cfx) + chrono_fabric_agent (CFAB2),
+ BroadcastDAW v6.5.1 CLI + ChronoFX_Rack + ChronoFX.clap (50/50 .cfx) + chrono_fabric_agent (CFAB2),
  ChronoIEM v2.3.0 (chrono_iemd + Android APK), obs-lanvid v2.5.0 OBS Studio plugin,
  LanVid Monitor, LanVid Intercom, liblanvid_core.so, RT audio limits and lanvid-doctor.
 EOF

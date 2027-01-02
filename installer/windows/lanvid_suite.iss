@@ -8,7 +8,7 @@
 ;   LanVid-Suite-v3.1.0-Windows-x64-Setup.exe /VERYSILENT /COMPONENTS="monitor,intercom,obs,crosslink,crosslink_asio,sysconfig"
 
 #ifndef AppVersion
-  #define AppVersion "6.5.0"
+  #define AppVersion "6.5.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\build-suite-windows\stage"
@@ -53,7 +53,7 @@ Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 [Types]
 Name: "auto";   Description: "Automatic Full Studio Install — All LanVid + CrossLink ULAC-256 + BroadcastDAW Components (Автоматично: усе разом)"
 Name: "video";  Description: "LanVid Video Studio — Monitor + Sender + Intercom + OBS Plugin + Auto-Config"
-Name: "audio";  Description: "CrossLink & BroadcastDAW Audio Studio — CrossLink Studio v1.6.1 + BroadcastDAW v6.5.0 + ChronoControl v2.4.0 + ChronoFX.clap (50/50) + CFAB2 Fabric Agent + ChronoIEM v2.4.0"
+Name: "audio";  Description: "CrossLink & BroadcastDAW Audio Studio — CrossLink Studio v1.6.1 + BroadcastDAW v6.5.1 + ChronoControl v2.4.1 + ChronoFX.clap (50/50) + CFAB2 Fabric Agent + ChronoIEM v2.4.0"
 Name: "custom"; Description: "Manual Component Selection (Ручний вибір компонентів)"; Flags: iscustom
 
 [Components]
@@ -64,9 +64,9 @@ Name: "sender";         Description: "LanVid Sender v{#AppVersion} — 9-Camera 
 Name: "intercom";       Description: "LanVid Intercom v{#AppVersion} — Full-Duplex Studio Intercom, Noise Suppressor & CLI"; Types: auto video custom
 Name: "obs";            Description: "obs-lanvid v2.5.0 — OBS Studio Plugin (obs-lanvid.dll 256-ch Tap + 4-Slot ChronoFX .cfx Filter + ChronoAV Lip-Sync) & Control Center"; Types: auto video custom
 Name: "crosslink";      Description: "CrossLink Studio v1.6.1 + crosslink_node — 256x256 ULAC-256 AoIP, Auto-LAN CFAB1, LAN MIDI2 Hub & 0.50ms Stage IEM"; Types: auto audio custom
-Name: "chrono_control"; Description: "ChronoControl v2.4.0 — Студійний пульт сервера ChronoOS v2.4.0 (Xeon Stagebox, 256x256 Matrix, 50 CFX, IEM, RF64)"; Types: auto audio custom
+Name: "chrono_control"; Description: "ChronoControl v2.4.1 — Студійний пульт сервера ChronoOS v2.4.1 (Xeon Stagebox, 256x256 Matrix, 50 CFX, IEM, RF64)"; Types: auto audio custom
 #ifdef HasBroadcastDAW
-Name: "broadcast_daw";  Description: "BroadcastDAW v6.5.0 + ChronoFX Rack v1.0 + ChronoFX.clap (50/50) + chrono_fabric_agent (CFAB2) + ChronoIEM Hub v2.4.0 + Android APK"; Types: auto audio custom
+Name: "broadcast_daw";  Description: "BroadcastDAW v6.5.1 + ChronoFX Rack v1.0 + ChronoFX.clap (50/50) + chrono_fabric_agent (CFAB2) + ChronoIEM Hub v2.4.0 + Android APK"; Types: auto audio custom
 #endif
 Name: "crosslink_asio"; Description: "CrossLink ASIO (ULAC-256) Driver — CrossLinkAsioV2.dll (256x256 + 64ch Legacy CLSID Proxy for REAPER/Cubase/Ableton)"; Types: auto audio custom
 Name: "sdk";            Description: "LanVid Video SDK + CrossLink Audio SDK (C/C++20, CMake, Python)"; Types: auto custom
@@ -124,7 +124,7 @@ Source: "{#StageDir}\CrossLink\*"; Excludes: "CrossLinkAsioV2.dll,CrossLinkASIO.
 Source: "{#StageDir}\ChronoControl\*"; DestDir: "{app}\ChronoControl"; Components: chrono_control; Flags: ignoreversion restartreplace uninsrestartdelete recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 #ifdef HasBroadcastDAW
-; 4b. BroadcastDAW v6.5.0 + ChronoFX Studio Rack v1.0 + ChronoFX.clap (50/50) + chrono_fabric_agent + ChronoIEM Hub v2.3.0 + 50 .cfx Capsules
+; 4b. BroadcastDAW v6.5.1 + ChronoFX Studio Rack v1.0 + ChronoFX.clap (50/50) + chrono_fabric_agent + ChronoIEM Hub v2.4.0 + 50 .cfx Capsules
 Source: "{#StageDir}\BroadcastDAW\*"; Excludes: "PlugIns_CFX\*.cfx"; DestDir: "{app}\BroadcastDAW"; Components: broadcast_daw; Flags: ignoreversion restartreplace uninsrestartdelete recursesubdirs createallsubdirs
 Source: "{#StageDir}\BroadcastDAW\PlugIns_CFX\*.cfx"; DestDir: "{app}\BroadcastDAW\PlugIns_CFX"; Components: broadcast_daw; Flags: ignoreversion
 Source: "{#StageDir}\BroadcastDAW\ChronoFX.clap"; DestDir: "{commoncf64}\CLAP"; Components: broadcast_daw; Flags: ignoreversion restartreplace uninsrestartdelete skipifsourcedoesntexist
@@ -146,8 +146,9 @@ Source: "{#StageDir}\Bin\*"; DestDir: "{app}\Bin"; Components: sysconfig; Flags:
 Source: "{#StageDir}\Redist\vc_redist.x64.exe"; DestDir: "{app}\Redist"; Components: sysconfig; Flags: ignoreversion
 #endif
 
-; Suite README
+; Suite README & Offline Bilingual Handbook (UA / EN)
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\Handbook_v6.5.1_UA_EN.html"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 ; Start Menu
@@ -167,6 +168,7 @@ Name: "{group}\LanVid OBS Control Center"; Filename: "{app}\OBS-LanVid\lanvid_ob
 Name: "{group}\LanVid Doctor"; Filename: "powershell.exe"; Parameters: "-NoExit -NoProfile -ExecutionPolicy Bypass -File ""{app}\Bin\lanvid-doctor.ps1"""; IconFilename: "{app}\Bin\lanvid_doctor.ico"; Components: sysconfig
 Name: "{group}\LanVid Camera (Mobile APK Folder)"; Filename: "{app}\Mobile"; Components: android
 Name: "{group}\LanVid & CrossLink SDK Folder"; Filename: "{app}\SDK"; Components: sdk
+Name: "{group}\LanVid Studio Handbook (UA-EN)"; Filename: "{app}\Handbook_v6.5.1_UA_EN.html"
 Name: "{group}\Uninstall LanVid Suite"; Filename: "{uninstallexe}"
 
 ; Desktop (Public\Desktop only — zero duplicates in User\Desktop)

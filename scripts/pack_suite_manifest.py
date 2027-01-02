@@ -131,7 +131,7 @@ def main() -> int:
         "linux_x64_deb":  [f"lanvid-suite_{v}_amd64.deb", "lanvid-suite_amd64.deb"],
         "android_apk":    [f"LanVid-Camera-v{v}-android.apk", f"LanVid-Camera-v{v}.apk", "LanVid-Camera-latest.apk", "LanVid-Camera-android.apk"],
         "chronoiem_apk":  [f"ChronoIEM-Monitor-v{v}.apk", "ChronoIEM-Monitor-latest.apk", "ChronoIEM-Monitor-v2.3.0.apk"],
-        "chronoos_musl_daemons": ["ChronoOS-v2.4.0-linux-x86_64-musl-daemons.tar.gz", "ChronoOS-latest-linux-x86_64-musl-daemons.tar.gz"],
+        "chronoos_musl_daemons": ["ChronoOS-v2.4.1-linux-x86_64-musl-daemons.tar.gz", "ChronoOS-latest-linux-x86_64-musl-daemons.tar.gz"],
     }
     artifacts: dict[str, dict] = {}
     for k, names in candidates.items():

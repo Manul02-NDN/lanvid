@@ -7,7 +7,7 @@
 
 param(
     [string]$RootDir    = "",
-    [string]$AppVersion = "6.5.0",
+    [string]$AppVersion = "6.5.1",
     [string]$IsccPath   = ""
 )
 
@@ -134,6 +134,17 @@ $IemApkSrc = @(
 if ($IemApkSrc) {
     Copy-Item -Force $IemApkSrc "$StageDir\Mobile\ChronoIEM-Monitor-v2.3.0.apk"
     Copy-Item -Force $IemApkSrc "$StageDir\BroadcastDAW\ChronoIEM-Monitor-v2.3.0.apk"
+}
+if (Test-Path "$LanvidDir\include\lanvid\suite_auto_updater.hpp") {
+    New-Item -ItemType Directory -Force -Path "$StageDir\SDK\CrossLinkSDK\include\lanvid" | Out-Null
+    Copy-Item -Force "$LanvidDir\include\lanvid\suite_auto_updater.hpp" "$StageDir\SDK\CrossLinkSDK\include\lanvid\suite_auto_updater.hpp"
+}
+if (Test-Path "$LanvidDir\README.md") {
+    Copy-Item -Force "$LanvidDir\README.md" "$StageDir\README.md"
+}
+if (Test-Path "$LanvidDir\docs\Handbook_v6.5.1_UA_EN.html") {
+    Copy-Item -Force "$LanvidDir\docs\Handbook_v6.5.1_UA_EN.html" "$StageDir\Handbook_v6.5.1_UA_EN.html"
+    Copy-Item -Force "$LanvidDir\docs\Handbook_v6.5.1_UA_EN.html" "$AppsDir\Handbook_v6.5.1_UA_EN.html"
 }
 
 Write-Host "=== [2/4] Verifying Embedded PE RT_GROUP_ICON on all 9 GUI Executables ==="

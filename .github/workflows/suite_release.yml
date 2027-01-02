@@ -1,4 +1,4 @@
-name: Build & Release LanVid & CrossLink Studio Suite v6.5.0
+name: Build & Release LanVid & CrossLink Studio Suite v6.5.1
 
 on:
   push:
@@ -10,11 +10,11 @@ on:
       release_tag:
         description: 'GitHub Release tag to publish or update'
         type: string
-        default: 'v6.5.0'
+        default: 'v6.5.1'
       version:
         description: 'Suite version string'
         type: string
-        default: '6.5.0'
+        default: '6.5.1'
 
 permissions:
   contents: write
@@ -40,8 +40,8 @@ jobs:
             TAG="$GITHUB_REF_NAME"
             V="${TAG#v}"
           else
-            TAG="${{ inputs.release_tag || 'v6.5.0' }}"
-            V="${{ inputs.version || '6.5.0' }}"
+            TAG="${{ inputs.release_tag || 'v6.5.1' }}"
+            V="${{ inputs.version || '6.5.1' }}"
           fi
           echo "v=$V" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -483,13 +483,24 @@ jobs:
         run: |
           set -euo pipefail
           ls -lh all-assets/
+          if [ ! -f "all-assets/ChronoOS-v2.4.1-linux-x86_64-musl-daemons.tar.gz" ]; then
+            curl -fsSL "https://github.com/Manul02-NDN/ChronoOS/releases/download/v2.4.1/ChronoOS-v2.4.1-linux-x86_64-musl-daemons.tar.gz" \
+              -o "all-assets/ChronoOS-v2.4.1-linux-x86_64-musl-daemons.tar.gz" || true
+          fi
+          if [ -f "all-assets/ChronoOS-v2.4.1-linux-x86_64-musl-daemons.tar.gz" ]; then
+            cp "all-assets/ChronoOS-v2.4.1-linux-x86_64-musl-daemons.tar.gz" "all-assets/ChronoOS-latest-linux-x86_64-musl-daemons.tar.gz"
+          fi
           cp "all-assets/LanVid-Suite-v${V}-Windows-x64-Setup.exe" "all-assets/LanVid-Suite-Windows-x64-Setup.exe"
+          cp "all-assets/LanVid-Suite-v${V}-Windows-x64-Setup.exe" "all-assets/LanVid-Suite-latest-Windows-x64-Setup.exe"
           cp "all-assets/LanVid-Suite-v${V}-macOS.pkg" "all-assets/LanVid-Suite-macOS.pkg"
           if [ -f "all-assets/LanVid-Suite-v${V}-macOS.dmg" ]; then
             cp "all-assets/LanVid-Suite-v${V}-macOS.dmg" "all-assets/LanVid-Suite-macOS.dmg"
+            cp "all-assets/LanVid-Suite-v${V}-macOS.dmg" "all-assets/LanVid-Studio-Suite-v${V}-macOS-arm64.dmg"
+            cp "all-assets/LanVid-Suite-v${V}-macOS.dmg" "all-assets/LanVid-Studio-Suite-latest-macOS-arm64.dmg"
           fi
           cp "all-assets/LanVid-Suite-v${V}-Linux-x86_64.run" "all-assets/LanVid-Suite-Linux-x86_64.run"
           cp "all-assets/lanvid-suite_${V}_amd64.deb" "all-assets/lanvid-suite_amd64.deb"
+          cp "all-assets/LanVid-Camera-v${V}-android.apk" "all-assets/LanVid-Camera-v${V}.apk"
           cp "all-assets/LanVid-Camera-v${V}-android.apk" "all-assets/LanVid-Camera-android.apk"
           cp "all-assets/LanVid-Camera-v${V}-android.apk" "all-assets/LanVid-Camera-latest.apk"
           cp "all-assets/ChronoIEM-Monitor-v2.3.0.apk" "all-assets/ChronoIEM-Monitor-v${V}.apk"
@@ -507,25 +518,24 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.resolve-version.outputs.tag }}
-          name: LanVid & CrossLink Studio Suite v${{ needs.resolve-version.outputs.v }} — CFAB2 LAN Audio Fabric, ChronoFX.clap & ChronoIEM
+          name: LanVid & CrossLink Studio Suite v${{ needs.resolve-version.outputs.v }} — 3-Step 256-Ch Live On-Air, Multi-ASIO PI-PLL & ChronoOS v2.4.1
           make_latest: true
           body: |
-            ## LanVid & CrossLink Studio Suite v${{ needs.resolve-version.outputs.v }} (`BroadcastDAW v6.5.0` + `chrono_fabric_agent` CFAB2 + `ChronoFX.clap` 50/50 + `CrossLink v1.6.1` + `obs-lanvid v2.5.0` + `ChronoIEM v2.3.0`)
+            ## LanVid & CrossLink Studio Suite v${{ needs.resolve-version.outputs.v }} (`BroadcastDAW v6.5.1` + `ChronoControl v2.4.1` + `CrossLink Studio` Multi-ASIO PI-PLL + `ChronoFX.clap` 50/50 + `obs-lanvid v2.5.0` + `ChronoIEM v2.4.0`)
 
-            Unified Zero-Config cross-platform installers for **Windows (x64)**, **macOS (Apple Silicon arm64)**, **Linux (x86_64)**, and **Android**:
-            - **`BroadcastDAW v6.5.0` & `chrono_fabric_agent` (`CFAB2`)**: On-demand LAN Audio Device Fabric (`:50218/:50219`) with 110.05 dB THD+N Polyphase ASRC, Silent-Skip (`0` packets on silence), HMAC-SHA256-64 authentication, native Fairlight Live (`.flm`) project importer, multi-monitor detached windows, and `34/34 ctest PASS` (`rt_alloc == 0`, `overlaps == 0`, `dead == 0`);
-            - **`ChronoFX.clap` (MIT CLAP v1.2) & `ChronoFX Studio Rack v1.0`**: Auto-installed into both the OS system CLAP directory (`Common Files\CLAP`, `/Library/Audio/Plug-Ins/CLAP`, `/usr/lib/clap`) and `PlugIns_CFX/` alongside all **50 / 50 Ed25519-signed `.cfx` capsules**;
-            - **`CrossLink v1.6.1`**: Event-driven `IMMNotificationClient` / CoreAudio hot-plug, Always-On `CFAB1` LAN discovery agent, detached Studio windows, and 256×256 `CrossLinkAsioV2.dll` / `CrossLinkAudio.driver`;
-            - **`obs-lanvid v2.5.0`**: Native OBS Studio 4-slot **`ChronoFX Studio Rack (.cfx)`** audio filter, shared `ROM_ARENA` / `CrossTrackBus`, 256-ch Broadcast Tap, and ChronoAV Lip-Sync;
-            - **`ChronoIEM Hub v2.3.0` & `ChronoIEM-Monitor-v2.3.0.apk`**: `< 5 ms` `CMON2` Wi-Fi Stage IEM across 16 stereo buses (`Phone 1..16`), paired with **`ChronoOS v2.3.0`**.
+            Unified Zero-Config cross-platform installers for **Windows (x64 `SSE4.2+` & `AVX2`)**, **macOS (Apple Silicon `arm64`)**, **Linux (`x86_64`)**, and **Android**:
+            - **3-Step 8..256-Channel Live On-Air Workflow**: `1. Швидкий Ефір` on `ChronoOS v2.4.1` (`:8080` / `ChronoControl v2.4.1`) -> `⚡ Простий Ефір` in `CrossLink Studio` -> 1-click **`CrossLink (256×256)`** in `BroadcastDAW v6.5.1` (`+ Доріжки з ефіру CrossLink`) or any ASIO DAW (**Blackmagic Fairlight Live**, REAPER, Cubase);
+            - **Multi-Host ASIO `SPMC` + `PI-PLL` Clock Servo (`CrossLink` & `ulac256`)**: Cursorless multi-host ASIO SHM (`CrossLink_ASIO_MultiTx`), `PI-PLL` clock lock (`±300 ppm`) to physical DACs (RME Fireface UCX / Audient / WASAPI), Hermite cubic WASAPI SRC, zero-alloc RT HAL telemetry (`rt_alloc == 0`), and Windows 11 `EcoQoS` throttling immunity;
+            - **`BroadcastDAW v6.5.1` & `ChronoFX.clap` (`50/50 .cfx`)**: Topbar `CrossLink (256×256)` Master Pair selector (`1–2 .. 255–256`), auto-import of N-channel live CSPL2 stems, Split-Duplex I/O, Fairlight Live (`.flm`) project importer, and all **50 / 50 Ed25519-signed `.cfx` capsules**;
+            - **`obs-lanvid v2.5.0` & `ChronoIEM v2.4.0`**: Native OBS Studio 4-slot **`ChronoFX Studio Rack (.cfx)`** audio filter, 256-ch Broadcast Tap, ChronoAV Lip-Sync, and `< 5 ms` `CMON2` Wi-Fi Stage IEM across 16 stereo buses paired with **`ChronoOS v2.4.1`**.
 
             ### Downloads by Operating System
 
             | Platform | Installer | Contents |
             | :--- | :--- | :--- |
-            | **Windows (x64)** | `LanVid-Suite-v${{ needs.resolve-version.outputs.v }}-Windows-x64-Setup.exe` | `BroadcastDAW v6.5.0` + `ChronoFX_Rack.exe` + **`ChronoFX.clap` (`Common Files\CLAP` & `PlugIns_CFX`, `50/50 .cfx`)** + **`chrono_fabric_agent.exe`** + **`ChronoIEM Hub v2.3.0`**, `CrossLink v1.6.1` (`CrossLinkAsioV2.dll`), `obs-lanvid.dll v2.5.0`, Monitor 3×3 + VirtualCam 1..9, Sender, Intercom, Doctor |
-            | **macOS (arm64)** | `LanVid-Suite-v${{ needs.resolve-version.outputs.v }}-macOS.pkg` / `.dmg` | Modular `.pkg`: `BroadcastDAW.app v6.5.0` + `chronofx_rack` + **`ChronoFX.clap` (`/Library/Audio/Plug-Ins/CLAP` & `PlugIns_CFX`, `50/50 .cfx`)** + **`chrono_fabric_agent`** + **`ChronoIEM Hub v2.3.0`**, `CrossLink v1.6.1` + `CrossLinkAudio.driver`, `obs-lanvid.plugin v2.5.0`, Monitor & Intercom |
-            | **Linux (x86_64)** | `lanvid-suite_${{ needs.resolve-version.outputs.v }}_amd64.deb` / `LanVid-Suite-v${{ needs.resolve-version.outputs.v }}-Linux-x86_64.run` | `broadcastdaw_cli v6.5.0` + `chronofx_rack` + **`ChronoFX.clap` (`/usr/lib/clap` & `PlugIns_CFX`, `50/50 .cfx`)** + **`chrono_fabric_agent`** + **`chrono_iemd v2.3.0`**, `CrossLink v1.6.1` (`crosslink_node` + `systemd`), `obs-lanvid.so v2.5.0`, Monitor & Intercom, RT limits & firewall |
-            | **Android & Checksums** | `ChronoIEM-Monitor-v2.3.0.apk` · `LanVid-Camera-v${{ needs.resolve-version.outputs.v }}-android.apk` · `suite_release.manifest` · `SHA256SUMS.txt` | `< 5 ms` CMON2 Wi-Fi Stage IEM Monitor + Mobile Camera Sender + Ed25519-signed auto-update manifest (`LVSMNF01`) + unified SHA-256 |
+            | **Windows (x64)** | `LanVid-Suite-v${{ needs.resolve-version.outputs.v }}-Windows-x64-Setup.exe` | `BroadcastDAW v6.5.1` + `ChronoFX_Rack.exe` + **`ChronoFX.clap` (`Common Files\CLAP` & `PlugIns_CFX`, `50/50 .cfx`)** + **`ChronoControl v2.4.1`** + `chrono_fabric_agent.exe` + `ChronoIEM Hub v2.4.0`, `CrossLink Studio` (`CrossLinkAsioV2.dll`), `obs-lanvid.dll v2.5.0`, Monitor 3×3 + VirtualCam 1..9, Sender, Intercom, Doctor |
+            | **macOS (arm64)** | `LanVid-Suite-v${{ needs.resolve-version.outputs.v }}-macOS.pkg` / `.dmg` | Modular `.pkg`: `BroadcastDAW.app v6.5.1` + `chronofx_rack` + **`ChronoFX.clap` (`/Library/Audio/Plug-Ins/CLAP` & `PlugIns_CFX`, `50/50 .cfx`)** + `chrono_fabric_agent` + `ChronoIEM Hub v2.4.0`, `CrossLink Studio.app` + `CrossLinkAudio.driver`, `obs-lanvid.plugin v2.5.0`, Monitor & Intercom |
+            | **Linux (x86_64)** | `lanvid-suite_${{ needs.resolve-version.outputs.v }}_amd64.deb` / `LanVid-Suite-v${{ needs.resolve-version.outputs.v }}-Linux-x86_64.run` | `broadcastdaw_cli v6.5.1` + `chronofx_rack` + **`ChronoFX.clap` (`/usr/lib/clap` & `PlugIns_CFX`, `50/50 .cfx`)** + `chrono_fabric_agent` + `chrono_iemd v2.4.0`, `CrossLink` (`crosslink_node` + `systemd`), `obs-lanvid.so v2.5.0`, Monitor & Intercom, RT limits & firewall |
+            | **Android & Checksums** | `ChronoIEM-Monitor-v${{ needs.resolve-version.outputs.v }}.apk` · `LanVid-Camera-v${{ needs.resolve-version.outputs.v }}-android.apk` · `suite_release.manifest` · `SHA256SUMS.txt` | `< 5 ms` CMON2 Wi-Fi Stage IEM Monitor + Mobile Camera Sender + Ed25519-signed auto-update manifest (`LVSMNF01`) + unified SHA-256 |
           fail_on_unmatched_files: true
           files: all-assets/*

@@ -488,7 +488,7 @@ HttpResponse ChronoApiClient::http_request_once(std::string_view method, std::st
     req.reserve(256 + body.size());
     req += std::string(method) + " " + std::string(path) + " HTTP/1.1\r\n";
     req += "Host: " + endpoint_.to_string() + "\r\n";
-    req += "User-Agent: ChronoControl/2.4.0\r\n";
+    req += "User-Agent: ChronoControl/2.4.1\r\n";
     req += "Connection: keep-alive\r\n";
     if (!bearer_token_.empty()) {
         req += "Authorization: Bearer " + bearer_token_ + "\r\n";

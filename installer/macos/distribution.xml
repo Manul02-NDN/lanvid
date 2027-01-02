@@ -41,7 +41,7 @@
     </choice>
 
     <choice id="choice_broadcastdaw"
-            title="BroadcastDAW v6.5.0 + ChronoFX.clap (50/50) + CFAB2 Agent + ChronoIEM v2.3.0"
+            title="BroadcastDAW v6.5.1 + ChronoFX.clap (50/50) + CFAB2 Agent + ChronoIEM v2.4.0"
             description="BroadcastDAW.app, chronofx_rack, ChronoFX.clap (/Library/Audio/Plug-Ins/CLAP + 50 .cfx capsules), chrono_fabric_agent (CFAB2 LAN Audio Fabric), ChronoIEM_Hub &amp; chrono_iemd v2.3.0."
             start_selected="true"
             enabled="true">
@@ -74,7 +74,7 @@
 
     <pkg-ref id="com.lanvid.pkg.core" version="3.4.0" onConclusion="none">lanvid-core.pkg</pkg-ref>
     <pkg-ref id="com.lanvid.pkg.crosslink" version="1.6.1" onConclusion="none">lanvid-crosslink.pkg</pkg-ref>
-    <pkg-ref id="com.lanvid.pkg.broadcastdaw" version="6.5.0" onConclusion="none">lanvid-broadcastdaw.pkg</pkg-ref>
+    <pkg-ref id="com.lanvid.pkg.broadcastdaw" version="6.5.1" onConclusion="none">lanvid-broadcastdaw.pkg</pkg-ref>
     <pkg-ref id="com.lanvid.pkg.haldriver" version="1.6.1" onConclusion="none">lanvid-haldriver.pkg</pkg-ref>
     <pkg-ref id="com.lanvid.pkg.obsplugin" version="2.5.0" onConclusion="none">lanvid-obsplugin.pkg</pkg-ref>
     <pkg-ref id="com.lanvid.pkg.diagnostics" version="3.4.0" onConclusion="none">lanvid-diagnostics.pkg</pkg-ref>

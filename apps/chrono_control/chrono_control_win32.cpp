@@ -1421,14 +1421,14 @@ int run_cli_self_test(const std::string& live_server) {
     if (std::string(cfx_catalog()[0].name) != "ChronoQ-24") return 5;
     if (std::string(cfx_catalog()[49].name) != "ChronoEffectRack-Stinger") return 6;
 
-    // 3. Verify telemetry & audio JSON parser against ChronoOS v2.4.0 contract
+    // 3. Verify telemetry & audio JSON parser against ChronoOS v2.4.1 contract
     st.apply_telemetry_json(
-        "{\"os_version\":\"2.4.0-carbon-rt\",\"hostname\":\"chrono-os\",\"active_slot\":\"B\",\"standby_slot\":\"A\","
+        "{\"os_version\":\"2.4.1-carbon-rt\",\"hostname\":\"chrono-os\",\"active_slot\":\"B\",\"standby_slot\":\"A\","
         "\"boot_ok\":1,\"on_air_locked\":0,\"audiod_online\":1,\"pkg_temp_mc\":41000,\"nvme_temp_mc\":35000,"
         "\"rt_jitter_p99_us\":5.35,\"rt_jitter_max_us\":6.12,"
         "\"cores\":[{\"id\":4,\"plane\":2,\"usage_permille\":85,\"mhz\":3100,\"temp_mc\":41000,"
         "\"jitter_min_ns\":2500,\"jitter_avg_ns\":2700,\"jitter_p99_ns\":3200,\"jitter_max_ns\":3600}]}");
-    if (st.health().os_version != "2.4.0-carbon-rt" || st.core(4).jitter_max_us < 3.5f || st.core(4).jitter_max_us > 3.7f) {
+    if (st.health().os_version != "2.4.1-carbon-rt" || st.core(4).jitter_max_us < 3.5f || st.core(4).jitter_max_us > 3.7f) {
         return 7;
     }
 
@@ -1506,7 +1506,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
 
     HWND hwnd = ::CreateWindowExW(
         WS_EX_ACCEPTFILES, wc.lpszClassName,
-        L"ChronoControl v2.4.0 — Студійний пульт сервера ChronoOS (LanVid Suite v6.5.0)",
+        L"ChronoControl v2.4.1 — Студійний пульт сервера ChronoOS (LanVid Suite v6.5.1)",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, win_w, win_h,
         nullptr, nullptr, hInst, &app);
